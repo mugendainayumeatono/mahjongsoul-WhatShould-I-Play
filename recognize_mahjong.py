@@ -110,9 +110,50 @@ class PlayerRiverResult:
     mpsz_sorted: str
 
 
+MELD_TYPE_CN: Dict[str, str] = {
+    "chi": "吃",
+    "pon": "碰",
+    "minkan": "明杠",
+    "kakan": "加杠",
+    "ankan": "暗杠",
+    "open": "副露",
+}
+
+
+@dataclass
+class MeldTile:
+    """副露区中的单张麻将牌"""
+    code: str
+    confidence: float
+    bbox_stage: Tuple[int, int, int, int]
+    quad_stage: Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]]
+    is_called: bool = False
+    is_kakan_added: bool = False
+    is_face_down: bool = False
+
+
+@dataclass
+class MeldGroup:
+    """单组副露（吃/碰/明杠/加杠/暗杠）"""
+    meld_type: str
+    meld_type_cn: str
+    tiles: List[MeldTile]
+    mpsz: str
+    called_tile: Optional[str] = None
+
+
+@dataclass
+class PlayerMeldsResult:
+    """单家副露汇总（按鸣牌时间顺序，通常由右至左，即最早鸣牌在前）"""
+    seat: str
+    seat_cn: str
+    melds: List[MeldGroup]
+    mpsz_list: List[str]
+
+
 @dataclass
 class HandRecognitionResult:
-    """整副手牌与四家牌河识别结果"""
+    """整副手牌、四家牌河与四家副露识别结果"""
     tiles: List[DetectedTile]
     mpsz_compact: str             # 标准合并记法（赤五记为0），如 12306m456p789s112z
     mpsz_plain: str               # 不区分赤宝牌记法（赤五记为5），如 12356m456p789s112z
@@ -122,6 +163,7 @@ class HandRecognitionResult:
     compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = None
     drawn_tile: Optional[DetectedTile] = None
     mahjong_detected: bool = False
+    melds: Dict[str, PlayerMeldsResult] = field(default_factory=dict)
 
 
 def _tile_sort_key(code: str) -> Tuple[int, float, int]:
@@ -1787,6 +1829,639 @@ def segment_discard_rivers(
     return compass_quad, rivers_raw
 
 
+def _build_tile_back_mask(stage_bgr: np.ndarray) -> np.ndarray:
+    """构建雀魂青绿色牌背二值掩码（用于暗杠两端扣放牌检测），排除蓝色桌布底色"""
+    hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
+    b = stage_bgr[:, :, 0].astype(np.int16)
+    g = stage_bgr[:, :, 1].astype(np.int16)
+    r = stage_bgr[:, :, 2].astype(np.int16)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    back = (
+        (h_ch >= 52) & (h_ch <= 92)
+        & (s_ch >= 24) & (s_ch <= 115)
+        & (v_ch >= 95) & (v_ch <= 225)
+        & ((g - r) > 6)
+        & (g >= (b - 12))
+        & ((b - g) <= 15)
+    )
+    return back.astype(np.uint8) * 255
+
+
+def segment_player_melds(
+    stage_bgr: np.ndarray,
+    compass_quad: Optional[np.ndarray] = None,
+    hand_bboxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+) -> Dict[str, List[Dict[str, object]]]:
+    """
+    利用桌央场风记分盘单应性校正，在四家各自正交坐标系下检测并切分副露槽位。
+    返回 {seat: [slot_dict, ...]}，每个 slot 含 kind('upright'|'sideways'|'stacked'|'back') 及正交排序后的牌片。
+    """
+    melds_raw: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
+    if compass_quad is None:
+        compass_quad = detect_table_compass(stage_bgr)
+    if compass_quad is None:
+        return melds_raw
+
+    sh, sw = stage_bgr.shape[:2]
+    S = 360.0
+    C = 1200.0
+    CANVAS = 2400
+    dst_sq = np.array(
+        [
+            [C - S * 0.5, C - S * 0.5],
+            [C + S * 0.5, C - S * 0.5],
+            [C + S * 0.5, C + S * 0.5],
+            [C - S * 0.5, C + S * 0.5],
+        ],
+        dtype=np.float32,
+    )
+    H_mat = cv2.getPerspectiveTransform(compass_quad, dst_sq)
+    H_inv = np.linalg.inv(H_mat)
+
+    stage_face_mask = _build_river_tile_face_mask(stage_bgr)
+    stage_back_mask = _build_tile_back_mask(stage_bgr)
+
+    # 先擦除下部手牌立牌区域的掩码，避免立牌误渗入自家或上家(left)副露角落
+    if hand_bboxes is None:
+        hand_bboxes = [bbox for bbox, _ in segment_bottom_hand_tiles(stage_bgr)]
+    for hx1, hy1, hx2, hy2 in hand_bboxes:
+        px1 = max(0, int(hx1) - 4)
+        py1 = max(0, int(hy1) - 4)
+        px2 = min(sw, int(hx2) + 4)
+        py2 = min(sh, int(hy2) + 4)
+        if px2 > px1 and py2 > py1:
+            stage_face_mask[py1:py2, px1:px2] = 0
+            stage_back_mask[py1:py2, px1:px2] = 0
+
+    warped_bgr = cv2.warpPerspective(stage_bgr, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_CUBIC)
+    warped_face = cv2.warpPerspective(stage_face_mask, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_NEAREST)
+    warped_back = cv2.warpPerspective(stage_back_mask, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_NEAREST)
+
+    seat_cfgs = {
+        "self": {
+            "rot": None,
+            "south": "bottom",
+            "y_base": (2.00, 2.48),
+            "y_kakan": 1.78,
+            "x_anchor": (1.90, 2.38),
+            "x_min": 0.25,
+            "tw_up": 0.194 * S,
+            "tw_side": 0.264 * S,
+        },
+        "right": {
+            "rot": cv2.ROTATE_90_CLOCKWISE,
+            "south": "left",
+            "y_base": (1.90, 2.35),
+            "y_kakan": 1.68,
+            "x_anchor": (1.76, 2.12),
+            "x_min": 0.10,
+            "tw_up": 0.180 * S,
+            "tw_side": 0.236 * S,
+        },
+        "across": {
+            "rot": cv2.ROTATE_180,
+            "south": "top",
+            "y_base": (1.68, 2.12),
+            "y_kakan": 1.48,
+            "x_anchor": (1.76, 2.10),
+            "x_min": 0.10,
+            "tw_up": 0.170 * S,
+            "tw_side": 0.232 * S,
+        },
+        "left": {
+            "rot": cv2.ROTATE_90_COUNTERCLOCKWISE,
+            "south": "right",
+            "y_base": (1.90, 2.35),
+            "y_kakan": 1.68,
+            "x_anchor": (1.76, 2.12),
+            "x_min": 0.10,
+            "tw_up": 0.180 * S,
+            "tw_side": 0.236 * S,
+        },
+    }
+
+    def _project_rect(tx1: int, ty1: int, tx2: int, ty2: int, rot_code: Optional[int]) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[int, int, int, int]]:
+        pts_rot = np.array([[tx1, ty1], [tx2, ty1], [tx2, ty2], [tx1, ty2]], dtype=np.float32)
+        pts_warped = _inverse_rotate_points(pts_rot, rot_code, CANVAS)
+        pts_stage = cv2.perspectiveTransform(pts_warped.reshape(1, 4, 2), H_inv).reshape(4, 2)
+        pts_stage[:, 0] = np.clip(pts_stage[:, 0], 0, sw - 1)
+        pts_stage[:, 1] = np.clip(pts_stage[:, 1], 0, sh - 1)
+        quad_s = tuple((int(round(px)), int(round(py))) for px, py in pts_stage)
+        bx1 = int(np.floor(pts_stage[:, 0].min()))
+        by1 = int(np.floor(pts_stage[:, 1].min()))
+        bx2 = int(np.ceil(pts_stage[:, 0].max()))
+        by2 = int(np.ceil(pts_stage[:, 1].max()))
+        return quad_s, (bx1, by1, bx2, by2)
+
+    for seat in RIVER_SEAT_ORDER:
+        cfg = seat_cfgs[seat]
+        rot_code = cfg["rot"]
+        south_edge = str(cfg["south"])
+        w_img = warped_bgr if rot_code is None else cv2.rotate(warped_bgr, rot_code)
+        w_face = warped_face if rot_code is None else cv2.rotate(warped_face, rot_code)
+        w_back = warped_back if rot_code is None else cv2.rotate(warped_back, rot_code)
+
+        ya = max(0, int(round(C + cfg["y_kakan"] * S)))
+        yb = min(CANVAS, int(round(C + cfg["y_base"][1] * S)))
+        y_base_a = max(0, int(round(C + cfg["y_base"][0] * S))) - ya
+        xa = max(0, int(round(C + cfg["x_min"] * S)))
+        xb = min(CANVAS, int(round(C + cfg["x_anchor"][1] * S)))
+        if yb - ya < 30 or xb - xa < 40:
+            continue
+
+        face_roi = cv2.morphologyEx(w_face[ya:yb, xa:xb], cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+        face_roi = cv2.morphologyEx(face_roi, cv2.MORPH_CLOSE, np.ones((7, 5), dtype=np.uint8))
+        face_roi = _fill_interior_holes(face_roi)
+        back_raw = cv2.morphologyEx(w_back[ya:yb, xa:xb], cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+        back_roi = _fill_interior_holes(back_raw)
+
+        # 仅保留真正成块的暗杠牌背（宽度 >= 0.13*S 且位于底座高度，剥离 3D 牌身侧面薄绿边），且要求水平上邻近亮牌面
+        back_roi_base = np.zeros_like(back_roi)
+        y_base_off_b = max(0, y_base_a)
+        b_nc, b_lbls, b_stats, _ = cv2.connectedComponentsWithStats(back_roi[y_base_off_b:, :], connectivity=8)
+        min_back_w = max(16, int(round(0.13 * S)))
+        min_back_h = max(18, int(round(0.16 * S)))
+        has_face_cols = (face_roi > 0).any(axis=0)
+        if not has_face_cols.any():
+            continue
+        face_horiz = cv2.dilate(
+            (has_face_cols.astype(np.uint8))[None, :] * 255,
+            np.ones((1, max(3, int(round(0.24 * S)))), dtype=np.uint8),
+        )[0] > 0
+        for blbl in range(1, b_nc):
+            bbx, bby, bbw, bbh, barea = b_stats[blbl]
+            if bbw >= min_back_w and bbh >= min_back_h and barea >= min_back_w * min_back_h * 0.55:
+                sub_f = float((face_roi[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
+                if sub_f < 0.25 and bool(face_horiz[bbx:bbx + bbw].any()):
+                    sub_b = (b_lbls[bby:bby + bbh, bbx:bbx + bbw] == blbl)
+                    back_roi_base[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw][sub_b] = 255
+
+        comb_roi = (face_roi > 0) | (back_roi_base > 0)
+        base_occ = (comb_roi[max(0, y_base_a):, :]).mean(axis=0)
+
+        # 从右侧锚点区间向内追踪最右副露边界
+        anch_a = max(0, int(round(C + cfg["x_anchor"][0] * S)) - xa)
+        anch_b = min(comb_roi.shape[1], int(round(C + cfg["x_anchor"][1] * S)) - xa)
+        if anch_b <= anch_a:
+            continue
+        anch_hits = np.where(base_occ[anch_a:anch_b] >= 0.25)[0]
+        if len(anch_hits) < max(6, int(round(0.08 * S))):
+            continue
+        # 确认锚点内存在足够连续宽度
+        rel_end = anch_a + int(anch_hits[-1]) + 1
+
+        max_gap = int(round(0.12 * S))
+        rel_start = rel_end
+        gap_run = 0
+        for rx in range(rel_end - 1, -1, -1):
+            if base_occ[rx] >= 0.22:
+                rel_start = rx
+                gap_run = 0
+            else:
+                gap_run += 1
+                if gap_run > max_gap:
+                    break
+
+        if (rel_end - rel_start) < int(round(0.45 * S)):
+            continue
+
+        # 按列从底座向上连通追踪轮廓并用中值滤波消除锯齿（隔离上方头像/牌墙等非副露像素）
+        seg_comb = comb_roi[:, rel_start:rel_end]
+        rw_seg = rel_end - rel_start
+        col_top_raw = np.full(rw_seg, float(comb_roi.shape[0]), dtype=np.float32)
+        col_bot_raw = np.zeros(rw_seg, dtype=np.float32)
+        col_has = np.zeros(rw_seg, dtype=bool)
+        max_v_gap = max(14, int(round(0.05 * S)))
+        y_base_off = max(0, y_base_a)
+        for ii in range(rw_seg):
+            hits = np.where(seg_comb[y_base_off:, ii])[0]
+            if len(hits) == 0:
+                continue
+            bot_v = y_base_off + int(hits[-1]) + 1
+            top_v = bot_v
+            v_gap = 0
+            for yy in range(bot_v - 1, -1, -1):
+                if seg_comb[yy, ii]:
+                    top_v = yy
+                    v_gap = 0
+                else:
+                    v_gap += 1
+                    if v_gap > max_v_gap:
+                        break
+            col_top_raw[ii] = float(top_v)
+            col_bot_raw[ii] = float(bot_v)
+            col_has[ii] = True
+
+        def _medfilt1d(arr: np.ndarray, valid: np.ndarray, k: int = 7) -> np.ndarray:
+            out_a = arr.copy()
+            half = k // 2
+            for ii in range(len(arr)):
+                lo = max(0, ii - half)
+                hi = min(len(arr), ii + half + 1)
+                sub = arr[lo:hi][valid[lo:hi]]
+                if sub.size > 0:
+                    out_a[ii] = float(np.median(sub))
+            return out_a
+
+        col_top = _medfilt1d(col_top_raw, col_has, k=7)
+        col_bot = _medfilt1d(col_bot_raw, col_has, k=7)
+        valid_cols = col_has & ((col_bot - col_top) >= 0.10 * S)
+        if int(valid_cols.sum()) < int(round(0.35 * S)):
+            continue
+
+        y_bot = int(round(float(np.median(col_bot[valid_cols])))) + ya
+        non_stacked = valid_cols & ((col_bot - col_top) < 0.34 * S)
+        top_ref_pool = col_top[non_stacked] if non_stacked.any() else col_top[valid_cols]
+        y_up_top_rel = float(np.percentile(top_ref_pool, 20))
+        y_up_top = int(round(y_up_top_rel)) + ya
+
+        # 逐列标注：'S' 加杠上下叠牌、'H' 横置吃碰杠、'U' 直立牌、'.' 空隙
+        labels: List[str] = []
+        for i in range(rw_seg):
+            if not valid_cols[i]:
+                labels.append(".")
+                continue
+            ct = float(col_top[i])
+            ch = float(col_bot[i] - ct)
+            if ct <= y_up_top_rel - 0.08 * S and ch >= 0.34 * S:
+                labels.append("S")
+            elif ct >= y_up_top_rel + 0.032 * S:
+                labels.append("H")
+            else:
+                labels.append("U")
+
+        # 合并连续分段并吸收过窄(<0.08*S)的边界过渡碎段
+        runs: List[Tuple[str, int, int]] = []
+        cur_lbl = labels[0]
+        cur_a = 0
+        for i in range(1, len(labels)):
+            if labels[i] != cur_lbl:
+                runs.append((cur_lbl, cur_a, i))
+                cur_lbl = labels[i]
+                cur_a = i
+        runs.append((cur_lbl, cur_a, len(labels)))
+
+        cleaned_runs: List[Tuple[str, int, int]] = []
+        min_run = max(6, int(round(0.08 * S)))
+        for lbl, ra, rb in runs:
+            if lbl == ".":
+                continue
+            if (rb - ra) < min_run and cleaned_runs:
+                prev_lbl, pa, pb = cleaned_runs[-1]
+                if (ra - pb) <= 4:
+                    cleaned_runs[-1] = (prev_lbl, pa, rb)
+                    continue
+            if cleaned_runs and cleaned_runs[-1][0] == lbl and (ra - cleaned_runs[-1][2]) <= 6:
+                prev_lbl, pa, _ = cleaned_runs[-1]
+                cleaned_runs[-1] = (prev_lbl, pa, rb)
+            else:
+                cleaned_runs.append((lbl, ra, rb))
+
+        # 吸收末尾或首部紧邻的小碎段
+        merged_runs: List[Tuple[str, int, int]] = []
+        for lbl, ra, rb in cleaned_runs:
+            if (rb - ra) < min_run and merged_runs:
+                pl, pa, pb = merged_runs[-1]
+                if (ra - pb) <= 4:
+                    merged_runs[-1] = (pl, pa, rb)
+                    continue
+            merged_runs.append((lbl, ra, rb))
+        if len(merged_runs) >= 2 and (merged_runs[0][2] - merged_runs[0][1]) < min_run:
+            if (merged_runs[1][1] - merged_runs[0][2]) <= 4:
+                merged_runs[1] = (merged_runs[1][0], merged_runs[0][1], merged_runs[1][2])
+                merged_runs.pop(0)
+
+        # 处理下家/上家斜视角下直立牌 3D 暗色侧壁悬垂遮挡横置牌造成的 H/U 交界偏移
+        if len(merged_runs) >= 2 and south_edge in ("left", "right"):
+            v_img = cv2.cvtColor(w_img[ya:yb, xa:xb], cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
+            y_ov1 = max(0, int(round(y_up_top_rel)) + 2)
+            y_ov2 = min(yb - ya, y_ov1 + max(8, int(round(0.045 * S))))
+            if y_ov2 > y_ov1 + 2:
+                max_shift = max(8, int(round(0.08 * S)))
+                for idx in range(len(merged_runs) - 1):
+                    l1, a1, b1 = merged_runs[idx]
+                    l2, a2, b2 = merged_runs[idx + 1]
+                    if l1 == "H" and l2 == "U" and abs(a2 - b1) <= 6:
+                        uw = b2 - a2
+                        ref_slice = v_img[y_ov1:y_ov2, rel_start + a2 + max(4, uw // 3):rel_start + b2 - max(2, uw // 8)]
+                        if ref_slice.size == 0:
+                            continue
+                        ref_v = float(np.percentile(ref_slice, 80))
+                        lim = min(max_shift, max(0, uw - min_run))
+                        shift = 0
+                        while shift < lim:
+                            col_v = float(np.percentile(v_img[y_ov1:y_ov2, rel_start + a2 + shift], 80))
+                            if col_v >= ref_v * 0.90:
+                                break
+                            shift += 1
+                        if shift > 0:
+                            merged_runs[idx] = ("H", a1, a2 + shift)
+                            merged_runs[idx + 1] = ("U", a2 + shift, b2)
+                    elif l1 == "U" and l2 == "H" and abs(a2 - b1) <= 6:
+                        uw = b1 - a1
+                        ref_slice = v_img[y_ov1:y_ov2, rel_start + a1 + max(2, uw // 8):rel_start + b1 - max(4, uw // 3)]
+                        if ref_slice.size == 0:
+                            continue
+                        ref_v = float(np.percentile(ref_slice, 80))
+                        lim = min(max_shift, max(0, uw - min_run))
+                        shift = 0
+                        while shift < lim:
+                            col_v = float(np.percentile(v_img[y_ov1:y_ov2, rel_start + b1 - 1 - shift], 80))
+                            if col_v >= ref_v * 0.90:
+                                break
+                            shift += 1
+                        if shift > 0:
+                            merged_runs[idx] = ("U", a1, b1 - shift)
+                            merged_runs[idx + 1] = ("H", b1 - shift, b2)
+
+        # 预先计算垂直拼缝信号（与 segment_discard_rivers 一致）
+        roi_gray = cv2.cvtColor(w_img[ya:yb, xa:xb], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        seg_gray = roi_gray[:, rel_start:rel_end]
+        seam_sig = np.zeros(rw_seg, dtype=np.float32)
+        for rx in range(2, rw_seg - 2):
+            if not valid_cols[rx]:
+                continue
+            yt = max(0, int(col_top[rx]))
+            yb_c = min(seg_gray.shape[0], int(col_bot[rx]))
+            ch_c = yb_c - yt
+            if ch_c < 20:
+                continue
+            m_top = seg_gray[yt + int(0.03 * ch_c):yt + int(0.14 * ch_c), rx]
+            m_bot = seg_gray[yb_c - int(0.14 * ch_c):yb_c - int(0.03 * ch_c), rx]
+            margin_dark = 255.0 - 0.5 * (
+                (float(m_top.mean()) if m_top.size else 235.0) +
+                (float(m_bot.mean()) if m_bot.size else 235.0)
+            )
+            seam_sig[rx] = max(0.0, margin_dark * 1.4)
+
+        tw_up = float(cfg["tw_up"])
+        tw_side = float(cfg["tw_side"])
+        x_origin_abs = xa + rel_start
+
+        for lbl, ra, rb in merged_runs:
+            run_x1 = x_origin_abs + ra
+            run_x2 = x_origin_abs + rb
+            if lbl == "U":
+                sub_ivs = _split_river_upright_span(run_x1, run_x2, tw_up, seam_sig, x_origin_abs)
+                for tx1, tx2, _ in sub_ivs:
+                    ty1 = max(ya, y_up_top)
+                    ty2 = min(yb, y_bot)
+                    if ty2 - ty1 < 12 or tx2 - tx1 < 10:
+                        continue
+                    # 判定是否暗杠牌背
+                    sub_back = float((w_back[ty1:ty2, tx1:tx2] > 0).mean())
+                    sub_face = float((w_face[ty1:ty2, tx1:tx2] > 0).mean())
+                    quad_s, bbox_s = _project_rect(tx1, ty1, tx2, ty2, rot_code)
+                    if sub_back > 0.36 and sub_face < 0.28:
+                        melds_raw[seat].append(
+                            {
+                                "kind": "back",
+                                "x_center": 0.5 * (tx1 + tx2),
+                                "tiles": [
+                                    {
+                                        "crop_bgr": None,
+                                        "quad_stage": quad_s,
+                                        "bbox_stage": bbox_s,
+                                        "is_called": False,
+                                        "is_kakan_added": False,
+                                        "is_face_down": True,
+                                    }
+                                ],
+                            }
+                        )
+                    else:
+                        clean_crop, _ = _trim_discard_tile_face(w_img[ty1:ty2, tx1:tx2], south_edge=south_edge)
+                        melds_raw[seat].append(
+                            {
+                                "kind": "upright",
+                                "x_center": 0.5 * (tx1 + tx2),
+                                "tiles": [
+                                    {
+                                        "crop_bgr": clean_crop,
+                                        "quad_stage": quad_s,
+                                        "bbox_stage": bbox_s,
+                                        "is_called": False,
+                                        "is_kakan_added": False,
+                                        "is_face_down": False,
+                                    }
+                                ],
+                            }
+                        )
+            elif lbl == "H":
+                sub_ivs = _split_river_upright_span(run_x1, run_x2, tw_side, seam_sig, x_origin_abs)
+                for tx1, tx2, _ in sub_ivs:
+                    ca = max(0, tx1 - x_origin_abs + 2)
+                    cb = min(rw_seg, tx2 - x_origin_abs - 2)
+                    if cb <= ca:
+                        ca, cb = max(0, tx1 - x_origin_abs), min(rw_seg, tx2 - x_origin_abs)
+                    tops_sub = col_top[ca:cb][valid_cols[ca:cb]]
+                    ty1 = max(ya, ya + int(round(float(np.median(tops_sub))))) if tops_sub.size else max(ya, y_up_top)
+                    ty2 = min(yb, y_bot)
+                    if ty2 - ty1 < 12 or tx2 - tx1 < 10:
+                        continue
+                    clean_crop, _ = _trim_discard_tile_face(w_img[ty1:ty2, tx1:tx2], south_edge=south_edge)
+                    clean_crop = cv2.rotate(clean_crop, cv2.ROTATE_90_CLOCKWISE)
+                    quad_s, bbox_s = _project_rect(tx1, ty1, tx2, ty2, rot_code)
+                    melds_raw[seat].append(
+                        {
+                            "kind": "sideways",
+                            "x_center": 0.5 * (tx1 + tx2),
+                            "tiles": [
+                                {
+                                    "crop_bgr": clean_crop,
+                                    "quad_stage": quad_s,
+                                    "bbox_stage": bbox_s,
+                                    "is_called": True,
+                                    "is_kakan_added": False,
+                                    "is_face_down": False,
+                                }
+                            ],
+                        }
+                    )
+            elif lbl == "S":
+                sub_ivs = _split_river_upright_span(run_x1, run_x2, tw_side, seam_sig, x_origin_abs)
+                for tx1, tx2, _ in sub_ivs:
+                    ca = max(0, tx1 - x_origin_abs + 2)
+                    cb = min(rw_seg, tx2 - x_origin_abs - 2)
+                    if cb <= ca:
+                        ca, cb = max(0, tx1 - x_origin_abs), min(rw_seg, tx2 - x_origin_abs)
+                    tops_sub = col_top[ca:cb][valid_cols[ca:cb]]
+                    ty_top_s = max(ya, ya + int(round(float(np.percentile(tops_sub, 20))))) if tops_sub.size else ya
+                    ty_bot_s = min(yb, y_bot)
+                    if ty_bot_s - ty_top_s < 24 or tx2 - tx1 < 10:
+                        continue
+                    mid_nom = int(round(0.5 * (ty_top_s + ty_bot_s)))
+                    s_win = max(6, int(round(0.05 * S)))
+                    my_a = max(ty_top_s + 10, mid_nom - s_win)
+                    my_b = min(ty_bot_s - 10, mid_nom + s_win)
+                    if my_b > my_a:
+                        col_mid = cv2.cvtColor(w_img[my_a:my_b, tx1 + 4:max(tx1 + 5, tx2 - 4)], cv2.COLOR_BGR2GRAY)
+                        row_p85 = np.percentile(col_mid, 85, axis=1)
+                        y_mid = my_a + int(np.argmin(row_p85)) + 1
+                    else:
+                        y_mid = mid_nom
+
+                    clean_up, _ = _trim_discard_tile_face(w_img[ty_top_s:y_mid, tx1:tx2], south_edge=south_edge)
+                    clean_lo, _ = _trim_discard_tile_face(w_img[y_mid:ty_bot_s, tx1:tx2], south_edge=south_edge)
+                    clean_up = cv2.rotate(clean_up, cv2.ROTATE_90_CLOCKWISE)
+                    clean_lo = cv2.rotate(clean_lo, cv2.ROTATE_90_CLOCKWISE)
+                    quad_lo, bbox_lo = _project_rect(tx1, y_mid, tx2, ty_bot_s, rot_code)
+                    quad_up, bbox_up = _project_rect(tx1, ty_top_s, tx2, y_mid, rot_code)
+                    melds_raw[seat].append(
+                        {
+                            "kind": "stacked",
+                            "x_center": 0.5 * (tx1 + tx2),
+                            "tiles": [
+                                {
+                                    "crop_bgr": clean_lo,
+                                    "quad_stage": quad_lo,
+                                    "bbox_stage": bbox_lo,
+                                    "is_called": True,
+                                    "is_kakan_added": False,
+                                    "is_face_down": False,
+                                },
+                                {
+                                    "crop_bgr": clean_up,
+                                    "quad_stage": quad_up,
+                                    "bbox_stage": bbox_up,
+                                    "is_called": True,
+                                    "is_kakan_added": True,
+                                    "is_face_down": False,
+                                },
+                            ],
+                        }
+                    )
+
+        melds_raw[seat].sort(key=lambda item: float(item["x_center"]))
+
+    return melds_raw
+
+
+def _norm_meld_code(code: str) -> str:
+    """将赤宝牌 0m/0p/0s 统一映射为 5m/5p/5s 以便比较顺子或刻子"""
+    if len(code) == 2 and code[0] == "0":
+        return "5" + code[1]
+    return code
+
+
+def _classify_meld_window(
+    window: Sequence[Dict[str, object]],
+    allow_open_fallback: bool = False,
+) -> Optional[MeldGroup]:
+    """判定连续 3 或 4 个副露槽位是否构成有效 吃/碰/明杠/加杠/暗杠"""
+    n_slots = len(window)
+    kinds = [str(s["kind"]) for s in window]
+    tiles_all: List[MeldTile] = []
+    for s in window:
+        tiles_all.extend(s["tiles_classified"])  # type: ignore[arg-type]
+
+    if n_slots == 3:
+        if kinds.count("stacked") == 1 and kinds.count("upright") == 2 and len(tiles_all) == 4:
+            norm_codes = [_norm_meld_code(t.code) for t in tiles_all]
+            called = next((t.code for t in tiles_all if t.is_called and not t.is_kakan_added), tiles_all[0].code)
+            if len(set(norm_codes)) == 1:
+                mpsz = format_mpsz([t.code for t in tiles_all], use_zero_for_aka=True, sort_tiles=True)
+                return MeldGroup("kakan", MELD_TYPE_CN["kakan"], tiles_all, mpsz, called_tile=called)
+            if allow_open_fallback:
+                mpsz = format_mpsz([t.code for t in tiles_all], use_zero_for_aka=True, sort_tiles=True)
+                return MeldGroup("kakan", MELD_TYPE_CN["kakan"], tiles_all, mpsz, called_tile=called)
+            return None
+
+        if kinds.count("sideways") == 1 and kinds.count("upright") == 2 and len(tiles_all) == 3:
+            norm_codes = [_norm_meld_code(t.code) for t in tiles_all]
+            called_idx = kinds.index("sideways")
+            called_code = tiles_all[called_idx].code
+            mpsz = format_mpsz([t.code for t in tiles_all], use_zero_for_aka=True, sort_tiles=True)
+            if len(set(norm_codes)) == 1:
+                return MeldGroup("pon", MELD_TYPE_CN["pon"], tiles_all, mpsz, called_tile=called_code)
+            # 吃：仅允许在上家来牌（最左侧槽位横置）且同花色三连张
+            suits = {c[1] for c in norm_codes if len(c) == 2}
+            if len(suits) == 1 and next(iter(suits)) in ("m", "p", "s"):
+                nums = sorted(int(c[0]) for c in norm_codes)
+                if nums[1] == nums[0] + 1 and nums[2] == nums[1] + 1:
+                    return MeldGroup("chi", MELD_TYPE_CN["chi"], tiles_all, mpsz, called_tile=called_code)
+            if allow_open_fallback:
+                return MeldGroup("open", MELD_TYPE_CN["open"], tiles_all, mpsz, called_tile=called_code)
+            return None
+        return None
+
+    if n_slots == 4 and len(tiles_all) == 4:
+        if kinds == ["back", "upright", "upright", "back"]:
+            mid_codes = [tiles_all[1].code, tiles_all[2].code]
+            norm_mid = [_norm_meld_code(c) for c in mid_codes]
+            if norm_mid[0] == norm_mid[1]:
+                inf_code = mid_codes[1] if mid_codes[1][0] != "0" else mid_codes[0]
+                inf_conf = 0.5 * (tiles_all[1].confidence + tiles_all[2].confidence)
+                fixed_tiles = [
+                    MeldTile(inf_code, inf_conf, tiles_all[0].bbox_stage, tiles_all[0].quad_stage, is_face_down=True),
+                    tiles_all[1],
+                    tiles_all[2],
+                    MeldTile(inf_code, inf_conf, tiles_all[3].bbox_stage, tiles_all[3].quad_stage, is_face_down=True),
+                ]
+                mpsz = format_mpsz([t.code for t in fixed_tiles], use_zero_for_aka=True, sort_tiles=True)
+                return MeldGroup("ankan", MELD_TYPE_CN["ankan"], fixed_tiles, mpsz, called_tile=None)
+            if allow_open_fallback:
+                mpsz = format_mpsz([t.code for t in tiles_all], use_zero_for_aka=True, sort_tiles=True)
+                return MeldGroup("ankan", MELD_TYPE_CN["ankan"], tiles_all, mpsz, called_tile=None)
+            return None
+
+        if kinds.count("sideways") == 1 and kinds.count("upright") == 3:
+            norm_codes = [_norm_meld_code(t.code) for t in tiles_all]
+            called_idx = kinds.index("sideways")
+            called_code = tiles_all[called_idx].code
+            mpsz = format_mpsz([t.code for t in tiles_all], use_zero_for_aka=True, sort_tiles=True)
+            if len(set(norm_codes)) == 1:
+                return MeldGroup("minkan", MELD_TYPE_CN["minkan"], tiles_all, mpsz, called_tile=called_code)
+            if allow_open_fallback:
+                return MeldGroup("minkan", MELD_TYPE_CN["minkan"], tiles_all, mpsz, called_tile=called_code)
+            return None
+        return None
+
+    return None
+
+
+def _group_meld_slots(slots: List[Dict[str, object]]) -> List[MeldGroup]:
+    """
+    通过动态规划将左到右的副露槽位序列划分为若干合法副露组（吃/碰/明杠/加杠/暗杠），
+    返回按鸣牌先后排序的副露组列表（雀魂桌面最右侧最早鸣牌排在最前）。
+    """
+    m = len(slots)
+    if m < 3:
+        return []
+
+    def _solve_dp(allow_open: bool) -> Optional[List[MeldGroup]]:
+        dp: List[Optional[Tuple[float, List[MeldGroup]]]] = [None] * (m + 1)
+        dp[0] = (0.0, [])
+        for i in range(m):
+            cur = dp[i]
+            if cur is None:
+                continue
+            cur_score, cur_groups = cur
+            for size in (3, 4):
+                if i + size > m:
+                    continue
+                grp = _classify_meld_window(slots[i:i + size], allow_open_fallback=allow_open)
+                if grp is None:
+                    continue
+                grp_conf = float(np.mean([t.confidence for t in grp.tiles]))
+                type_bonus = 0.0 if grp.meld_type == "open" else 1.0
+                cand_score = cur_score + size + type_bonus + 0.1 * grp_conf
+                prev = dp[i + size]
+                if prev is None or cand_score > prev[0]:
+                    dp[i + size] = (cand_score, cur_groups + [grp])
+        return dp[m][1] if dp[m] is not None else None
+
+    exact = _solve_dp(allow_open=False)
+    if exact is not None:
+        return list(reversed(exact))
+
+    relaxed = _solve_dp(allow_open=True)
+    if relaxed is not None:
+        return list(reversed(relaxed))
+
+    return []
+
+
 # ============================================================================
 # 37种日麻牌面高精度分类器（颜色解耦 + 拓扑几何不变量 + 多字体笔迹模板融合）
 # ============================================================================
@@ -2155,18 +2830,29 @@ class RiichiTileClassifier:
         return float(np.median(ratios)) > 1.48
 
     @staticmethod
-    def _strip_edge_seam_artifacts(mask: np.ndarray) -> np.ndarray:
-        """剥离低分辨率舍牌外围残留的紧贴边界窄条拼缝/立体暗边噪点"""
+    def _strip_edge_seam_artifacts(
+        mask: np.ndarray,
+        color_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """剥离低分辨率舍牌外围残留的紧贴边界窄条拼缝/立体暗边噪点（保留贴边彩色花纹主体）"""
         h, w = mask.shape
         n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
         out = mask.copy()
         for lbl in range(1, n_lbl):
-            x, y, bw, bh, _ = stats[lbl]
+            x, y, bw, bh, area = stats[lbl]
             x2, y2 = x + bw, y + bh
+            comp_mask = labels == lbl
+            if color_mask is not None and area > 0:
+                chroma_ratio = float(color_mask[comp_mask].mean())
+                if chroma_ratio >= 0.25 and (
+                    ((x <= 3 or x2 >= w - 3) and bw >= int(0.10 * w))
+                    or ((y <= 3 or y2 >= h - 3) and bh >= int(0.08 * h))
+                ):
+                    continue
             if (x <= 3 and bw <= int(0.28 * w)) or (x2 >= w - 3 and bw <= int(0.28 * w)):
-                out[labels == lbl] = False
+                out[comp_mask] = False
             elif (y <= 3 and bh <= int(0.20 * h)) or (y2 >= h - 3 and bh <= int(0.20 * h)):
-                out[labels == lbl] = False
+                out[comp_mask] = False
         return out
 
     def classify_tile(
@@ -2213,7 +2899,11 @@ class RiichiTileClassifier:
         is_ink = (absorb > 48.0) | ((Sc > 65) & (Vc < 228))
         is_ink = cv2.morphologyEx(is_ink.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((2, 2), dtype=np.uint8)) > 0
         if is_small:
-            is_ink = self._strip_edge_seam_artifacts(is_ink)
+            chroma_rg = (
+                (((Hc <= 16) | (Hc >= 160)) & (Sc >= 46) & (Vc >= 44) & ((R_ch.astype(np.int16) - G_ch.astype(np.int16)) > 20))
+                | ((Hc >= 34) & (Hc <= 95) & (Sc >= 34) & (Vc >= 34) & ((G_ch.astype(np.int16) - R_ch.astype(np.int16)) >= 8))
+            )
+            is_ink = self._strip_edge_seam_artifacts(is_ink, color_mask=chroma_rg)
 
         ink_ratio = float(is_ink.mean())
         # 1. 白板 (5z)：牌面几乎全白无墨迹
@@ -2473,7 +3163,7 @@ class RiichiTileClassifier:
             rel_red_mid = red_mid_col_share
             green_left = float(green[:, :int(0.35 * W)].mean())
             green_right = float(green[:, int(0.65 * W):].mean())
-        if rel_red_mid > 0.72 and red_y_span > 0.60 and green_left > 0.06 and green_right > 0.06:
+        if rel_red_mid > 0.72 and red_y_span > 0.50 and red_mid_row_share < 0.72 and green_left > 0.06 and green_right > 0.06:
             return "9s", 0.97
 
         # D5. 中心红图案类：5p / 5s / 3p / 1p / 1s(幺鸡)
@@ -2487,10 +3177,12 @@ class RiichiTileClassifier:
         # 四角全有冷色元素、且冷色不在十字中轴出现（中心留给独立红五元素）：5p 或 5s
         if (
             min(tl, tr, bl, br) > 0.045
-            and cool_mid_x < 0.075
-            and cool_mid_y < 0.075
+            and (
+                (cool_mid_x < 0.075 and cool_mid_y < 0.075)
+                or (min(tl, tr, bl, br) > 0.18 and cool_mid_y < 0.03 and cool_mid_x < 0.18)
+            )
             and red_mid_col_share > 0.55
-            and red_mid_row_share > 0.48
+            and red_mid_row_share > 0.42
         ):
             if (g_frac > 0.42 and d_frac < 0.12) or self._is_stick_vs_circle(cool):
                 return "5s", 0.96
@@ -2528,15 +3220,17 @@ def analyze_mahjong_image(
     classifier: Optional[RiichiTileClassifier] = None,
     recognize_hand: bool = True,
     recognize_rivers: bool = True,
+    recognize_melds: bool = True,
     from_screen: bool = False,
 ) -> HandRecognitionResult:
-    """输入窗口或屏幕缓冲区图像 (BGR)，输出下部手牌与四家牌河完整识别结果"""
+    """输入窗口或屏幕缓冲区图像 (BGR)，输出下部手牌、四家牌河与四家副露完整识别结果"""
     if classifier is None:
         classifier = RiichiTileClassifier()
 
     stage_bgr, stage_rect = extract_active_stage(client_bgr)
 
     rivers: Dict[str, PlayerRiverResult] = {}
+    compass_quad: Optional[np.ndarray] = None
     compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = None
     if recognize_rivers:
         compass_quad, rivers_raw = segment_discard_rivers(stage_bgr)
@@ -2579,11 +3273,16 @@ def analyze_mahjong_image(
             )
         has_compass = compass_quad_stage is not None
     else:
-        has_compass = detect_table_compass(stage_bgr) is not None
+        compass_quad = detect_table_compass(stage_bgr)
+        if compass_quad is not None:
+            compass_quad_stage = tuple((float(pt[0]), float(pt[1])) for pt in compass_quad)
+        has_compass = compass_quad is not None
 
     detected_tiles: List[DetectedTile] = []
+    hand_bboxes_all: List[Tuple[int, int, int, int]] = []
     if recognize_hand and (not from_screen or has_compass):
         segmented = segment_bottom_hand_tiles(stage_bgr)
+        hand_bboxes_all = [bbox for bbox, _ in segmented]
         for bbox, is_drawn in segmented:
             x1, y1, x2, y2 = bbox
             crop = stage_bgr[y1:y2, x1:x2]
@@ -2601,6 +3300,46 @@ def analyze_mahjong_image(
 
     if from_screen and not has_compass:
         detected_tiles = []
+
+    melds: Dict[str, PlayerMeldsResult] = {}
+    if recognize_melds:
+        melds_raw = (
+            segment_player_melds(
+                stage_bgr,
+                compass_quad=compass_quad,
+                hand_bboxes=(hand_bboxes_all if recognize_hand else None),
+            )
+            if (has_compass and (not from_screen or has_compass))
+            else {s: [] for s in RIVER_SEAT_ORDER}
+        )
+        for seat in RIVER_SEAT_ORDER:
+            slots = melds_raw.get(seat, [])
+            for slot in slots:
+                classified_tiles: List[MeldTile] = []
+                for t_info in slot["tiles"]:  # type: ignore[attr-defined]
+                    if t_info["is_face_down"]:
+                        code, conf = "5z", 0.0
+                    else:
+                        code, conf = classifier.classify_tile(t_info["crop_bgr"], is_low_res=True)
+                    classified_tiles.append(
+                        MeldTile(
+                            code=code,
+                            confidence=conf,
+                            bbox_stage=t_info["bbox_stage"],
+                            quad_stage=t_info["quad_stage"],
+                            is_called=bool(t_info["is_called"]),
+                            is_kakan_added=bool(t_info["is_kakan_added"]),
+                            is_face_down=bool(t_info["is_face_down"]),
+                        )
+                    )
+                slot["tiles_classified"] = classified_tiles
+            seat_groups = _group_meld_slots(slots)
+            melds[seat] = PlayerMeldsResult(
+                seat=seat,
+                seat_cn=RIVER_SEAT_CN[seat],
+                melds=seat_groups,
+                mpsz_list=[g.mpsz for g in seat_groups],
+            )
 
     all_codes = [t.code for t in detected_tiles]
     # 手牌本身在雀魂界面中默认已理牌（右侧摸牌除外），合并记法按日麻标准理牌输出
@@ -2625,6 +3364,7 @@ def analyze_mahjong_image(
         compass_quad_stage=compass_quad_stage,
         drawn_tile=drawn_tile,
         mahjong_detected=mahjong_detected,
+        melds=melds,
     )
 
 
@@ -2634,6 +3374,7 @@ def capture_and_analyze_screen(
     classifier: Optional[RiichiTileClassifier] = None,
     recognize_hand: bool = True,
     recognize_rivers: bool = True,
+    recognize_melds: bool = True,
     screen_bgr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, HandRecognitionResult]:
     """
@@ -2647,6 +3388,7 @@ def capture_and_analyze_screen(
         classifier=classifier,
         recognize_hand=recognize_hand,
         recognize_rivers=recognize_rivers,
+        recognize_melds=recognize_melds,
         from_screen=True,
     )
     return screen_bgr, result
@@ -2657,7 +3399,7 @@ def save_debug_visualization(
     result: HandRecognitionResult,
     out_path: Path,
 ) -> None:
-    """在原图上绘制手牌与四家牌河检测框及识别出的 MPSZ 编码，便于人工核对"""
+    """在原图上绘制手牌、四家牌河与四家副露检测框及识别出的 MPSZ 编码，便于人工核对"""
     vis = client_bgr.copy()
     sx1, sy1, _, _ = result.stage_rect
 
@@ -2706,6 +3448,39 @@ def save_debug_visualization(
             cv2.rectangle(vis, (lx - 1, ly - th_txt - 1), (lx + tw_txt + 1, ly + 2), (20, 20, 20), -1)
             cv2.putText(vis, label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
 
+    for seat in RIVER_SEAT_ORDER:
+        mres = result.melds.get(seat)
+        if mres is None:
+            continue
+        for grp in mres.melds:
+            for t in grp.tiles:
+                color = (0, 215, 255) if (t.is_called or t.is_kakan_added) else (255, 190, 90)
+                if t.is_face_down:
+                    color = (180, 180, 180)
+                pts = np.array(
+                    [[sx1 + x, sy1 + y] for x, y in t.quad_stage],
+                    dtype=np.int32,
+                )
+                cv2.polylines(vis, [pts], True, color, 2, cv2.LINE_AA)
+                gx1 = sx1 + t.bbox_stage[0]
+                gy1 = sy1 + t.bbox_stage[1]
+                gy2 = sy1 + t.bbox_stage[3]
+                if t.is_face_down:
+                    label = f"{t.code}#"
+                elif t.is_kakan_added:
+                    label = f"{t.code}+"
+                elif t.is_called:
+                    label = f"{t.code}*"
+                else:
+                    label = t.code
+                if seat == "across":
+                    lx, ly = gx1, min(vis.shape[0] - 4, gy2 + 12)
+                else:
+                    lx, ly = gx1, max(16, gy1 - 3)
+                (tw_txt, th_txt), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+                cv2.rectangle(vis, (lx - 1, ly - th_txt - 1), (lx + tw_txt + 1, ly + 2), (20, 20, 20), -1)
+                cv2.putText(vis, label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
+
     for t in result.tiles:
         x1, y1, x2, y2 = t.bbox_stage
         gx1, gy1, gx2, gy2 = sx1 + x1, sy1 + y1, sx1 + x2, sy1 + y2
@@ -2736,6 +3511,9 @@ def save_debug_visualization(
         if result.rivers:
             river_counts = "/".join(str(len(result.rivers[s].tiles)) if s in result.rivers else "0" for s in RIVER_SEAT_ORDER)
             parts.append(f"Rivers: {river_counts}")
+        if result.melds and any(result.melds[s].melds for s in RIVER_SEAT_ORDER if s in result.melds):
+            meld_counts = "/".join(str(len(result.melds[s].melds)) if s in result.melds else "0" for s in RIVER_SEAT_ORDER)
+            parts.append(f"Melds: {meld_counts}")
         summary = " | ".join(parts) if parts else "No tiles detected"
         summary_color = (80, 255, 120)
     (sum_w, _), _ = cv2.getTextSize(summary, cv2.FONT_HERSHEY_SIMPLEX, 0.78, 2)
@@ -2800,6 +3578,19 @@ def print_recognition_report(result: HandRecognitionResult, source_desc: str) ->
                 f"| 中文: {' '.join(seq_cn)}"
             )
 
+    if result.melds:
+        print("--- 副露识别结果 ---")
+        for seat in RIVER_SEAT_ORDER:
+            mres = result.melds.get(seat)
+            if mres is None or not mres.melds:
+                print(f"{RIVER_SEAT_CN[seat]} (0 组): (无)")
+                continue
+            grp_descs = [
+                f"{g.meld_type_cn}[{g.mpsz}](鸣{g.called_tile})" if g.called_tile else f"{g.meld_type_cn}[{g.mpsz}]"
+                for g in mres.melds
+            ]
+            print(f"{mres.seat_cn} ({len(mres.melds)} 组): {' '.join(grp_descs)}")
+
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     # 确保 Windows 终端 UTF-8 中文正常输出
@@ -2809,7 +3600,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="雀魂麻将窗口下部手牌与四家牌河识别工具（输出日麻 MPSZ 记录法）")
+    parser = argparse.ArgumentParser(description="雀魂麻将窗口下部手牌、四家牌河与副露识别工具（输出日麻 MPSZ 记录法）")
     parser.add_argument("--window-title", default="雀魂麻将", help="要查找的窗口标题关键字（默认：雀魂麻将）")
     parser.add_argument("--image", default=None, help="可选：直接分析指定的本地截图路径，跳过实时窗口截取")
     parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
@@ -2818,6 +3609,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-save", action="store_true", help="不保存调试截图")
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
+    parser.add_argument("--no-melds", action="store_true", help="跳过四家副露识别")
     args = parser.parse_args(argv)
 
     debug_dir = Path(args.debug_dir)
@@ -2859,6 +3651,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         client_bgr,
         recognize_hand=not args.no_hand,
         recognize_rivers=not args.no_rivers,
+        recognize_melds=not args.no_melds,
         from_screen=from_screen,
     )
     print_recognition_report(result, source_desc)

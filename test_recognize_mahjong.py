@@ -43,6 +43,12 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
             "across": "9s47z9m8p138m2s",
             "left": "8s31z20m31s7p",
         },
+        "melds": {
+            "self": [],
+            "right": [("pon", "999s", "9s")],
+            "across": [("chi", "567p", "7p"), ("pon", "888s", "8s")],
+            "left": [],
+        },
     },
     "明杆.png": {
         "hand_codes": ["3m", "9m", "9m", "3p", "3p", "9p", "2s", "8s", "1z", "4z", "8m"],
@@ -60,6 +66,12 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
             "right": "9s",
             "across": "9p1s",
             "left": "1m",
+        },
+        "melds": {
+            "self": [("kakan", "3333z", "3z")],
+            "right": [],
+            "across": [],
+            "left": [],
         },
     },
 }
@@ -124,6 +136,10 @@ class TestMahjongRecognition(unittest.TestCase):
                 self.assertIn(seat, res.rivers)
                 for dt in res.rivers[seat].tiles:
                     self.assertIn(dt.code, rm.TILE_CN_NAMES, f"{img_path.name}:{seat} invalid river code {dt.code}")
+                self.assertIn(seat, res.melds)
+                for mg in res.melds[seat].melds:
+                    for mt in mg.tiles:
+                        self.assertIn(mt.code, rm.TILE_CN_NAMES, f"{img_path.name}:{seat} invalid meld code {mt.code}")
 
             exp = EXPECTED_TEST_DATA.get(img_path.name)
             if exp is None:
@@ -145,10 +161,16 @@ class TestMahjongRecognition(unittest.TestCase):
 
             exp_rivers = exp["rivers"]
             exp_mpsz = exp["rivers_mpsz"]
+            exp_melds = exp["melds"]
             for seat in rm.RIVER_SEAT_ORDER:
                 river = res.rivers[seat]
                 self.assertEqual([t.code for t in river.tiles], exp_rivers[seat], f"{img_path.name}:{seat}")
                 self.assertEqual(river.mpsz_ordered, exp_mpsz[seat], f"{img_path.name}:{seat} mpsz")
+                got_melds = [
+                    (m.meld_type, m.mpsz, m.called_tile)
+                    for m in res.melds[seat].melds
+                ]
+                self.assertEqual(got_melds, exp_melds[seat], f"{img_path.name}:{seat} melds")
 
             if img_path.name == "吃碰.png":
                 # Verify tsumogiri vs bright tedashi discrimination on 吃碰.png
@@ -466,6 +488,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(res.tiles, [])
             for seat in rm.RIVER_SEAT_ORDER:
                 self.assertEqual(res.rivers[seat].tiles, [])
+                self.assertEqual(res.melds[seat].melds, [])
 
     def test_screen_buffer_embedded_mahjong_window(self) -> None:
         sh, sw = self.chipeng_stage.shape[:2]
@@ -532,6 +555,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIsNone(res.drawn_tile, name)
             for seat in rm.RIVER_SEAT_ORDER:
                 self.assertEqual(res.rivers[seat].tiles, [], f"{name}:{seat}")
+                self.assertEqual(res.melds[seat].melds, [], f"{name}:{seat} melds")
 
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -670,6 +694,81 @@ class TestMahjongRecognition(unittest.TestCase):
             p_ts, _ = self.clf.classify_tile(ts, is_low_res=True)
             self.assertEqual(p_ts, code, f"tsumogiri synthetic {code} -> {p_ts}")
 
+    def test_meld_all_four_seats_and_all_five_types(self) -> None:
+        # 1) Real 吃碰.png & 明杆.png melds across self, right, across
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_hand=False, recognize_rivers=False)
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_cp.melds["right"].melds], [("pon", "999s", "9s")])
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_cp.melds["across"].melds], [("chi", "567p", "7p"), ("pon", "888s", "8s")])
+        self.assertEqual(res_cp.melds["self"].melds, [])
+        self.assertEqual(res_cp.melds["left"].melds, [])
+
+        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_hand=False, recognize_rivers=False)
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_mg.melds["self"].melds], [("kakan", "3333z", "3z")])
+        self.assertTrue(any(t.is_kakan_added for t in res_mg.melds["self"].melds[0].tiles))
+
+        # 2) Synthetic left-seat meld projected via table-center 180-deg symmetry in orthographic space
+        compass = rm.detect_table_compass(self.chipeng_stage)
+        self.assertIsNotNone(compass)
+        S, C, CANVAS = 360.0, 1200.0, 2400
+        dst_sq = np.array(
+            [[C - S * 0.5, C - S * 0.5], [C + S * 0.5, C - S * 0.5],
+             [C + S * 0.5, C + S * 0.5], [C - S * 0.5, C + S * 0.5]],
+            dtype=np.float32,
+        )
+        H_mat = cv2.getPerspectiveTransform(compass, dst_sq)
+        H_inv = np.linalg.inv(H_mat)
+        warped = cv2.warpPerspective(self.chipeng_stage, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_CUBIC)
+        warped_180 = cv2.rotate(warped, cv2.ROTATE_180)
+        # Left meld zone corresponds to right's [y in C-2.15*S..C-1.25*S, x in C+1.65*S..C+2.38*S] rotated 180 deg
+        lx1, lx2 = int(round(C - 2.38 * S)), int(round(C - 1.65 * S))
+        ly1, ly2 = int(round(C + 1.25 * S)), int(round(C + 2.15 * S))
+        mask_l = np.zeros((CANVAS, CANVAS), dtype=np.uint8)
+        mask_l[ly1:ly2, lx1:lx2] = 255
+        sh, sw = self.chipeng_stage.shape[:2]
+        reproj = cv2.warpPerspective(warped_180, H_inv, (sw, sh), flags=cv2.INTER_CUBIC)
+        reproj_mask = cv2.warpPerspective(mask_l, H_inv, (sw, sh), flags=cv2.INTER_NEAREST) > 0
+        syn_left = self.chipeng_stage.copy()
+        syn_left[reproj_mask] = reproj[reproj_mask]
+        res_left = rm.analyze_mahjong_image(syn_left, classifier=self.clf, recognize_hand=False, recognize_rivers=False)
+        self.assertEqual(
+            [(m.meld_type, m.mpsz, m.called_tile) for m in res_left.melds["left"].melds],
+            [("pon", "999s", "9s")],
+        )
+
+        # 3) Unit test _group_meld_slots for all 5 meld types (chi/pon/minkan/kakan/ankan) & multi-meld DP
+        def _mt(code: str, called: bool = False, added: bool = False, back: bool = False) -> rm.MeldTile:
+            return rm.MeldTile(
+                code=code, confidence=0.95, bbox_stage=(0, 0, 10, 10),
+                quad_stage=((0, 0), (10, 0), (10, 10), (0, 10)),
+                is_called=called, is_kakan_added=added, is_face_down=back,
+            )
+
+        def _slot(kind: str, codes: List[str], called: bool = False, back: bool = False) -> Dict[str, object]:
+            tiles = [_mt(c, called=called, added=(kind == "stacked" and idx == 0), back=back) for idx, c in enumerate(codes)]
+            return {"kind": kind, "tiles_classified": tiles}
+
+        g_chi = rm._group_meld_slots([_slot("sideways", ["5p"], called=True), _slot("upright", ["6p"]), _slot("upright", ["7p"])])
+        self.assertEqual([(g.meld_type, g.mpsz, g.called_tile) for g in g_chi], [("chi", "567p", "5p")])
+
+        g_pon = rm._group_meld_slots([_slot("upright", ["8s"]), _slot("sideways", ["8s"], called=True), _slot("upright", ["8s"])])
+        self.assertEqual([(g.meld_type, g.mpsz, g.called_tile) for g in g_pon], [("pon", "888s", "8s")])
+
+        g_minkan = rm._group_meld_slots([_slot("sideways", ["1z"], called=True), _slot("upright", ["1z"]), _slot("upright", ["1z"]), _slot("upright", ["1z"])])
+        self.assertEqual([(g.meld_type, g.mpsz, g.called_tile) for g in g_minkan], [("minkan", "1111z", "1z")])
+
+        g_kakan = rm._group_meld_slots([_slot("upright", ["3z"]), _slot("stacked", ["3z", "3z"], called=True), _slot("upright", ["3z"])])
+        self.assertEqual([(g.meld_type, g.mpsz, g.called_tile) for g in g_kakan], [("kakan", "3333z", "3z")])
+        self.assertTrue(any(t.is_kakan_added for t in g_kakan[0].tiles))
+
+        g_ankan = rm._group_meld_slots([_slot("back", ["7z"], back=True), _slot("upright", ["7z"]), _slot("upright", ["7z"]), _slot("back", ["7z"], back=True)])
+        self.assertEqual([(g.meld_type, g.mpsz, g.called_tile) for g in g_ankan], [("ankan", "7777z", None)])
+
+        g_combo = rm._group_meld_slots([
+            _slot("sideways", ["5p"], called=True), _slot("upright", ["6p"]), _slot("upright", ["7p"]),
+            _slot("back", ["1m"], back=True), _slot("upright", ["1m"]), _slot("upright", ["1m"]), _slot("back", ["1m"], back=True),
+        ])
+        self.assertEqual([(g.meld_type, g.mpsz) for g in g_combo], [("ankan", "1111m"), ("chi", "567p")])
+
     def test_cli_flags_and_error_handling(self) -> None:
         script = str(REPO_DIR / "recognize_mahjong.py")
         chipeng_path = TEST_DATA_DIR / "吃碰.png"
@@ -684,6 +783,10 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], proc_all.stdout)
         self.assertIn("牌河识别结果", proc_all.stdout)
         self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["rivers_mpsz"]["across"], proc_all.stdout)
+        self.assertIn("副露识别结果", proc_all.stdout)
+        self.assertIn("吃[567p](鸣7p)", proc_all.stdout)
+        self.assertIn("碰[888s](鸣8s)", proc_all.stdout)
+        self.assertIn("碰[999s](鸣9s)", proc_all.stdout)
 
         proc_no_r = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-rivers", "--no-save"],
@@ -692,6 +795,16 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(proc_no_r.returncode, 0, proc_no_r.stderr)
         self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], proc_no_r.stdout)
         self.assertNotIn("牌河识别结果", proc_no_r.stdout)
+        self.assertIn("副露识别结果", proc_no_r.stdout)
+        self.assertIn("加杠[3333z](鸣3z)", proc_no_r.stdout)
+
+        proc_no_m = subprocess.run(
+            [sys.executable, script, "--image", str(minggan_path), "--no-melds", "--no-save"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_no_m.returncode, 0, proc_no_m.stderr)
+        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], proc_no_m.stdout)
+        self.assertNotIn("副露识别结果", proc_no_m.stdout)
 
         proc_no_h = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-hand", "--no-save"],
