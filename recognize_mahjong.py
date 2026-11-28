@@ -2056,6 +2056,9 @@ class RiichiTileClassifier:
         # 结构不变量区分 東 / 南 / 西 / 北：
         # 1) 北：左右分离（爿+匕），竖直中轴线笔迹密度低，且无封闭外框
         mid_col = float(crop[:, int(0.44 * gw):int(0.56 * gw)].mean())
+        valley_x = self._center_valley_x(crop, half_win=7)
+        if valley_x < 0.08:
+            return "4z", 0.98
         # 2) 西：顶部即为宽平横画，顶端无中央竖画凸出
         top_slice = crop[:max(2, int(0.15 * gh)), :]
         top_xs = np.where(top_slice.sum(axis=0) > 0)[0]
@@ -2067,9 +2070,9 @@ class RiichiTileClassifier:
         low_center = float(crop[int(0.68 * gh):int(0.95 * gh), int(0.43 * gw):int(0.57 * gw)].mean())
 
         bonuses = {"東": 0.0, "南": 0.0, "西": 0.0, "北": 0.0}
-        if mid_col < 0.16:
+        if mid_col < 0.22:
             bonuses["北"] += 0.18
-        if top_span > 0.58 and top_mid > 0.20:
+        if top_span > 0.58 and top_mid > 0.20 and valley_x >= 0.12:
             bonuses["西"] += 0.16
         if top_span < 0.42 and low_left > 0.45 and low_right > 0.45:
             bonuses["南"] += 0.15
@@ -2390,13 +2393,13 @@ class RiichiTileClassifier:
                 float(cool.mean(axis=0)[int(0.60 * W):int(0.86 * W)].max()),
                 1e-4,
             )
-            if y_span > 0.66 and sym_lr > 0.65 and sym_ud > 0.65 and (
-                mid_x < 0.030 or (sym_lr > 0.76 and sym_ud > 0.68) or (sym_lr > 0.70 and sym_ud > 0.70 and mid_x < 0.55 * side_col_max)
+            if y_span > 0.66 and sym_lr > 0.65 and sym_ud > 0.62 and (
+                mid_x < 0.030 or (sym_lr > 0.76 and sym_ud > 0.62) or (sym_lr > 0.70 and sym_ud > 0.70 and mid_x < 0.55 * side_col_max)
             ):
                 return "8p", 0.97
 
-            # 1s 在极小牌河截图下红色蝴蝶结可能被抗锯齿吞没（r_frac < 0.05），表现为高绿占比 + 黑描边 + 中带非空
-            if g_frac > 0.45 and mid_y >= 0.05 and d_frac >= 0.10:
+            # 1s 在极小牌河截图下红色蝴蝶结可能被抗锯齿吞没（r_frac < 0.05），表现为高绿占比 + 中带非空 + 少量黑/红边缘
+            if g_frac > 0.45 and mid_y >= 0.05 and (d_frac >= 0.06 or r_frac >= 0.02):
                 return "1s", 0.90
 
             return self._classify_wind_kanji(cool)
@@ -2811,7 +2814,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--image", default=None, help="可选：直接分析指定的本地截图路径，跳过实时窗口截取")
     parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
     parser.add_argument("--monitor", type=int, default=None, help="配合 --screen 使用：显示器编号（默认为主屏；0=全虚拟桌面；1,2,...=指定显示器）")
-    parser.add_argument("--debug-dir", default="debug_output", help="保存截图与识别标注图的目录（默认：debug_output）")
+    parser.add_argument("--debug-dir", default="test_data", help="保存截图与识别标注图的目录（默认：test_data）")
     parser.add_argument("--no-save", action="store_true", help="不保存调试截图")
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
@@ -2862,12 +2865,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if not args.no_save:
         debug_dir.mkdir(parents=True, exist_ok=True)
-        raw_out = debug_dir / "captured_window.png"
-        vis_out = debug_dir / "detected_hand_debug.png"
-        if img_path is None or img_path.resolve() != raw_out.resolve():
+        if img_path is None:
+            raw_name = "captured_screen.png" if from_screen else "captured_window.png"
+            vis_name = "detected_screen_debug.png" if from_screen else "detected_window_debug.png"
+            raw_out = debug_dir / raw_name
             ok, enc = cv2.imencode(".png", client_bgr)
             if ok:
                 raw_out.write_bytes(enc.tobytes())
+        else:
+            vis_name = f"{img_path.stem}_debug.png"
+        vis_out = debug_dir / vis_name
         save_debug_visualization(client_bgr, result, vis_out)
         print(f"调试标注图已保存至: {vis_out.resolve()}")
 
