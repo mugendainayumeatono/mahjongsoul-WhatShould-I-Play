@@ -109,6 +109,11 @@ class TestMahjongRecognition(unittest.TestCase):
         for img_path in images:
             img_bgr = _read_bgr(img_path)
             res = rm.analyze_mahjong_image(img_bgr, classifier=self.clf)
+            if img_path.name not in {"captured_window.png", "captured_screen.png"}:
+                debug_out = TEST_DATA_DIR / f"{img_path.stem}_debug.png"
+                rm.save_debug_visualization(img_bgr, res, debug_out)
+                self.assertTrue(debug_out.exists(), debug_out.name)
+                self.assertEqual(_read_bgr(debug_out).shape, img_bgr.shape, debug_out.name)
             self.assertLessEqual(len(res.tiles), 14, f"{img_path.name}: too many hand tiles")
             for t in res.tiles:
                 self.assertIn(t.code, rm.TILE_CN_NAMES, f"{img_path.name}: invalid hand code {t.code}")
