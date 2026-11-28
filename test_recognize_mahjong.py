@@ -4,10 +4,13 @@
 Automated unit and integration tests for Mahjong Soul hand and discard river recognition.
 """
 
+import io
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -48,13 +51,17 @@ class TestMahjongRecognition(unittest.TestCase):
         cls.sample_bgr, cls.embedded_rect = rm.extract_active_stage(cls.full_bgr)
 
     def test_real_screenshot_hand_and_four_rivers(self) -> None:
-        # Full 1920x1080 desktop screenshot containing floating Mahjong Soul window
         res = rm.analyze_mahjong_image(self.full_bgr, classifier=self.clf)
+        self.assertTrue(res.mahjong_detected)
         self.assertEqual(res.stage_rect, self.embedded_rect)
-        self.assertLessEqual(abs(res.stage_rect[0] - 1050), 4)
-        self.assertLessEqual(abs(res.stage_rect[1] - 54), 4)
-        self.assertLessEqual(abs(res.stage_rect[2] - 1846), 4)
-        self.assertLessEqual(abs(res.stage_rect[3] - 651), 4)
+        if self.full_bgr.shape[1] >= 1600:
+            self.assertLessEqual(abs(res.stage_rect[0] - 1050), 4)
+            self.assertLessEqual(abs(res.stage_rect[1] - 54), 4)
+            self.assertLessEqual(abs(res.stage_rect[2] - 1846), 4)
+            self.assertLessEqual(abs(res.stage_rect[3] - 651), 4)
+        else:
+            fh, fw = self.full_bgr.shape[:2]
+            self.assertEqual(res.stage_rect, (0, 0, fw, fh))
         self.assertIsNotNone(res.compass_quad_stage)
         self.assertEqual(len(res.tiles), 13)
         self.assertEqual([t.code for t in res.tiles], EXPECTED_HAND_CODES)
@@ -314,10 +321,112 @@ class TestMahjongRecognition(unittest.TestCase):
         for val in (30, 50, 180):
             blank = np.full((600, 800, 3), val, dtype=np.uint8)
             res = rm.analyze_mahjong_image(blank, classifier=self.clf)
+            self.assertFalse(res.mahjong_detected)
             self.assertIsNone(res.compass_quad_stage)
             self.assertEqual(res.tiles, [])
             for seat in rm.RIVER_SEAT_ORDER:
                 self.assertEqual(res.rivers[seat].tiles, [])
+
+    def test_screen_buffer_embedded_mahjong_window(self) -> None:
+        sh, sw = self.sample_bgr.shape[:2]
+        # 1) 1920x1080 synthetic desktop with browser-like dark background + bottom white bar + embedded client
+        desktop_1080 = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        cv2.rectangle(desktop_1080, (100, 860), (950, 995), (236, 236, 232), -1)
+        x0, y0 = 1050, 54
+        desktop_1080[y0:y0 + sh, x0:x0 + sw] = self.sample_bgr
+        _, res_1080 = rm.capture_and_analyze_screen(screen_bgr=desktop_1080, classifier=self.clf)
+        self.assertTrue(res_1080.mahjong_detected)
+        self.assertIsNotNone(res_1080.compass_quad_stage)
+        self.assertLessEqual(abs(res_1080.stage_rect[0] - x0), 4)
+        self.assertLessEqual(abs(res_1080.stage_rect[1] - y0), 4)
+        self.assertLessEqual(abs(res_1080.stage_rect[2] - (x0 + sw)), 4)
+        self.assertLessEqual(abs(res_1080.stage_rect[3] - (y0 + sh)), 4)
+        self.assertEqual([t.code for t in res_1080.tiles], EXPECTED_HAND_CODES)
+        self.assertEqual(res_1080.mpsz_compact, EXPECTED_HAND_MPSZ)
+        self.assertIsNone(res_1080.drawn_tile)
+        for seat, expected_codes in EXPECTED_RIVERS.items():
+            self.assertEqual([t.code for t in res_1080.rivers[seat].tiles], expected_codes, f"1080p {seat}")
+
+        # 2) 3840x1080 dual-monitor virtual desktop with embedded client on secondary monitor
+        desktop_dual = np.full((1080, 3840, 3), 26, dtype=np.uint8)
+        dx0, dy0 = 2600, 180
+        desktop_dual[dy0:dy0 + sh, dx0:dx0 + sw] = self.sample_bgr
+        _, res_dual = rm.capture_and_analyze_screen(screen_bgr=desktop_dual, classifier=self.clf)
+        self.assertTrue(res_dual.mahjong_detected)
+        self.assertIsNotNone(res_dual.compass_quad_stage)
+        self.assertLessEqual(abs(res_dual.stage_rect[0] - dx0), 4)
+        self.assertLessEqual(abs(res_dual.stage_rect[1] - dy0), 4)
+        self.assertEqual(res_dual.mpsz_compact, EXPECTED_HAND_MPSZ)
+        self.assertIsNone(res_dual.drawn_tile)
+        for seat, expected_codes in EXPECTED_RIVERS.items():
+            self.assertEqual([t.code for t in res_dual.rivers[seat].tiles], expected_codes, f"dual {seat}")
+
+    def test_screen_buffer_no_mahjong_window(self) -> None:
+        # 1) Dark desktop with flat white bottom strip
+        dark_flat = np.full((1080, 1920, 3), 28, dtype=np.uint8)
+        cv2.rectangle(dark_flat, (300, 860), (1400, 995), (236, 236, 232), -1)
+
+        # 2) Dark desktop with white search/input bar containing thin text
+        dark_text = dark_flat.copy()
+        cv2.putText(dark_text, "Search Google or type a URL", (340, 940), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (60, 60, 60), 2)
+
+        # 3) Bright webpage with centered dark modal dialog
+        bright_modal = np.full((1080, 1920, 3), 245, dtype=np.uint8)
+        cv2.rectangle(bright_modal, (800, 350), (1120, 550), (42, 44, 50), -1)
+        cv2.putText(bright_modal, "Confirm Action", (830, 440), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (230, 230, 230), 2)
+
+        # 4) Random noise desktop
+        rng = np.random.default_rng(42)
+        noisy = rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8)
+
+        for name, img in [
+            ("dark_flat", dark_flat),
+            ("dark_text", dark_text),
+            ("bright_modal", bright_modal),
+            ("noisy", noisy),
+        ]:
+            _, res = rm.capture_and_analyze_screen(screen_bgr=img, classifier=self.clf)
+            self.assertFalse(res.mahjong_detected, f"{name} unexpectedly detected Mahjong")
+            self.assertIsNone(res.compass_quad_stage, name)
+            self.assertEqual(res.tiles, [], name)
+            self.assertIsNone(res.drawn_tile, name)
+            for seat in rm.RIVER_SEAT_ORDER:
+                self.assertEqual(res.rivers[seat].tiles, [], f"{name}:{seat}")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rm.print_recognition_report(res, f"屏幕缓冲区 ({name})")
+            self.assertIn("未在画面中检测到雀魂麻将对局窗口", buf.getvalue())
+
+    def test_capture_screen_buffer_api_and_cli_screen_mode(self) -> None:
+        with self.assertRaises(ValueError):
+            rm.capture_screen_buffer_bgr(bbox=(100, 100, 50, 200))
+        with self.assertRaises(ValueError):
+            rm.capture_screen_buffer_bgr(monitor_index=-1)
+
+        sh, sw = self.sample_bgr.shape[:2]
+        desktop_ok = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        desktop_ok[54:54 + sh, 1050:1050 + sw] = self.sample_bgr
+
+        buf_ok = io.StringIO()
+        with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(desktop_ok, (0, 0, 1920, 1080))):
+            with redirect_stdout(buf_ok):
+                rc_ok = rm.main(["--screen", "--no-save"])
+        self.assertEqual(rc_ok, 0)
+        self.assertIn(EXPECTED_HAND_MPSZ, buf_ok.getvalue())
+        self.assertIn("2s[立直]", buf_ok.getvalue())
+
+        desktop_none = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        buf_none = io.StringIO()
+        with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(desktop_none, (0, 0, 1920, 1080))):
+            with redirect_stdout(buf_none):
+                rc_none = rm.main(["--screen", "--no-save"])
+        self.assertEqual(rc_none, 3)
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", buf_none.getvalue())
+
+        with mock.patch.object(rm, "capture_screen_buffer_bgr", side_effect=RuntimeError("mock screen failure")):
+            rc_err = rm.main(["--screen", "--no-save"])
+        self.assertEqual(rc_err, 2)
 
     def test_synthetic_all_37_standard_tiles(self) -> None:
         font_path = self.clf._find_available_fonts()[0]

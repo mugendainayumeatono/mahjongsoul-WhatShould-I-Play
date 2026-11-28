@@ -32,6 +32,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 # Windows 平台按需导入 pywin32
 if sys.platform == "win32":
+    import win32api
     import win32con
     import win32gui
     import win32process
@@ -120,6 +121,7 @@ class HandRecognitionResult:
     rivers: Dict[str, PlayerRiverResult] = field(default_factory=dict)
     compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = None
     drawn_tile: Optional[DetectedTile] = None
+    mahjong_detected: bool = False
 
 
 def _tile_sort_key(code: str) -> Tuple[int, float, int]:
@@ -362,6 +364,155 @@ def capture_window_client_bgr(hwnd: int) -> np.ndarray:
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
+def list_display_monitors() -> List[Tuple[int, int, int, int]]:
+    """
+    枚举当前系统所有显示器的桌面坐标区域 [(left, top, right, bottom), ...]，
+    并将主显示器排在第一位（索引 0）。
+    """
+    if sys.platform != "win32":
+        return []
+    enable_dpi_awareness()
+    monitors: List[Tuple[bool, Tuple[int, int, int, int]]] = []
+    try:
+        for hmon, _, _ in win32api.EnumDisplayMonitors():
+            info = win32api.GetMonitorInfo(hmon)
+            rect = tuple(int(v) for v in info["Monitor"])
+            is_primary = bool(info.get("Flags", 0) & 1)
+            monitors.append((is_primary, rect))
+    except Exception:
+        pass
+    if not monitors:
+        w = int(win32api.GetSystemMetrics(0))
+        h = int(win32api.GetSystemMetrics(1))
+        if w > 0 and h > 0:
+            return [(0, 0, w, h)]
+        return []
+    monitors.sort(key=lambda item: (0 if item[0] else 1, item[1][0], item[1][1]))
+    return [rect for _, rect in monitors]
+
+
+def capture_screen_buffer_bgr(
+    monitor_index: Optional[int] = None,
+    bbox: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
+    """
+    直接从系统屏幕显示缓冲区 (GDI GetDC(0) + BitBlt CAPTUREBLT，异常或黑屏时回退 ImageGrab)
+    抓取屏幕图像，返回 (screen_bgr, (left, top, right, bottom))。
+
+    参数:
+        monitor_index: None 表示主显示器；0 表示跨所有显示器的完整虚拟桌面；
+                       >= 1 表示第 N 块显示器（1-based，按 list_display_monitors() 顺序）。
+        bbox: 可选的显式截取区域 (left, top, right, bottom)，优先级高于 monitor_index。
+    """
+    if bbox is not None:
+        left, top, right, bottom = (int(v) for v in bbox)
+        if right <= left or bottom <= top:
+            raise ValueError(f"截取区域 bbox 无效: {bbox}")
+    elif monitor_index is not None and monitor_index < 0:
+        raise ValueError(f"显示器编号 monitor_index 不能为负数: {monitor_index}")
+
+    if sys.platform != "win32":
+        pil_img = ImageGrab.grab(bbox=bbox)
+        rgb = np.array(pil_img)
+        if rgb.size == 0:
+            raise RuntimeError("无法从屏幕缓冲区获取有效画面（截取结果为空）。")
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        if bbox is None:
+            return bgr, (0, 0, bgr.shape[1], bgr.shape[0])
+        return bgr, (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+
+    enable_dpi_awareness()
+
+    if bbox is not None:
+        left, top, right, bottom = (int(v) for v in bbox)
+    elif monitor_index is None:
+        left, top = 0, 0
+        right = int(win32api.GetSystemMetrics(0))
+        bottom = int(win32api.GetSystemMetrics(1))
+    elif monitor_index == 0:
+        left = int(win32api.GetSystemMetrics(76))
+        top = int(win32api.GetSystemMetrics(77))
+        right = left + int(win32api.GetSystemMetrics(78))
+        bottom = top + int(win32api.GetSystemMetrics(79))
+    else:
+        monitors = list_display_monitors()
+        if monitor_index > len(monitors):
+            raise ValueError(f"显示器编号 {monitor_index} 超出范围（共检测到 {len(monitors)} 块显示器）")
+        left, top, right, bottom = monitors[monitor_index - 1]
+
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"屏幕缓冲区尺寸异常: ({width}x{height})")
+
+    screen_bgr: Optional[np.ndarray] = None
+    src_dc = None
+    mfc_dc = None
+    mem_dc = None
+    bmp = None
+    try:
+        src_dc = win32gui.GetDC(0)
+        if src_dc:
+            mfc_dc = win32ui.CreateDCFromHandle(src_dc)
+            mem_dc = mfc_dc.CreateCompatibleDC()
+            bmp = win32ui.CreateBitmap()
+            bmp.CreateCompatibleBitmap(mfc_dc, width, height)
+            mem_dc.SelectObject(bmp)
+            CAPTUREBLT = 0x40000000
+            mem_dc.BitBlt((0, 0), (width, height), mfc_dc, (left, top), win32con.SRCCOPY | CAPTUREBLT)
+            bmp_info = bmp.GetInfo()
+            bmp_bytes = bmp.GetBitmapBits(True)
+            bgra = np.frombuffer(bmp_bytes, dtype=np.uint8).reshape((bmp_info["bmHeight"], bmp_info["bmWidth"], 4))
+            candidate = bgra[:, :, :3].copy()
+            if candidate.size > 0 and (float(candidate.std()) > 1.0 or float(candidate.mean()) > 1.0):
+                screen_bgr = candidate
+    except Exception:
+        screen_bgr = None
+    finally:
+        if bmp is not None:
+            try:
+                win32gui.DeleteObject(bmp.GetHandle())
+            except Exception:
+                pass
+        if mem_dc is not None:
+            try:
+                mem_dc.DeleteDC()
+            except Exception:
+                pass
+        if mfc_dc is not None:
+            try:
+                mfc_dc.DeleteDC()
+            except Exception:
+                pass
+        if src_dc:
+            try:
+                win32gui.ReleaseDC(0, src_dc)
+            except Exception:
+                pass
+
+    if screen_bgr is None:
+        try:
+            pil_img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            rgb = np.array(pil_img)
+            if rgb.size > 0:
+                candidate = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                if candidate.size > 0 and (float(candidate.std()) > 1.0 or float(candidate.mean()) > 1.0):
+                    screen_bgr = candidate
+        except Exception:
+            screen_bgr = None
+
+    if screen_bgr is None or screen_bgr.size == 0 or (float(screen_bgr.std()) <= 1.0 and float(screen_bgr.mean()) <= 1.0):
+        desk = get_current_desktop_name()
+        if desk.lower() != "default":
+            raise RuntimeError(
+                f"当前终端运行在隔离桌面环境 ({desk}) 中，无法跨沙箱读取用户主桌面 (Default) 的屏幕缓冲区。\n"
+                f"请在普通 Windows 终端（PowerShell / CMD）中直接运行本脚本，或在设置中关闭终端沙箱 (Terminal Sandbox) 后重试。"
+            )
+        raise RuntimeError("无法从屏幕缓冲区获取有效画面（截取结果为空或全黑）。")
+
+    return screen_bgr, (left, top, right, bottom)
+
+
 # ============================================================================
 # 16:9 游戏舞台提取与下部手牌分割
 # ============================================================================
@@ -375,7 +526,10 @@ def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, 
     if fh < 240 or fw < 320:
         return None
 
-    scale = min(1.0, 960.0 / float(max(fh, fw)))
+    ref_dim = max(min(fh, fw) * (16.0 / 9.0), 1.0)
+    scale = min(1.0, 960.0 / ref_dim)
+    if max(fh, fw) * scale > 2400.0:
+        scale = 2400.0 / float(max(fh, fw))
     sw_s = max(64, int(round(fw * scale)))
     sh_s = max(64, int(round(fh * scale)))
     small = cv2.resize(full_bgr, (sw_s, sh_s), interpolation=cv2.INTER_AREA) if scale < 1.0 else full_bgr
@@ -391,18 +545,20 @@ def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, 
     cmask = ((tile_bar == 0) & (dark | red_b)).astype(np.uint8) * 255
     cmask = cv2.morphologyEx(cmask, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
     cmask = cv2.morphologyEx(cmask, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
-    cmask = _fill_interior_holes(cmask)
 
-    nc, _, stats, _ = cv2.connectedComponentsWithStats(cmask, connectivity=8)
+    nc, lbls, stats, _ = cv2.connectedComponentsWithStats(cmask, connectivity=8)
+    max_c_w = min(sw_s, int(round(sh_s * 1.8))) * 0.40
     cands: List[Tuple[float, float, float, float, float]] = []
     for lbl in range(1, nc):
         bx, by, bw, bh, area = stats[lbl]
-        if bw < 35 or bh < 28 or bw > sw_s * 0.40 or bh > sh_s * 0.40:
+        if bw < 35 or bh < 28 or bw > max_c_w or bh > sh_s * 0.40:
             continue
         asp = float(bw) / float(bh)
         if not (1.05 <= asp <= 1.75):
             continue
-        fill = float(area) / float(bw * bh)
+        comp_sub = ((lbls[by:by + bh, bx:bx + bw] == lbl).astype(np.uint8)) * 255
+        comp_filled = _fill_interior_holes(comp_sub)
+        fill = float((comp_filled > 0).mean())
         if fill < 0.65:
             continue
         if float(gray[by:by + bh, bx:bx + bw].std()) < 15.0:
@@ -432,23 +588,55 @@ def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, 
     cands.sort(key=lambda x: x[0], reverse=True)
     _, fcx, fcy, fcw, fch = cands[0]
 
-    full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     h_est = fch * 6.03
-    wy1_est = int(round(fcy - 0.418 * h_est))
-    wy2_est = int(round(fcy + 0.582 * h_est))
+    # 先用粗略 4:3 画幅裁剪调用 detect_table_compass 精修记分盘四角，避免内层 UI 强边缘拉偏外框
+    wy1_r = max(0, int(round(fcy - 0.418 * h_est)))
+    wy2_r = min(fh, int(round(fcy + 0.582 * h_est)))
+    h_r = max(1, wy2_r - wy1_r)
+    wx1_r = max(0, int(round(fcx - 0.5 * h_r * (4.0 / 3.0))))
+    wx2_r = min(fw, int(round(fcx + 0.5 * h_r * (4.0 / 3.0))))
+    if (wx2_r - wx1_r) >= 240 and (wy2_r - wy1_r) >= 180:
+        q_rough = detect_table_compass(full_bgr[wy1_r:wy2_r, wx1_r:wx2_r])
+        if q_rough is not None:
+            q_abs = q_rough + np.array([wx1_r, wy1_r], dtype=np.float32)
+            q_top = 0.5 * float(q_abs[0, 1] + q_abs[1, 1])
+            q_bot = 0.5 * float(q_abs[2, 1] + q_abs[3, 1])
+            q_h = q_bot - q_top
+            if q_h >= 24.0:
+                h_est = q_h / 0.1658
+                fcx = float(q_abs[:, 0].mean())
+                wy1_est = int(round(q_top - 0.335 * h_est))
+                wy2_est = int(round(wy1_est + h_est))
+            else:
+                wy1_est = wy1_r
+                wy2_est = wy2_r
+        else:
+            wy1_est = wy1_r
+            wy2_est = wy2_r
+    else:
+        wy1_est = wy1_r
+        wy2_est = wy2_r
 
+    full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     xa_h = max(0, int(round(fcx - 1.5 * fcw)))
     xb_h = min(fw, int(round(fcx + 1.5 * fcw)))
     if xb_h - xa_h < 20:
         return None
     dy = np.abs(full_gray[1:, xa_h:xb_h] - full_gray[:-1, xa_h:xb_h]).mean(axis=1)
-    ty_a = max(0, wy1_est - int(round(0.10 * h_est)))
-    ty_b = min(fh - 2, wy1_est + int(round(0.10 * h_est)))
-    wy1 = (ty_a + int(np.argmax(dy[ty_a:ty_b])) + 1) if ty_b > ty_a else max(0, wy1_est)
+    snap_y = max(3, int(round(0.025 * h_est)))
+    ty_a = max(0, wy1_est - snap_y)
+    ty_b = min(fh - 2, wy1_est + snap_y)
+    if ty_b > ty_a and float(dy[ty_a:ty_b].max()) >= 5.0:
+        wy1 = ty_a + int(np.argmax(dy[ty_a:ty_b])) + 1
+    else:
+        wy1 = max(0, min(fh - 2, wy1_est))
 
-    by_a = max(0, wy2_est - int(round(0.10 * h_est)))
-    by_b = min(fh - 2, wy2_est + int(round(0.10 * h_est)))
-    wy2 = (by_a + int(np.argmax(dy[by_a:by_b])) + 1) if by_b > by_a else min(fh, wy2_est)
+    by_a = max(0, wy2_est - snap_y)
+    by_b = min(fh - 2, wy2_est + snap_y)
+    if by_b > by_a and float(dy[by_a:by_b].max()) >= 5.0:
+        wy2 = by_a + int(np.argmax(dy[by_a:by_b])) + 1
+    else:
+        wy2 = max(wy1 + 1, min(fh, wy2_est))
 
     h_snap = wy2 - wy1
     if h_snap < 240:
@@ -461,20 +649,21 @@ def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, 
     dx = np.abs(full_gray[ya_v:yb_v, 1:] - full_gray[ya_v:yb_v, :-1]).mean(axis=0)
 
     best_pair: Optional[Tuple[int, int]] = None
-    best_edge = -1.0
+    best_edge = 5.0
+    snap_x = max(3, int(round(0.025 * h_snap)))
     for aspect in (4.0 / 3.0, 16.0 / 9.0):
         hw = 0.5 * h_snap * aspect
-        la = int(round(fcx - hw - 0.08 * h_snap))
-        lb = int(round(fcx - hw + 0.08 * h_snap))
-        ra = int(round(fcx + hw - 0.08 * h_snap))
-        rb = int(round(fcx + hw + 0.08 * h_snap))
+        la = int(round(fcx - hw - snap_x))
+        lb = int(round(fcx - hw + snap_x))
+        ra = int(round(fcx + hw - snap_x))
+        rb = int(round(fcx + hw + snap_x))
         la_c, lb_c = max(0, la), min(fw - 2, lb)
         ra_c, rb_c = max(0, ra), min(fw - 2, rb)
         if lb_c > la_c and rb_c > ra_c and la >= -int(0.04 * h_snap) and rb <= fw + int(0.04 * h_snap):
             lx = la_c + int(np.argmax(dx[la_c:lb_c])) + 1
             rx = ra_c + int(np.argmax(dx[ra_c:rb_c])) + 1
             edge_s = float(dx[lx - 1]) + float(dx[rx - 1])
-            if edge_s > best_edge:
+            if edge_s > best_edge * 1.10:
                 best_edge = edge_s
                 best_pair = (lx, rx)
 
@@ -516,7 +705,7 @@ def extract_active_stage(client_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[int,
         sx1, sx2 = int(valid_cols[0]), int(valid_cols[-1]) + 1
         stage_bgr = client_bgr[sy1:sy2, sx1:sx2]
 
-    if detect_table_compass(stage_bgr) is None and not segment_bottom_hand_tiles(stage_bgr):
+    if detect_table_compass(stage_bgr) is None:
         embedded = _locate_embedded_mahjong_stage(stage_bgr)
         if embedded is not None:
             ex1, ey1, ex2, ey2 = embedded
@@ -724,6 +913,8 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
                     best_score = score
                     best_n = n
             n_tiles = best_n
+            if n_tiles >= 3 and (float(block_gray.std()) < 10.0 or float(np.percentile(grad_x, 90)) < 35.0):
+                continue
 
         # 切分该连续块中的每一张单牌，利用拼缝信号峰值在局部 ±4px 精确对齐边界（不受牌面内部深色花纹牵引）
         pitch = bw / float(n_tiles)
@@ -1009,6 +1200,12 @@ def detect_table_compass(
         if 0.40 <= cx <= 0.60 and 0.30 <= cy <= 0.55:
             comp_roi = labels == lbl
             if float(roi_gray[comp_roi].std()) < 12.0:
+                continue
+            comp_h = roi_hsv[:, :, 0][comp_roi]
+            comp_s = roi_hsv[:, :, 1][comp_roi]
+            comp_v = roi_hsv[:, :, 2][comp_roi]
+            gold_frac = float(((comp_h >= 12) & (comp_h <= 38) & (comp_s >= 50) & (comp_v >= 85)).mean())
+            if gold_frac < 0.008:
                 continue
             if area > best_area:
                 best_area = float(area)
@@ -2328,39 +2525,13 @@ def analyze_mahjong_image(
     classifier: Optional[RiichiTileClassifier] = None,
     recognize_hand: bool = True,
     recognize_rivers: bool = True,
+    from_screen: bool = False,
 ) -> HandRecognitionResult:
-    """输入窗口图像 (BGR)，输出下部手牌与四家牌河完整识别结果"""
+    """输入窗口或屏幕缓冲区图像 (BGR)，输出下部手牌与四家牌河完整识别结果"""
     if classifier is None:
         classifier = RiichiTileClassifier()
 
     stage_bgr, stage_rect = extract_active_stage(client_bgr)
-
-    detected_tiles: List[DetectedTile] = []
-    if recognize_hand:
-        segmented = segment_bottom_hand_tiles(stage_bgr)
-        for bbox, is_drawn in segmented:
-            x1, y1, x2, y2 = bbox
-            crop = stage_bgr[y1:y2, x1:x2]
-            code, conf = classifier.classify_tile(crop)
-            detected_tiles.append(
-                DetectedTile(
-                    code=code,
-                    confidence=conf,
-                    bbox_stage=bbox,
-                    is_drawn_tile=is_drawn,
-                )
-            )
-
-    all_codes = [t.code for t in detected_tiles]
-    # 手牌本身在雀魂界面中默认已理牌（右侧摸牌除外），合并记法按日麻标准理牌输出
-    mpsz_compact = format_mpsz(all_codes, use_zero_for_aka=True, sort_tiles=True)
-    mpsz_plain = format_mpsz(all_codes, use_zero_for_aka=False, sort_tiles=True)
-
-    drawn_tile = detected_tiles[-1] if (detected_tiles and detected_tiles[-1].is_drawn_tile) else None
-    mpsz_split: Optional[str] = None
-    if drawn_tile is not None and len(detected_tiles) >= 2:
-        closed_codes = [t.code for t in detected_tiles[:-1]]
-        mpsz_split = f"{format_mpsz(closed_codes, use_zero_for_aka=True, sort_tiles=True)} + {drawn_tile.code}"
 
     rivers: Dict[str, PlayerRiverResult] = {}
     compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = None
@@ -2403,6 +2574,43 @@ def analyze_mahjong_image(
                 mpsz_ordered=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=False),
                 mpsz_sorted=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=True),
             )
+        has_compass = compass_quad_stage is not None
+    else:
+        has_compass = detect_table_compass(stage_bgr) is not None
+
+    detected_tiles: List[DetectedTile] = []
+    if recognize_hand and (not from_screen or has_compass):
+        segmented = segment_bottom_hand_tiles(stage_bgr)
+        for bbox, is_drawn in segmented:
+            x1, y1, x2, y2 = bbox
+            crop = stage_bgr[y1:y2, x1:x2]
+            code, conf = classifier.classify_tile(crop)
+            detected_tiles.append(
+                DetectedTile(
+                    code=code,
+                    confidence=conf,
+                    bbox_stage=bbox,
+                    is_drawn_tile=is_drawn,
+                )
+            )
+        if not has_compass and sum(1 for t in detected_tiles if t.code == "5z") > 4:
+            detected_tiles = []
+
+    if from_screen and not has_compass:
+        detected_tiles = []
+
+    all_codes = [t.code for t in detected_tiles]
+    # 手牌本身在雀魂界面中默认已理牌（右侧摸牌除外），合并记法按日麻标准理牌输出
+    mpsz_compact = format_mpsz(all_codes, use_zero_for_aka=True, sort_tiles=True)
+    mpsz_plain = format_mpsz(all_codes, use_zero_for_aka=False, sort_tiles=True)
+
+    drawn_tile = detected_tiles[-1] if (detected_tiles and detected_tiles[-1].is_drawn_tile) else None
+    mpsz_split: Optional[str] = None
+    if drawn_tile is not None and len(detected_tiles) >= 2:
+        closed_codes = [t.code for t in detected_tiles[:-1]]
+        mpsz_split = f"{format_mpsz(closed_codes, use_zero_for_aka=True, sort_tiles=True)} + {drawn_tile.code}"
+
+    mahjong_detected = bool(has_compass) if from_screen else bool(has_compass or detected_tiles)
 
     return HandRecognitionResult(
         tiles=detected_tiles,
@@ -2413,7 +2621,32 @@ def analyze_mahjong_image(
         rivers=rivers,
         compass_quad_stage=compass_quad_stage,
         drawn_tile=drawn_tile,
+        mahjong_detected=mahjong_detected,
     )
+
+
+def capture_and_analyze_screen(
+    monitor_index: Optional[int] = None,
+    bbox: Optional[Tuple[int, int, int, int]] = None,
+    classifier: Optional[RiichiTileClassifier] = None,
+    recognize_hand: bool = True,
+    recognize_rivers: bool = True,
+    screen_bgr: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, HandRecognitionResult]:
+    """
+    直接从系统屏幕缓冲区截屏并识别画面中的雀魂麻将对局（若屏幕无雀魂窗口则返回 mahjong_detected=False）。
+    当传入 screen_bgr 时跳过实际系统截屏，便于离线回放与单元测试。
+    """
+    if screen_bgr is None:
+        screen_bgr, _ = capture_screen_buffer_bgr(monitor_index=monitor_index, bbox=bbox)
+    result = analyze_mahjong_image(
+        screen_bgr,
+        classifier=classifier,
+        recognize_hand=recognize_hand,
+        recognize_rivers=recognize_rivers,
+        from_screen=True,
+    )
+    return screen_bgr, result
 
 
 def save_debug_visualization(
@@ -2488,18 +2721,23 @@ def save_debug_visualization(
         )
 
     parts: List[str] = []
-    if result.tiles:
-        if result.drawn_tile is not None:
-            parts.append(f"Hand ({len(result.tiles) - 1}+1): {result.mpsz_split_drawn or result.mpsz_compact}")
-        else:
-            parts.append(f"Hand ({len(result.tiles)}): {result.mpsz_compact}")
-    if result.rivers:
-        river_counts = "/".join(str(len(result.rivers[s].tiles)) if s in result.rivers else "0" for s in RIVER_SEAT_ORDER)
-        parts.append(f"Rivers: {river_counts}")
-    summary = " | ".join(parts) if parts else "No tiles detected"
+    if not result.mahjong_detected:
+        summary = "No Mahjong Soul window detected"
+        summary_color = (0, 120, 255)
+    else:
+        if result.tiles:
+            if result.drawn_tile is not None:
+                parts.append(f"Hand ({len(result.tiles) - 1}+1): {result.mpsz_split_drawn or result.mpsz_compact}")
+            else:
+                parts.append(f"Hand ({len(result.tiles)}): {result.mpsz_compact}")
+        if result.rivers:
+            river_counts = "/".join(str(len(result.rivers[s].tiles)) if s in result.rivers else "0" for s in RIVER_SEAT_ORDER)
+            parts.append(f"Rivers: {river_counts}")
+        summary = " | ".join(parts) if parts else "No tiles detected"
+        summary_color = (80, 255, 120)
     (sum_w, _), _ = cv2.getTextSize(summary, cv2.FONT_HERSHEY_SIMPLEX, 0.78, 2)
     cv2.rectangle(vis, (12, 12), (min(vis.shape[1] - 12, 36 + sum_w), 54), (20, 20, 20), -1)
-    cv2.putText(vis, summary, (22, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (80, 255, 120), 2, cv2.LINE_AA)
+    cv2.putText(vis, summary, (22, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.78, summary_color, 2, cv2.LINE_AA)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # 兼容中文路径写入
@@ -2511,6 +2749,9 @@ def save_debug_visualization(
 def print_recognition_report(result: HandRecognitionResult, source_desc: str) -> None:
     """在终端打印标准日麻手牌与牌河识别报告"""
     print(f"画面来源: {source_desc}")
+    if not result.mahjong_detected:
+        print("未在画面中检测到雀魂麻将对局窗口（请确认雀魂已打开、处于对局界面且未被其他窗口遮挡）。")
+        return
     if not result.tiles:
         print("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
     else:
@@ -2557,7 +2798,7 @@ def print_recognition_report(result: HandRecognitionResult, source_desc: str) ->
             )
 
 
-def main() -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     # 确保 Windows 终端 UTF-8 中文正常输出
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -2568,13 +2809,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="雀魂麻将窗口下部手牌与四家牌河识别工具（输出日麻 MPSZ 记录法）")
     parser.add_argument("--window-title", default="雀魂麻将", help="要查找的窗口标题关键字（默认：雀魂麻将）")
     parser.add_argument("--image", default=None, help="可选：直接分析指定的本地截图路径，跳过实时窗口截取")
+    parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
+    parser.add_argument("--monitor", type=int, default=None, help="配合 --screen 使用：显示器编号（默认为主屏；0=全虚拟桌面；1,2,...=指定显示器）")
     parser.add_argument("--debug-dir", default="debug_output", help="保存截图与识别标注图的目录（默认：debug_output）")
     parser.add_argument("--no-save", action="store_true", help="不保存调试截图")
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     debug_dir = Path(args.debug_dir)
+    from_screen = False
+    img_path: Optional[Path] = None
 
     if args.image:
         img_path = Path(args.image)
@@ -2587,6 +2832,17 @@ def main() -> int:
             print(f"错误：无法解码图像文件 {img_path}", file=sys.stderr)
             return 1
         source_desc = f"本地图像文件 ({img_path})"
+    elif args.screen:
+        from_screen = True
+        try:
+            client_bgr, cap_rect = capture_screen_buffer_bgr(monitor_index=args.monitor)
+            source_desc = (
+                f"屏幕缓冲区 (区域={cap_rect[0]},{cap_rect[1]}..{cap_rect[2]},{cap_rect[3]}, "
+                f"分辨率={client_bgr.shape[1]}x{client_bgr.shape[0]})"
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"屏幕缓冲区获取失败：{exc}", file=sys.stderr)
+            return 2
     else:
         try:
             hwnd, win_title, proc_name = find_mahjong_window(args.window_title)
@@ -2600,6 +2856,7 @@ def main() -> int:
         client_bgr,
         recognize_hand=not args.no_hand,
         recognize_rivers=not args.no_rivers,
+        from_screen=from_screen,
     )
     print_recognition_report(result, source_desc)
 
@@ -2607,13 +2864,15 @@ def main() -> int:
         debug_dir.mkdir(parents=True, exist_ok=True)
         raw_out = debug_dir / "captured_window.png"
         vis_out = debug_dir / "detected_hand_debug.png"
-        if not args.image or img_path.resolve() != raw_out.resolve():
+        if img_path is None or img_path.resolve() != raw_out.resolve():
             ok, enc = cv2.imencode(".png", client_bgr)
             if ok:
                 raw_out.write_bytes(enc.tobytes())
         save_debug_visualization(client_bgr, result, vis_out)
         print(f"调试标注图已保存至: {vis_out.resolve()}")
 
+    if from_screen and not result.mahjong_detected:
+        return 3
     return 0
 
 
