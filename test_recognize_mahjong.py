@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Automated unit and integration tests for Mahjong Soul hand and discard river recognition.
+"""
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import recognize_mahjong as rm
+
+
+REPO_DIR = Path(__file__).resolve().parent
+SAMPLE_IMAGE = REPO_DIR / "debug_output" / "captured_window.png"
+
+EXPECTED_RIVERS = {
+    "self": ["2z", "5z", "7z", "2z", "1z", "2z", "6m", "2s"],
+    "right": ["2p", "9m", "2z", "1z", "2p", "7p", "6m", "5p", "1z"],
+    "across": ["9s", "3z", "7z", "9m", "8p", "1m", "3m", "8m", "2s", "3s"],
+    "left": ["8s", "3z", "1z", "2m", "0m", "3s", "1s", "7p", "3z"],
+}
+
+EXPECTED_RIVER_ORDERED_MPSZ = {
+    "self": "257212z6m2s",
+    "right": "2p9m21z27p6m5p1z",
+    "across": "9s37z9m8p138m23s",
+    "left": "8s31z20m31s7p3z",
+}
+
+EXPECTED_HAND_CODES = ["3m", "4m", "0m", "6m", "7m", "8m", "1p", "1p", "2p", "2p", "7p", "8p", "9p"]
+EXPECTED_HAND_MPSZ = "340678m1122789p"
+
+
+class TestMahjongRecognition(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not SAMPLE_IMAGE.exists():
+            raise FileNotFoundError(f"Missing sample screenshot: {SAMPLE_IMAGE}")
+        cls.full_bgr = cv2.imread(str(SAMPLE_IMAGE))
+        assert cls.full_bgr is not None
+        cls.clf = rm.RiichiTileClassifier()
+        cls.sample_bgr, cls.embedded_rect = rm.extract_active_stage(cls.full_bgr)
+
+    def test_real_screenshot_hand_and_four_rivers(self) -> None:
+        # Full 1920x1080 desktop screenshot containing floating Mahjong Soul window
+        res = rm.analyze_mahjong_image(self.full_bgr, classifier=self.clf)
+        self.assertEqual(res.stage_rect, self.embedded_rect)
+        self.assertLessEqual(abs(res.stage_rect[0] - 1050), 4)
+        self.assertLessEqual(abs(res.stage_rect[1] - 54), 4)
+        self.assertLessEqual(abs(res.stage_rect[2] - 1846), 4)
+        self.assertLessEqual(abs(res.stage_rect[3] - 651), 4)
+        self.assertIsNotNone(res.compass_quad_stage)
+        self.assertEqual(len(res.tiles), 13)
+        self.assertEqual([t.code for t in res.tiles], EXPECTED_HAND_CODES)
+        self.assertEqual(res.mpsz_compact, EXPECTED_HAND_MPSZ)
+        self.assertIsNone(res.drawn_tile)
+        self.assertIsNone(res.mpsz_split_drawn)
+
+        for seat, expected_codes in EXPECTED_RIVERS.items():
+            river = res.rivers[seat]
+            got_codes = [t.code for t in river.tiles]
+            self.assertEqual(got_codes, expected_codes, f"Seat {seat} mismatch")
+            self.assertEqual(river.mpsz_ordered, EXPECTED_RIVER_ORDERED_MPSZ[seat])
+
+        # Verify sideways Riichi tile on self[7] (2s) and absence on non-riichi tiles
+        self.assertTrue(res.rivers["self"].tiles[7].is_riichi)
+        self.assertFalse(res.rivers["self"].tiles[6].is_riichi)
+
+        # Verify tsumogiri (grayed discard) vs bright tedashi discrimination
+        self.assertFalse(res.rivers["self"].tiles[0].is_tsumogiri)
+        self.assertTrue(res.rivers["self"].tiles[3].is_tsumogiri)
+        self.assertTrue(res.rivers["right"].tiles[4].is_tsumogiri)
+        self.assertTrue(res.rivers["left"].tiles[1].is_tsumogiri)
+
+    def test_multi_resolution_and_pillarboxed_16_9(self) -> None:
+        h, w = self.sample_bgr.shape[:2]
+
+        # 1.5x upscale
+        up = cv2.resize(self.sample_bgr, (int(round(w * 1.5)), int(round(h * 1.5))), interpolation=cv2.INTER_CUBIC)
+        res_up = rm.analyze_mahjong_image(up, classifier=self.clf)
+        self.assertEqual(len(res_up.tiles), 13)
+        self.assertIsNone(res_up.drawn_tile)
+        self.assertEqual([t.code for t in res_up.tiles], EXPECTED_HAND_CODES)
+        up_counts = {s: len(res_up.rivers[s].tiles) for s in rm.RIVER_SEAT_ORDER}
+        up_correct = sum(
+            sum(a == b for a, b in zip([t.code for t in res_up.rivers[s].tiles], exp))
+            for s, exp in EXPECTED_RIVERS.items()
+        )
+        self.assertEqual(up_counts, {"self": 8, "right": 9, "across": 10, "left": 9})
+        self.assertGreaterEqual(up_correct, 33)
+
+        # 1920x1080 with black pillarboxes (1440x1080 centered)
+        canvas169 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        canvas169[:, 240:1680] = cv2.resize(self.sample_bgr, (1440, 1080), interpolation=cv2.INTER_CUBIC)
+        res_169 = rm.analyze_mahjong_image(canvas169, classifier=self.clf)
+        self.assertEqual(res_169.stage_rect, (240, 0, 1680, 1080))
+        self.assertEqual(len(res_169.tiles), 13)
+        self.assertIsNone(res_169.drawn_tile)
+        self.assertEqual([t.code for t in res_169.tiles], EXPECTED_HAND_CODES)
+        c169 = {s: len(res_169.rivers[s].tiles) for s in rm.RIVER_SEAT_ORDER}
+        m169 = sum(
+            sum(a == b for a, b in zip([t.code for t in res_169.rivers[s].tiles], exp))
+            for s, exp in EXPECTED_RIVERS.items()
+        )
+        self.assertEqual(c169, {"self": 8, "right": 9, "across": 10, "left": 9})
+        self.assertGreaterEqual(m169, 33)
+
+        # 0.8x downscale
+        dn = cv2.resize(self.sample_bgr, (int(round(w * 0.8)), int(round(h * 0.8))), interpolation=cv2.INTER_AREA)
+        res_dn = rm.analyze_mahjong_image(dn, classifier=self.clf)
+        self.assertEqual(len(res_dn.tiles), 13)
+        self.assertIsNone(res_dn.drawn_tile)
+        cdn = {s: len(res_dn.rivers[s].tiles) for s in rm.RIVER_SEAT_ORDER}
+        mdn = sum(
+            sum(a == b for a, b in zip([t.code for t in res_dn.rivers[s].tiles], exp))
+            for s, exp in EXPECTED_RIVERS.items()
+        )
+        self.assertEqual(cdn, {"self": 8, "right": 9, "across": 10, "left": 9})
+        self.assertGreaterEqual(mdn, 30)
+
+    def test_drawn_tile_absent_and_present_variants(self) -> None:
+        # 1) Native screenshot has no 14th drawn tile
+        res_none = rm.analyze_mahjong_image(self.sample_bgr, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_none.tiles), 13)
+        self.assertIsNone(res_none.drawn_tile)
+        self.assertIsNone(res_none.mpsz_split_drawn)
+        self.assertTrue(all(not t.is_drawn_tile for t in res_none.tiles))
+
+        # 2) Synthesize 14th drawn tile (copy 3m, 9p, and pink-dora 1p into x=615..654)
+        for idx_src, exp_code in [(0, "3m"), (12, "9p"), (6, "1p")]:
+            x1_s, _, x2_s, _ = rm.segment_bottom_hand_tiles(self.sample_bgr)[idx_src][0]
+            tile_patch = self.sample_bgr[470:530, x1_s:x2_s].copy()
+            with_draw = self.sample_bgr.copy()
+            with_draw[470:530, 615:615 + tile_patch.shape[1]] = tile_patch
+            res_d = rm.analyze_mahjong_image(with_draw, classifier=self.clf, recognize_rivers=False)
+            self.assertEqual(len(res_d.tiles), 14)
+            self.assertIsNotNone(res_d.drawn_tile)
+            assert res_d.drawn_tile is not None
+            self.assertEqual(res_d.drawn_tile.code, exp_code)
+            self.assertTrue(res_d.tiles[-1].is_drawn_tile)
+
+    def test_drawn_tile_elevated_and_bright_tile(self) -> None:
+        # 1) Raised/hovering 14th 3m tile (shifted 16px upward)
+        elevated_3m = self.sample_bgr.copy()
+        tile_3m = self.sample_bgr[470:530, 93:131].copy()
+        elevated_3m[470 - 16:530 - 16, 615:615 + tile_3m.shape[1]] = tile_3m
+        res_3m = rm.analyze_mahjong_image(elevated_3m, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_3m.tiles), 14)
+        self.assertIsNotNone(res_3m.drawn_tile)
+        assert res_3m.drawn_tile is not None
+        self.assertEqual(res_3m.drawn_tile.code, "3m")
+        self.assertTrue(res_3m.tiles[-1].is_drawn_tile)
+
+        # 2) Raised/hovering 14th 9p tile copied from 13th slot
+        elevated_9p = self.sample_bgr.copy()
+        tile_9p = self.sample_bgr[470:530, 562:601].copy()
+        elevated_9p[470 - 16:530 - 16, 615:615 + tile_9p.shape[1]] = tile_9p
+        res_9p = rm.analyze_mahjong_image(elevated_9p, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_9p.tiles), 14)
+        self.assertIsNotNone(res_9p.drawn_tile)
+        assert res_9p.drawn_tile is not None
+        self.assertEqual(res_9p.drawn_tile.code, "9p")
+        self.assertTrue(res_9p.tiles[-1].is_drawn_tile)
+
+    def test_drawn_tile_riichi_dimmed_hand_and_dimmed_draw(self) -> None:
+        tile_9p = self.sample_bgr[470:530, 562:601].copy()
+        base_14 = self.sample_bgr.copy()
+        base_14[470:530, 615:615 + tile_9p.shape[1]] = tile_9p
+
+        # 1) Riichi state: closed 13 tiles dimmed (x0.70), 14th drawn tile bright
+        riichi_img = base_14.copy()
+        riichi_img[450:535, 90:605] = np.clip(riichi_img[450:535, 90:605].astype(np.float32) * 0.70, 0, 255).astype(np.uint8)
+        res_riichi = rm.analyze_mahjong_image(riichi_img, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_riichi.tiles), 14)
+        self.assertIsNotNone(res_riichi.drawn_tile)
+        assert res_riichi.drawn_tile is not None
+        self.assertEqual(res_riichi.drawn_tile.code, "9p")
+
+        # 2) Dimmed 14th drawn tile (x0.72), closed 13 tiles bright
+        dim_draw = base_14.copy()
+        dim_draw[468:532, 614:655] = np.clip(dim_draw[468:532, 614:655].astype(np.float32) * 0.72, 0, 255).astype(np.uint8)
+        res_dim = rm.analyze_mahjong_image(dim_draw, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_dim.tiles), 14)
+        self.assertIsNotNone(res_dim.drawn_tile)
+        assert res_dim.drawn_tile is not None
+        self.assertEqual(res_dim.drawn_tile.code, "9p")
+
+    def test_drawn_tile_rejects_meld_height_and_far_right_block(self) -> None:
+        # 1) Meld-height (78%) tile in the drawn slot should be rejected
+        meld_img = self.sample_bgr.copy()
+        small_tile = cv2.resize(self.sample_bgr[470:530, 562:601], (31, 47), interpolation=cv2.INTER_AREA)
+        meld_img[530 - 47:530, 618:618 + 31] = small_tile
+        res_meld = rm.analyze_mahjong_image(meld_img, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_meld.tiles), 13)
+        self.assertIsNone(res_meld.drawn_tile)
+
+        # 2) Full-height tile placed far to the right (gap = 1.4 * tile_w ~ 55px) should be rejected
+        far_img = self.sample_bgr.copy()
+        tile_9p = self.sample_bgr[470:530, 562:601].copy()
+        far_x1 = 602 + 55
+        far_img[470:530, far_x1:far_x1 + tile_9p.shape[1]] = tile_9p
+        res_far = rm.analyze_mahjong_image(far_img, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_far.tiles), 13)
+        self.assertIsNone(res_far.drawn_tile)
+
+    def test_post_meld_10_and_11_tile_hand(self) -> None:
+        # Simulate a post-meld 10-tile closed hand by masking out the rightmost 3 closed tiles (484..605)
+        bg_col = np.median(self.sample_bgr[470:535, 658:678].reshape(-1, 3), axis=0).astype(np.uint8)
+        base_10 = self.sample_bgr.copy()
+        base_10[450:536, 484:658] = bg_col
+
+        # Without 11th drawn tile -> 10 tiles, drawn_tile is None
+        res_10 = rm.analyze_mahjong_image(base_10, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_10.tiles), 10)
+        self.assertIsNone(res_10.drawn_tile)
+
+        # With 11th drawn tile (3m) placed 15px right of the 10th tile -> 11 tiles, drawn_tile is 3m
+        with_11 = base_10.copy()
+        tile_3m = self.sample_bgr[470:530, 93:131].copy()
+        x1_11 = 484 + 15
+        with_11[470:530, x1_11:x1_11 + tile_3m.shape[1]] = tile_3m
+        res_11 = rm.analyze_mahjong_image(with_11, classifier=self.clf, recognize_rivers=False)
+        self.assertEqual(len(res_11.tiles), 11)
+        self.assertIsNotNone(res_11.drawn_tile)
+        assert res_11.drawn_tile is not None
+        self.assertEqual(res_11.drawn_tile.code, "3m")
+        self.assertTrue(res_11.tiles[-1].is_drawn_tile)
+
+    def test_partial_and_empty_rivers(self) -> None:
+        mat_color = np.array([155, 130, 120], dtype=np.uint8)
+
+        # Mask last 3 tiles of self river row 0 and all of row 1 -> expect 3 tiles: 2z 5z 7z
+        partial = self.sample_bgr.copy()
+        partial[301:332, 394:478] = mat_color
+        partial[328:362, 310:478] = mat_color
+        res_part = rm.analyze_mahjong_image(partial, classifier=self.clf, recognize_hand=False)
+        self.assertEqual([t.code for t in res_part.rivers["self"].tiles], ["2z", "5z", "7z"])
+
+        # Mask across & right rivers completely -> expect 0 for those two, 8 and 9 for self & left
+        half = self.sample_bgr.copy()
+        half[135:198, 320:475] = mat_color
+        half[185:305, 472:560] = mat_color
+        res_half = rm.analyze_mahjong_image(half, classifier=self.clf, recognize_hand=False)
+        self.assertEqual(
+            {s: len(res_half.rivers[s].tiles) for s in rm.RIVER_SEAT_ORDER},
+            {"self": 8, "right": 0, "across": 0, "left": 9},
+        )
+
+    def test_perspective_multi_row_river(self) -> None:
+        # Synthesize 3-row self river in orthographic homography space and warp back to stage_bgr
+        compass = rm.detect_table_compass(self.sample_bgr)
+        self.assertIsNotNone(compass)
+
+        S, C, CANVAS = 360.0, 900.0, 1800
+        dst_sq = np.array(
+            [[C - S * 0.5, C - S * 0.5], [C + S * 0.5, C - S * 0.5],
+             [C + S * 0.5, C + S * 0.5], [C - S * 0.5, C + S * 0.5]],
+            dtype=np.float32,
+        )
+        H_mat = cv2.getPerspectiveTransform(compass, dst_sq)
+        H_inv = np.linalg.inv(H_mat)
+        warped = cv2.warpPerspective(self.sample_bgr, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_CUBIC)
+
+        # Copy self row 0 top face (y=1096..1180, x=691..1090) downward at 84px row pitch
+        row0_face = warped[1096:1180, 691:1090].copy()  # 84 x 399
+        row0_full = warped[1096:1196, 691:1090].copy()  # 100 x 399 (includes bottom 3D wall)
+        fh, fw = row0_face.shape[:2]
+        full_h = row0_full.shape[0]
+        warped_multi = warped.copy()
+        warped_multi[1096 + fh:1096 + 2 * fh, 691:691 + fw] = row0_face
+        w4 = int(round(fw * 4.0 / 6.0))
+        warped_multi[1096 + 2 * fh:1096 + 2 * fh + full_h, 691:691 + w4] = row0_full[:, :w4]
+
+        mask_w = np.zeros((CANVAS, CANVAS), dtype=np.uint8)
+        mask_w[1096 + fh:1096 + 2 * fh, 691:691 + fw] = 255
+        mask_w[1096 + 2 * fh:1096 + 2 * fh + full_h, 691:691 + w4] = 255
+
+        h, w = self.sample_bgr.shape[:2]
+        reproj = cv2.warpPerspective(warped_multi, H_inv, (w, h), flags=cv2.INTER_CUBIC)
+        reproj_mask = cv2.warpPerspective(mask_w, H_inv, (w, h), flags=cv2.INTER_NEAREST) > 0
+
+        synthetic_img = self.sample_bgr.copy()
+        synthetic_img[reproj_mask] = reproj[reproj_mask]
+
+        res_multi = rm.analyze_mahjong_image(synthetic_img, classifier=self.clf, recognize_hand=False)
+        got = [t.code for t in res_multi.rivers["self"].tiles]
+        row0_codes = EXPECTED_RIVERS["self"][:6]
+        expected = row0_codes * 2 + row0_codes[:4]
+        self.assertEqual(len(got), 16)
+        self.assertEqual(got, expected)
+
+    def test_sideways_riichi_tile_detection(self) -> None:
+        tw_nom, th_nom = 65.0, 91.0
+        total_w = int(round(5 * tw_nom + 91.0))
+        col_top = np.zeros(total_w, dtype=np.float32)
+        col_h = np.full(total_w, th_nom, dtype=np.float32)
+        rx1_syn, rx2_syn = int(round(2 * tw_nom)), int(round(2 * tw_nom + 91.0))
+        col_top[rx1_syn:rx2_syn] = 26.0
+        col_h[rx1_syn:rx2_syn] = tw_nom
+
+        iv = rm._detect_riichi_tile_interval(100, 100 + total_w, tw_nom, th_nom, col_top, col_h, 100)
+        self.assertIsNotNone(iv)
+        assert iv is not None
+        self.assertLessEqual(abs(iv[0] - (100 + rx1_syn)), 2)
+        self.assertLessEqual(abs(iv[1] - (100 + rx2_syn)), 2)
+
+    def test_blank_and_non_game_image(self) -> None:
+        for val in (30, 50, 180):
+            blank = np.full((600, 800, 3), val, dtype=np.uint8)
+            res = rm.analyze_mahjong_image(blank, classifier=self.clf)
+            self.assertIsNone(res.compass_quad_stage)
+            self.assertEqual(res.tiles, [])
+            for seat in rm.RIVER_SEAT_ORDER:
+                self.assertEqual(res.rivers[seat].tiles, [])
+
+    def test_synthetic_all_37_standard_tiles(self) -> None:
+        font_path = self.clf._find_available_fonts()[0]
+        f_top = ImageFont.truetype(font_path, 40)
+        f_bot = ImageFont.truetype(font_path, 40)
+        f_big = ImageFont.truetype(font_path, 66)
+
+        def render_std_tile(code: str) -> np.ndarray:
+            W, H = 84, 118
+            im = Image.new("RGB", (W, H), (242, 240, 234))
+            dr = ImageDraw.Draw(im)
+            num, suit = code[0], code[1]
+            RED, GRN, BLK = (195, 28, 28), (28, 130, 52), (22, 26, 42)
+
+            def dot(cx: int, cy: int, r: int, col: tuple) -> None:
+                dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col)
+                dr.ellipse([cx - r // 2, cy - r // 2, cx + r // 2, cy + r // 2], outline=(242, 240, 234), width=2)
+
+            def stick(cx: int, cy: int, w: int, h: int, col: tuple) -> None:
+                dr.rounded_rectangle([cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2], radius=3, fill=col)
+
+            if suit == "m":
+                ch = "一二三四五六七八九"[(5 if num == "0" else int(num)) - 1]
+                tc = RED if num == "0" else BLK
+                dr.text((22, 10), ch, font=f_top, fill=tc)
+                dr.text((22, 62), "萬", font=f_bot, fill=RED)
+            elif suit == "z":
+                if num == "6":
+                    dr.text((9, 24), "發", font=f_big, fill=GRN)
+                elif num == "7":
+                    dr.text((9, 24), "中", font=f_big, fill=RED)
+                elif num != "5":
+                    ch = "東南西北"[int(num) - 1]
+                    dr.text((9, 24), ch, font=f_big, fill=BLK)
+            elif suit == "p":
+                if num == "1":
+                    dot(42, 59, 26, BLK)
+                    dot(42, 59, 13, RED)
+                elif num == "2":
+                    dot(42, 32, 14, BLK)
+                    dot(42, 86, 14, BLK)
+                elif num == "3":
+                    dot(23, 27, 11, BLK)
+                    dot(42, 59, 11, RED)
+                    dot(61, 91, 11, BLK)
+                elif num == "4":
+                    for cx in (24, 60):
+                        for cy in (30, 88):
+                            dot(cx, cy, 13, BLK)
+                elif num in ("5", "0"):
+                    c_out = RED if num == "0" else BLK
+                    for cx in (23, 61):
+                        for cy in (28, 90):
+                            dot(cx, cy, 11, c_out)
+                    dot(42, 59, 11, RED)
+                elif num == "6":
+                    for cx in (25, 59):
+                        dot(cx, 28, 11, GRN)
+                        for cy in (68, 94):
+                            dot(cx, cy, 11, RED)
+                elif num == "7":
+                    dot(21, 20, 9, GRN)
+                    dot(42, 31, 9, GRN)
+                    dot(63, 42, 9, GRN)
+                    for cx in (25, 59):
+                        for cy in (71, 96):
+                            dot(cx, cy, 10, RED)
+                elif num == "8":
+                    for cx in (25, 59):
+                        for cy in (22, 46, 72, 96):
+                            dot(cx, cy, 10, BLK)
+                elif num == "9":
+                    for cy, col in [(25, BLK), (59, RED), (93, BLK)]:
+                        for cx in (20, 42, 64):
+                            dot(cx, cy, 9, col)
+            elif suit == "s":
+                if num == "1":
+                    # Realistic peacock/bird 1s: green plumage + red center wing + black outline
+                    dr.ellipse([22, 22, 62, 76], fill=GRN, outline=BLK, width=3)
+                    dr.ellipse([32, 44, 52, 68], fill=RED)
+                    dr.polygon([(26, 72), (58, 72), (42, 106)], fill=GRN, outline=BLK)
+                    dr.ellipse([36, 30, 48, 42], fill=BLK)
+                elif num == "2":
+                    stick(42, 32, 10, 34, GRN)
+                    stick(42, 86, 10, 34, GRN)
+                elif num == "3":
+                    stick(42, 32, 10, 34, GRN)
+                    stick(25, 86, 10, 34, GRN)
+                    stick(59, 86, 10, 34, GRN)
+                elif num == "4":
+                    for cx in (25, 59):
+                        for cy in (32, 86):
+                            stick(cx, cy, 10, 34, GRN)
+                elif num in ("5", "0"):
+                    c_out = RED if num == "0" else GRN
+                    for cx in (23, 61):
+                        for cy in (30, 88):
+                            stick(cx, cy, 9, 32, c_out)
+                    stick(42, 59, 9, 32, RED)
+                elif num == "6":
+                    for cx in (22, 42, 62):
+                        for cy in (32, 86):
+                            stick(cx, cy, 8, 34, GRN)
+                elif num == "7":
+                    stick(42, 23, 8, 24, RED)
+                    for cx in (22, 42, 62):
+                        for cy in (60, 94):
+                            stick(cx, cy, 8, 25, GRN)
+                elif num == "8":
+                    for cx in (20, 64):
+                        for cy in (32, 86):
+                            stick(cx, cy, 8, 34, GRN)
+                    dr.line([(20, 44), (42, 22), (64, 44)], fill=GRN, width=8)
+                    dr.line([(20, 74), (42, 96), (64, 74)], fill=GRN, width=8)
+                elif num == "9":
+                    for cx, col in [(22, GRN), (42, RED), (62, GRN)]:
+                        for cy in (24, 59, 94):
+                            stick(cx, cy, 8, 25, col)
+
+            return cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
+
+        for code in rm.TILE_CN_NAMES:
+            hi = render_std_tile(code)
+            p_hi, _ = self.clf.classify_tile(hi, is_low_res=False)
+            self.assertEqual(p_hi, code, f"hi-res synthetic {code} -> {p_hi}")
+
+            lo = cv2.resize(hi, (24, 32), interpolation=cv2.INTER_AREA)
+            p_lo, _ = self.clf.classify_tile(lo, is_low_res=True)
+            self.assertEqual(p_lo, code, f"lo-res synthetic {code} -> {p_lo}")
+
+            ts = np.clip(lo.astype(np.float32) * 0.78, 0, 255).astype(np.uint8)
+            p_ts, _ = self.clf.classify_tile(ts, is_low_res=True)
+            self.assertEqual(p_ts, code, f"tsumogiri synthetic {code} -> {p_ts}")
+
+    def test_cli_flags_and_error_handling(self) -> None:
+        script = str(REPO_DIR / "recognize_mahjong.py")
+
+        proc_all = subprocess.run(
+            [sys.executable, script, "--image", str(SAMPLE_IMAGE), "--no-save"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
+        self.assertIn(EXPECTED_HAND_MPSZ, proc_all.stdout)
+        self.assertIn("当前无摸牌", proc_all.stdout)
+        self.assertIn("牌河识别结果", proc_all.stdout)
+        self.assertIn(EXPECTED_RIVER_ORDERED_MPSZ["across"], proc_all.stdout)
+        self.assertIn("2s[立直]", proc_all.stdout)
+
+        proc_no_r = subprocess.run(
+            [sys.executable, script, "--image", str(SAMPLE_IMAGE), "--no-rivers", "--no-save"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_no_r.returncode, 0, proc_no_r.stderr)
+        self.assertIn(EXPECTED_HAND_MPSZ, proc_no_r.stdout)
+        self.assertNotIn("牌河识别结果", proc_no_r.stdout)
+
+        proc_no_h = subprocess.run(
+            [sys.executable, script, "--image", str(SAMPLE_IMAGE), "--no-hand", "--no-save"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_no_h.returncode, 0, proc_no_h.stderr)
+        self.assertNotIn("日麻牌理记法 (MPSZ):", proc_no_h.stdout)
+        self.assertIn("牌河识别结果", proc_no_h.stdout)
+
+        proc_missing = subprocess.run(
+            [sys.executable, script, "--image", str(REPO_DIR / "nonexistent.png"), "--no-save"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_missing.returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
