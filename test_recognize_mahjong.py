@@ -8,6 +8,7 @@ four-river, window-handle capture, and screen-buffer capture recognition.
 import io
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -199,22 +200,41 @@ class TestMahjongRecognition(unittest.TestCase):
                 live_ok = False
 
         if not live_ok:
+            raw_out.unlink(missing_ok=True)
+            vis_out.unlink(missing_ok=True)
             buf = io.StringIO()
             with mock.patch.object(rm, "find_mahjong_window", return_value=(123456, "雀魂麻将", "Jantama_MahjongSoul.exe")):
                 with mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()):
                     with redirect_stdout(buf):
-                        rc = rm.main(["--debug-dir", str(TEST_DATA_DIR)])
+                        rc = rm.main(["--window", "雀魂麻将", "--save", "--debug-dir", str(TEST_DATA_DIR)])
             self.assertEqual(rc, 0)
             self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], buf.getvalue())
 
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
+        self.assertGreater(raw_out.stat().st_size, 0)
+        self.assertGreater(vis_out.stat().st_size, 0)
         saved = _read_bgr(raw_out)
         self.assertGreater(saved.shape[0], 200)
         self.assertGreater(saved.shape[1], 300)
         if not live_ok:
             res_saved = rm.analyze_mahjong_image(saved, classifier=self.clf)
             self.assertEqual([t.code for t in res_saved.tiles], EXPECTED_TEST_DATA["吃碰.png"]["hand_codes"])
+
+        # Default (without --save) must process purely in memory and write ZERO files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            buf_mem = io.StringIO()
+            with mock.patch.object(
+                rm, "find_mahjong_window", return_value=(123456, "自定义雀魂", "Jantama_MahjongSoul.exe")
+            ) as mock_find:
+                with mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()):
+                    with redirect_stdout(buf_mem):
+                        rc_mem = rm.main(["--window", "自定义雀魂", "--debug-dir", tmpdir])
+            self.assertEqual(rc_mem, 0)
+            mock_find.assert_called_once_with("自定义雀魂")
+            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], buf_mem.getvalue())
+            self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
+            self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
     def test_screen_buffer_capture_saves_to_test_data(self) -> None:
         with self.assertRaises(ValueError):
@@ -228,38 +248,57 @@ class TestMahjongRecognition(unittest.TestCase):
         # Try real display screen-buffer capture when running on normal desktop; fallback inside sandbox
         live_captured = False
         if sys.platform == "win32" and rm.get_current_desktop_name().lower() == "default":
+            raw_out.unlink(missing_ok=True)
+            vis_out.unlink(missing_ok=True)
             buf_live = io.StringIO()
             with redirect_stdout(buf_live):
-                rc_live = rm.main(["--screen", "--debug-dir", str(TEST_DATA_DIR)])
+                rc_live = rm.main(["--screen", "--save", "--debug-dir", str(TEST_DATA_DIR)])
             self.assertIn(rc_live, (0, 3))
             live_captured = raw_out.exists() and vis_out.exists()
 
         if not live_captured:
+            raw_out.unlink(missing_ok=True)
+            vis_out.unlink(missing_ok=True)
             buf_ok = io.StringIO()
             with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(self.minggan_full.copy(), (0, 0, 1920, 1080))):
                 with redirect_stdout(buf_ok):
-                    rc_ok = rm.main(["--screen", "--debug-dir", str(TEST_DATA_DIR)])
+                    rc_ok = rm.main(["--screen", "--save", "--debug-dir", str(TEST_DATA_DIR)])
             self.assertEqual(rc_ok, 0)
             self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], buf_ok.getvalue())
             self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], buf_ok.getvalue())
 
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
+        self.assertGreater(raw_out.stat().st_size, 0)
+        self.assertGreater(vis_out.stat().st_size, 0)
         saved_screen = _read_bgr(raw_out)
         self.assertGreater(saved_screen.shape[0], 200)
         self.assertGreater(saved_screen.shape[1], 300)
 
-        # Verify CLI exit code 3 on no-Mahjong screen buffer and exit code 2 on capture failure
+        # Default --screen (without --save) must run purely in memory and write ZERO files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            buf_mem = io.StringIO()
+            with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(self.minggan_full.copy(), (0, 0, 1920, 1080))):
+                with redirect_stdout(buf_mem):
+                    rc_mem = rm.main(["--screen", "--debug-dir", tmpdir])
+            self.assertEqual(rc_mem, 0)
+            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], buf_mem.getvalue())
+            self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
+            self.assertEqual(list(Path(tmpdir).rglob("*")), [])
+
+        # Verify CLI exit code 3 on no-Mahjong screen buffer (no files written) and exit code 2 on capture failure
         desktop_none = np.full((1080, 1920, 3), 32, dtype=np.uint8)
-        buf_none = io.StringIO()
-        with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(desktop_none, (0, 0, 1920, 1080))):
-            with redirect_stdout(buf_none):
-                rc_none = rm.main(["--screen", "--no-save"])
-        self.assertEqual(rc_none, 3)
-        self.assertIn("未在画面中检测到雀魂麻将对局窗口", buf_none.getvalue())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            buf_none = io.StringIO()
+            with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(desktop_none, (0, 0, 1920, 1080))):
+                with redirect_stdout(buf_none):
+                    rc_none = rm.main(["--screen", "--debug-dir", tmpdir])
+            self.assertEqual(rc_none, 3)
+            self.assertIn("未在画面中检测到雀魂麻将对局窗口", buf_none.getvalue())
+            self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
         with mock.patch.object(rm, "capture_screen_buffer_bgr", side_effect=RuntimeError("mock screen failure")):
-            rc_err = rm.main(["--screen", "--no-save"])
+            rc_err = rm.main(["--screen"])
         self.assertEqual(rc_err, 2)
 
     def test_multi_resolution_and_pillarboxed_16_9(self) -> None:
@@ -774,22 +813,37 @@ class TestMahjongRecognition(unittest.TestCase):
         chipeng_path = TEST_DATA_DIR / "吃碰.png"
         minggan_path = TEST_DATA_DIR / "明杆.png"
 
-        proc_all = subprocess.run(
-            [sys.executable, script, "--image", str(chipeng_path), "--no-save"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
-        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], proc_all.stdout)
-        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], proc_all.stdout)
-        self.assertIn("牌河识别结果", proc_all.stdout)
-        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["rivers_mpsz"]["across"], proc_all.stdout)
-        self.assertIn("副露识别结果", proc_all.stdout)
-        self.assertIn("吃[567p](鸣7p)", proc_all.stdout)
-        self.assertIn("碰[888s](鸣8s)", proc_all.stdout)
-        self.assertIn("碰[999s](鸣9s)", proc_all.stdout)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_all = subprocess.run(
+                [sys.executable, script, "--image", str(chipeng_path), "--debug-dir", tmpdir],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
+            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], proc_all.stdout)
+            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], proc_all.stdout)
+            self.assertIn("牌河识别结果", proc_all.stdout)
+            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["rivers_mpsz"]["across"], proc_all.stdout)
+            self.assertIn("副露识别结果", proc_all.stdout)
+            self.assertIn("吃[567p](鸣7p)", proc_all.stdout)
+            self.assertIn("碰[888s](鸣8s)", proc_all.stdout)
+            self.assertIn("碰[999s](鸣9s)", proc_all.stdout)
+            self.assertNotIn("调试标注图已保存至:", proc_all.stdout)
+            self.assertEqual(list(Path(tmpdir).rglob("*")), [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc_save = subprocess.run(
+                [sys.executable, script, "--image", str(minggan_path), "--save", "--debug-dir", tmpdir],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_save.returncode, 0, proc_save.stderr)
+            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], proc_save.stdout)
+            self.assertIn("调试标注图已保存至:", proc_save.stdout)
+            saved_debug = Path(tmpdir) / "明杆_debug.png"
+            self.assertTrue(saved_debug.exists())
+            self.assertGreater(saved_debug.stat().st_size, 0)
 
         proc_no_r = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-rivers", "--no-save"],
+            [sys.executable, script, "--image", str(minggan_path), "--no-rivers"],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_r.returncode, 0, proc_no_r.stderr)
@@ -799,7 +853,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("加杠[3333z](鸣3z)", proc_no_r.stdout)
 
         proc_no_m = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-melds", "--no-save"],
+            [sys.executable, script, "--image", str(minggan_path), "--no-melds"],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_m.returncode, 0, proc_no_m.stderr)
@@ -807,7 +861,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("副露识别结果", proc_no_m.stdout)
 
         proc_no_h = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-hand", "--no-save"],
+            [sys.executable, script, "--image", str(minggan_path), "--no-hand"],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_h.returncode, 0, proc_no_h.stderr)
@@ -816,10 +870,27 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["rivers_mpsz"]["across"], proc_no_h.stdout)
 
         proc_missing = subprocess.run(
-            [sys.executable, script, "--image", str(REPO_DIR / "nonexistent.png"), "--no-save"],
+            [sys.executable, script, "--image", str(REPO_DIR / "nonexistent.png")],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_missing.returncode, 1)
+
+        proc_help = subprocess.run(
+            [sys.executable, script, "--help"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
+        self.assertIn("--save", proc_help.stdout)
+        self.assertIn("--window", proc_help.stdout)
+        self.assertNotIn("--no-save", proc_help.stdout)
+        self.assertNotIn("--window-title", proc_help.stdout)
+
+        for legacy_flag in (["--no-save"], ["--window-title", "雀魂麻将"]):
+            proc_legacy = subprocess.run(
+                [sys.executable, script, "--image", str(chipeng_path), *legacy_flag],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_legacy.returncode, 2, f"Expected exit code 2 for {legacy_flag}")
 
 
 if __name__ == "__main__":

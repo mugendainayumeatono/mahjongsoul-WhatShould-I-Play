@@ -12,7 +12,7 @@
 用法：
     python recognize_mahjong.py
     python recognize_mahjong.py --image path/to/screenshot.png
-    python recognize_mahjong.py --window-title "雀魂麻将" --debug-dir ./debug_out
+    python recognize_mahjong.py --window "雀魂麻将" --save --debug-dir test_data
 """
 
 from __future__ import annotations
@@ -3601,12 +3601,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pass
 
     parser = argparse.ArgumentParser(description="雀魂麻将窗口下部手牌、四家牌河与副露识别工具（输出日麻 MPSZ 记录法）")
-    parser.add_argument("--window-title", default="雀魂麻将", help="要查找的窗口标题关键字（默认：雀魂麻将）")
+    parser.add_argument("--window", default="雀魂麻将", help="要查找的窗口标题关键字（默认：雀魂麻将）")
     parser.add_argument("--image", default=None, help="可选：直接分析指定的本地截图路径，跳过实时窗口截取")
     parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
     parser.add_argument("--monitor", type=int, default=None, help="配合 --screen 使用：显示器编号（默认为主屏；0=全虚拟桌面；1,2,...=指定显示器）")
     parser.add_argument("--debug-dir", default="test_data", help="保存截图与识别标注图的目录（默认：test_data）")
-    parser.add_argument("--no-save", action="store_true", help="不保存调试截图")
+    parser.add_argument("--save", action="store_true", help="保存截图与调试标注图（默认仅在内存中处理，不保存截图）")
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
     parser.add_argument("--no-melds", action="store_true", help="跳过四家副露识别")
@@ -3640,7 +3640,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
     else:
         try:
-            hwnd, win_title, proc_name = find_mahjong_window(args.window_title)
+            hwnd, win_title, proc_name = find_mahjong_window(args.window)
             client_bgr = capture_window_client_bgr(hwnd)
             source_desc = f"窗口「{win_title}」(HWND={hwnd}, 进程={proc_name or '未知'}, 分辨率={client_bgr.shape[1]}x{client_bgr.shape[0]})"
         except RuntimeError as exc:
@@ -3656,7 +3656,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print_recognition_report(result, source_desc)
 
-    if not args.no_save:
+    if args.save:
         debug_dir.mkdir(parents=True, exist_ok=True)
         if img_path is None:
             raw_name = "captured_screen.png" if from_screen else "captured_window.png"
