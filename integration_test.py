@@ -16,6 +16,7 @@ recognize_mahjong.py 进行端到端识别，并将调试标注图（*_debug.png
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -75,6 +76,19 @@ def run_single_image_cli(
     if show_cn:
         cmd.append("--cn")
 
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    debug_img = debug_dir / f"{img_path.stem}_debug.png"
+    result_txt = debug_dir / f"{img_path.stem}_result.txt"
+    # 运行前清理旧产物，避免子进程失败或 --save 失效时误判旧文件为 PASS 或图文错配
+    debug_img.unlink(missing_ok=True)
+    result_txt.unlink(missing_ok=True)
+
+    child_env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+    }
+
     t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
@@ -82,12 +96,10 @@ def run_single_image_cli(
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=child_env,
         check=False,
     )
     wall_sec = time.perf_counter() - t0
-
-    debug_img = debug_dir / f"{img_path.stem}_debug.png"
-    result_txt = debug_dir / f"{img_path.stem}_result.txt"
 
     reasons: List[str] = []
     if proc.returncode != 0:
@@ -96,6 +108,8 @@ def run_single_image_cli(
         reasons.append(f"missing_debug_image={debug_img.name}")
     if "画面来源:" not in proc.stdout:
         reasons.append("missing_report_header")
+    if "未在画面中检测到雀魂麻将对局窗口" in proc.stdout:
+        reasons.append("mahjong_window_not_detected")
 
     text_sections = [proc.stdout.rstrip()]
     if proc.stderr.strip():
@@ -124,7 +138,7 @@ def run_integration_tests(
     """对 test_dir 中所有图片运行 `--image` CLI 集成测试并输出到 debug_dir"""
     images = collect_test_images(test_dir)
     if not images:
-        print(f"错误：在测试目录 {test_dir} 中未找到任何待测图片", file=sys.stderr)
+        print(f"错误：在测试目录 {test_dir} 中未找到任何待测图片", file=sys.stderr, flush=True)
         return 1
 
     debug_dir.mkdir(parents=True, exist_ok=True)
@@ -141,17 +155,20 @@ def run_integration_tests(
         outcomes.append(outcome)
         status = "PASS" if outcome.passed else f"FAIL ({outcome.error_reason})"
         header = f"=== [{idx}/{total}] {img_path.name} | {status} | CLI耗时 {outcome.wall_seconds:.2f}s ==="
-        print(header)
+        print(header, flush=True)
         if outcome.stdout.strip():
-            print(outcome.stdout.rstrip())
+            print(outcome.stdout.rstrip(), flush=True)
         if outcome.stderr.strip():
-            print(f"[stderr] {outcome.stderr.rstrip()}", file=sys.stderr)
-        print(f"结果文本已保存至: {outcome.result_text_path}")
-        print()
+            print(f"[stderr] {outcome.stderr.rstrip()}", file=sys.stderr, flush=True)
+        print(f"结果文本已保存至: {outcome.result_text_path}", flush=True)
+        print(flush=True)
 
     passed_count = sum(1 for o in outcomes if o.passed)
-    summary_line = f"集成测试完成: {passed_count}/{total} 通过，输出目录: {debug_dir.resolve()}"
-    print(summary_line)
+    summary_line = (
+        f"集成测试完成: {passed_count}/{total} 通过（仅代表 CLI 执行与结果生成成功，请人工核对标注图与文本），"
+        f"输出目录: {debug_dir.resolve()}"
+    )
+    print(summary_line, flush=True)
     return 0 if passed_count == total else 1
 
 

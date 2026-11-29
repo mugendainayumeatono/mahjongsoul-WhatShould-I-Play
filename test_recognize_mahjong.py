@@ -8,6 +8,7 @@ four-river, window-handle capture, and screen-buffer capture recognition.
 import io
 import itertools
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -1968,6 +1969,164 @@ class TestMahjongRecognition(unittest.TestCase):
             report_txt = sample_out_dir / "integration_report.txt"
             self.assertFalse(report_txt.exists())
             self.assertIn("2/2 通过", buf.getvalue())
+
+    def test_integration_stale_debug_cleanup_and_save_encode_error(self) -> None:
+        import integration_test as it
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # 1) save_debug_visualization must raise RuntimeError if cv2.imencode fails
+            res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            fail_out = tmp_path / "编码失败_debug.png"
+            with mock.patch.object(rm.cv2, "imencode", return_value=(False, np.empty(0, dtype=np.uint8))):
+                with self.assertRaises(RuntimeError):
+                    rm.save_debug_visualization(self.minggan_stage, res_mg, fail_out)
+            self.assertFalse(fail_out.exists())
+
+            img_path = TEST_DATA_DIR / "自家副露_明杆.png"
+
+            # 2) Standalone run_single_image_cli auto-creates missing debug_dir even when child fails early
+            crash_script = tmp_path / "crash_script.py"
+            crash_script.write_text(
+                "import sys\nsys.stderr.write('模拟模块缺失错误\\n')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            missing_debug_dir = tmp_path / "nested" / "not_created_yet"
+            out_missing = it.run_single_image_cli(img_path, missing_debug_dir, script_path=crash_script)
+            self.assertFalse(out_missing.passed)
+            self.assertEqual(out_missing.returncode, 1)
+            self.assertTrue(missing_debug_dir.exists())
+            self.assertTrue(out_missing.result_text_path.exists())
+            self.assertIn("missing_debug_image=自家副露_明杆_debug.png", out_missing.error_reason)
+
+            # 3) Pre-existing stale *_debug.png & *_result.txt must be unlinked before child runs (no false-PASS)
+            stale_dir = tmp_path / "stale_out"
+            stale_dir.mkdir()
+            stale_debug = stale_dir / "自家副露_明杆_debug.png"
+            stale_result = stale_dir / "自家副露_明杆_result.txt"
+            stale_debug.write_bytes(b"STALE_PNG_BYTES")
+            stale_result.write_text("OLD STALE REPORT\n", encoding="utf-8")
+
+            no_save_script = tmp_path / "no_save_script.py"
+            no_save_script.write_text(
+                "print('画面来源: 本地图像文件 (mock)')\nprint('--- 手牌识别结果 ---')\n",
+                encoding="utf-8",
+            )
+            out_no_save = it.run_single_image_cli(img_path, stale_dir, script_path=no_save_script)
+            self.assertFalse(out_no_save.passed)
+            self.assertEqual(out_no_save.returncode, 0)
+            self.assertIn("missing_debug_image=自家副露_明杆_debug.png", out_no_save.error_reason)
+            self.assertFalse(stale_debug.exists())
+            fresh_txt = stale_result.read_text(encoding="utf-8")
+            self.assertNotIn("OLD STALE REPORT", fresh_txt)
+            self.assertIn("画面来源: 本地图像文件 (mock)", fresh_txt)
+
+            # 4) Crashing child with pre-existing stale *_debug.png must also report missing_debug_image & remove stale file
+            stale_debug.write_bytes(b"STALE_PNG_BYTES_2")
+            out_crash = it.run_single_image_cli(img_path, stale_dir, script_path=crash_script)
+            self.assertFalse(out_crash.passed)
+            self.assertIn("exit_code=1", out_crash.error_reason)
+            self.assertIn("missing_debug_image=自家副露_明杆_debug.png", out_crash.error_reason)
+            self.assertIn("missing_report_header", out_crash.error_reason)
+            self.assertFalse(stale_debug.exists())
+
+    def test_integration_fails_when_mahjong_window_not_detected(self) -> None:
+        import integration_test as it
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            in_dir = tmp_path / "blank_in"
+            out_dir = tmp_path / "blank_out"
+            in_dir.mkdir()
+
+            blank_bgr = np.full((600, 800, 3), 40, dtype=np.uint8)
+            ok, encoded = cv2.imencode(".png", blank_bgr)
+            self.assertTrue(ok)
+            blank_img = in_dir / "空白非对局.png"
+            blank_img.write_bytes(encoded.tobytes())
+
+            outcome = it.run_single_image_cli(blank_img, out_dir)
+            self.assertEqual(outcome.returncode, 0)
+            self.assertFalse(outcome.passed)
+            self.assertIn("mahjong_window_not_detected", outcome.error_reason)
+            self.assertTrue(outcome.debug_image_path.exists())
+            self.assertGreater(outcome.debug_image_path.stat().st_size, 0)
+            self.assertIn("未在画面中检测到雀魂麻将对局窗口", outcome.result_text_path.read_text(encoding="utf-8"))
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = it.main(["--test-dir", str(in_dir), "--debug-dir", str(out_dir)])
+            self.assertEqual(rc, 1)
+            output = buf.getvalue()
+            self.assertIn("FAIL (mahjong_window_not_detected)", output)
+            self.assertIn("0/1 通过", output)
+
+    def test_subprocess_chinese_stderr_utf8_without_pythonutf8(self) -> None:
+        import integration_test as it
+
+        env_no_utf8 = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in {"PYTHONUTF8", "PYTHONIOENCODING"}
+        }
+        script = str(REPO_DIR / "recognize_mahjong.py")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # 1) recognize_mahjong.py itself emits strict UTF-8 on stderr even when PYTHONUTF8/PYTHONIOENCODING are unset
+            missing_cn_img = tmp_path / "不存在的中文图片.png"
+            proc_rm = subprocess.run(
+                [sys.executable, script, "--image", str(missing_cn_img)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="strict",
+                env=env_no_utf8,
+                check=False,
+            )
+            self.assertEqual(proc_rm.returncode, 1)
+            self.assertIn("错误：找不到图像文件", proc_rm.stderr)
+            self.assertIn("不存在的中文图片.png", proc_rm.stderr)
+            self.assertNotIn("\ufffd", proc_rm.stderr)
+
+            # 2) integration_test.run_single_image_cli forces PYTHONUTF8=1 & PYTHONIOENCODING=utf-8 for pre-main() stderr
+            pre_main_script = tmp_path / "pre_main_cn_stderr.py"
+            pre_main_script.write_text(
+                "import sys\n"
+                "sys.stderr.write('启动期中文报错：无法加载测试_吃碰.png\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "utf8_out"
+            with mock.patch.dict(os.environ, env_no_utf8, clear=True):
+                out_pre = it.run_single_image_cli(
+                    tmp_path / "测试_吃碰.png",
+                    out_dir,
+                    script_path=pre_main_script,
+                )
+            self.assertFalse(out_pre.passed)
+            self.assertEqual(out_pre.returncode, 1)
+            self.assertIn("启动期中文报错：无法加载测试_吃碰.png", out_pre.stderr)
+            self.assertNotIn("\ufffd", out_pre.stderr)
+            pre_txt = out_pre.result_text_path.read_text(encoding="utf-8")
+            self.assertIn("启动期中文报错：无法加载测试_吃碰.png", pre_txt)
+            self.assertNotIn("\ufffd", pre_txt)
+
+            # 3) Real recognize_mahjong.py invoked through integration_test with missing Chinese image under clean env
+            missing_it_img = tmp_path / "不存在的中文测试图.png"
+            with mock.patch.dict(os.environ, env_no_utf8, clear=True):
+                out_real = it.run_single_image_cli(missing_it_img, out_dir)
+            self.assertFalse(out_real.passed)
+            self.assertEqual(out_real.returncode, 1)
+            self.assertIn("错误：找不到图像文件", out_real.stderr)
+            self.assertIn("不存在的中文测试图.png", out_real.stderr)
+            self.assertNotIn("\ufffd", out_real.stderr)
+            real_txt = out_real.result_text_path.read_text(encoding="utf-8")
+            self.assertIn("错误：找不到图像文件", real_txt)
+            self.assertIn("不存在的中文测试图.png", real_txt)
+            self.assertNotIn("\ufffd", real_txt)
 
 
 if __name__ == "__main__":

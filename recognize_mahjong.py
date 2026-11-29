@@ -3549,8 +3549,9 @@ def save_debug_visualization(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # 兼容中文路径写入
     ok, encoded = cv2.imencode(".png", vis)
-    if ok:
-        out_path.write_bytes(encoded.tobytes())
+    if not ok:
+        raise RuntimeError(f"无法将调试标注图编码为 PNG: {out_path}")
+    out_path.write_bytes(encoded.tobytes())
 
 
 def format_recognition_time(elapsed_ms: float) -> str:
@@ -3871,12 +3872,13 @@ def run_watch_loop(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    # 确保 Windows 终端 UTF-8 中文正常输出
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    # 确保 Windows 终端 UTF-8 中文正常输出（同时覆盖 stdout 与 stderr）
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
 
     parser = argparse.ArgumentParser(description="雀魂麻将窗口下部手牌、四家牌河与副露识别工具（输出日麻 MPSZ 记录法）")
     parser.add_argument("--window", default="雀魂麻将", help="要查找的窗口标题关键字（默认：雀魂麻将）")
