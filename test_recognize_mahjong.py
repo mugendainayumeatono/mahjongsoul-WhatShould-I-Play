@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 from unittest import mock
 
 import cv2
@@ -50,6 +50,7 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
             "across": [("chi", "567p", "7p"), ("pon", "888s", "8s")],
             "left": [],
         },
+        "table_visible_mpsz": "12306899m22567778p12388889999s111222234577z",
     },
     "明杆.png": {
         "hand_codes": ["3m", "9m", "9m", "3p", "3p", "9p", "2s", "8s", "1z", "4z", "8m"],
@@ -74,6 +75,7 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
             "across": [],
             "left": [],
         },
+        "table_visible_mpsz": "1m9p19s23333z",
     },
 }
 
@@ -172,6 +174,11 @@ class TestMahjongRecognition(unittest.TestCase):
                     for m in res.melds[seat].melds
                 ]
                 self.assertEqual(got_melds, exp_melds[seat], f"{img_path.name}:{seat} melds")
+            self.assertEqual(
+                rm.format_table_visible_mpsz(res),
+                exp["table_visible_mpsz"],
+                f"{img_path.name} table visible mpsz",
+            )
 
             if img_path.name == "吃碰.png":
                 # Verify tsumogiri vs bright tedashi discrimination on 吃碰.png
@@ -208,7 +215,7 @@ class TestMahjongRecognition(unittest.TestCase):
                     with redirect_stdout(buf):
                         rc = rm.main(["--window", "雀魂麻将", "--save", "--debug-dir", str(TEST_DATA_DIR)])
             self.assertEqual(rc, 0)
-            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], buf.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", buf.getvalue())
 
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
@@ -232,7 +239,7 @@ class TestMahjongRecognition(unittest.TestCase):
                         rc_mem = rm.main(["--window", "自定义雀魂", "--debug-dir", tmpdir])
             self.assertEqual(rc_mem, 0)
             mock_find.assert_called_once_with("自定义雀魂")
-            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], buf_mem.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", buf_mem.getvalue())
             self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
@@ -264,8 +271,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 with redirect_stdout(buf_ok):
                     rc_ok = rm.main(["--screen", "--save", "--debug-dir", str(TEST_DATA_DIR)])
             self.assertEqual(rc_ok, 0)
-            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], buf_ok.getvalue())
-            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], buf_ok.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", buf_ok.getvalue())
 
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
@@ -282,7 +288,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 with redirect_stdout(buf_mem):
                     rc_mem = rm.main(["--screen", "--debug-dir", tmpdir])
             self.assertEqual(rc_mem, 0)
-            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], buf_mem.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", buf_mem.getvalue())
             self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
@@ -808,6 +814,287 @@ class TestMahjongRecognition(unittest.TestCase):
         ])
         self.assertEqual([(g.meld_type, g.mpsz) for g in g_combo], [("ankan", "1111m"), ("chi", "567p")])
 
+    def test_format_table_visible_mpsz(self) -> None:
+        # 1) Real fixtures: all, rivers-only, melds-only, and neither
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_hand=False)
+        self.assertEqual(
+            rm.format_table_visible_mpsz(res_cp),
+            EXPECTED_TEST_DATA["吃碰.png"]["table_visible_mpsz"],
+        )
+
+        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_hand=False)
+        self.assertEqual(
+            rm.format_table_visible_mpsz(res_mg),
+            EXPECTED_TEST_DATA["明杆.png"]["table_visible_mpsz"],
+        )
+
+        res_mg_no_r = rm.analyze_mahjong_image(
+            self.minggan_stage, classifier=self.clf, recognize_hand=False, recognize_rivers=False
+        )
+        self.assertEqual(rm.format_table_visible_mpsz(res_mg_no_r), "3333z")
+
+        res_mg_no_m = rm.analyze_mahjong_image(
+            self.minggan_stage, classifier=self.clf, recognize_hand=False, recognize_melds=False
+        )
+        self.assertEqual(rm.format_table_visible_mpsz(res_mg_no_m), "1m9p19s2z")
+
+        res_mg_none = rm.analyze_mahjong_image(
+            self.minggan_stage,
+            classifier=self.clf,
+            recognize_hand=False,
+            recognize_rivers=False,
+            recognize_melds=False,
+        )
+        self.assertEqual(rm.format_table_visible_mpsz(res_mg_none), "")
+
+        # 2) Synthetic rivers + melds across seats (including aka-5 and face-down ankan tiles)
+        quad = ((0, 0), (10, 0), (10, 10), (0, 10))
+        rivers = {
+            "self": rm.PlayerRiverResult(
+                seat="self",
+                seat_cn=rm.RIVER_SEAT_CN["self"],
+                tiles=[
+                    rm.DiscardTile("5m", 0.99, (0, 0, 10, 10), quad, "self", 0, 0),
+                    rm.DiscardTile("0m", 0.99, (0, 0, 10, 10), quad, "self", 0, 1),
+                ],
+                mpsz_ordered="50m",
+                mpsz_sorted="05m",
+            ),
+            "right": rm.PlayerRiverResult("right", rm.RIVER_SEAT_CN["right"], [], "", ""),
+            "across": rm.PlayerRiverResult(
+                seat="across",
+                seat_cn=rm.RIVER_SEAT_CN["across"],
+                tiles=[rm.DiscardTile("7z", 0.99, (0, 0, 10, 10), quad, "across", 0, 0)],
+                mpsz_ordered="7z",
+                mpsz_sorted="7z",
+            ),
+            "left": rm.PlayerRiverResult(
+                seat="left",
+                seat_cn=rm.RIVER_SEAT_CN["left"],
+                tiles=[rm.DiscardTile("1s", 0.99, (0, 0, 10, 10), quad, "left", 0, 0)],
+                mpsz_ordered="1s",
+                mpsz_sorted="1s",
+            ),
+        }
+        melds = {
+            "self": rm.PlayerMeldsResult("self", rm.RIVER_SEAT_CN["self"], [], []),
+            "right": rm.PlayerMeldsResult(
+                seat="right",
+                seat_cn=rm.RIVER_SEAT_CN["right"],
+                melds=[
+                    rm.MeldGroup(
+                        meld_type="chi",
+                        meld_type_cn=rm.MELD_TYPE_CN["chi"],
+                        tiles=[
+                            rm.MeldTile("4p", 0.98, (0, 0, 10, 10), quad, is_called=True),
+                            rm.MeldTile("0p", 0.98, (0, 0, 10, 10), quad),
+                            rm.MeldTile("6p", 0.98, (0, 0, 10, 10), quad),
+                        ],
+                        mpsz="406p",
+                        called_tile="4p",
+                    )
+                ],
+                mpsz_list=["406p"],
+            ),
+            "across": rm.PlayerMeldsResult("across", rm.RIVER_SEAT_CN["across"], [], []),
+            "left": rm.PlayerMeldsResult(
+                seat="left",
+                seat_cn=rm.RIVER_SEAT_CN["left"],
+                melds=[
+                    rm.MeldGroup(
+                        meld_type="ankan",
+                        meld_type_cn=rm.MELD_TYPE_CN["ankan"],
+                        tiles=[
+                            rm.MeldTile("1z", 0.95, (0, 0, 10, 10), quad, is_face_down=True),
+                            rm.MeldTile("1z", 0.95, (0, 0, 10, 10), quad),
+                            rm.MeldTile("1z", 0.95, (0, 0, 10, 10), quad),
+                            rm.MeldTile("1z", 0.95, (0, 0, 10, 10), quad, is_face_down=True),
+                        ],
+                        mpsz="1111z",
+                        called_tile=None,
+                    )
+                ],
+                mpsz_list=["1111z"],
+            ),
+        }
+        syn_res = rm.HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=(0, 0, 800, 600),
+            rivers=rivers,
+            melds=melds,
+            mahjong_detected=True,
+        )
+        self.assertEqual(rm.format_table_visible_mpsz(syn_res), "05m406p1s11117z")
+
+        # 3) Populated seat dicts with all empty rivers and melds -> ""
+        empty_res = rm.HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=(0, 0, 800, 600),
+            rivers={s: rm.PlayerRiverResult(s, rm.RIVER_SEAT_CN[s], [], "", "") for s in rm.RIVER_SEAT_ORDER},
+            melds={s: rm.PlayerMeldsResult(s, rm.RIVER_SEAT_CN[s], [], []) for s in rm.RIVER_SEAT_ORDER},
+            mahjong_detected=True,
+        )
+        self.assertEqual(rm.format_table_visible_mpsz(empty_res), "")
+
+    def test_print_recognition_report_formatting(self) -> None:
+        def _capture_report(
+            result: rm.HandRecognitionResult,
+            source_desc: str = "unit-test",
+            show_cn: bool = False,
+            show_hand: bool = True,
+        ) -> str:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rm.print_recognition_report(result, source_desc, show_cn=show_cn, show_hand=show_hand)
+            return buf.getvalue()
+
+        def _make_hand_result(
+            closed_codes: List[str],
+            drawn_code: Optional[str] = None,
+            rivers: Optional[Dict[str, rm.PlayerRiverResult]] = None,
+            melds: Optional[Dict[str, rm.PlayerMeldsResult]] = None,
+        ) -> rm.HandRecognitionResult:
+            tiles = [
+                rm.DetectedTile(c, 0.99, (i * 30, 0, (i + 1) * 30, 50), is_drawn_tile=False)
+                for i, c in enumerate(closed_codes)
+            ]
+            drawn_tile = None
+            if drawn_code is not None:
+                drawn_tile = rm.DetectedTile(
+                    drawn_code, 0.99, (500, 0, 530, 50), is_drawn_tile=True
+                )
+                tiles.append(drawn_tile)
+            all_codes = [t.code for t in tiles]
+            mpsz_compact = rm.format_mpsz(all_codes, use_zero_for_aka=True, sort_tiles=True)
+            mpsz_plain = rm.format_mpsz(all_codes, use_zero_for_aka=False, sort_tiles=True)
+            mpsz_split = (
+                f"{rm.format_mpsz(closed_codes, use_zero_for_aka=True, sort_tiles=True)} + {drawn_code}"
+                if drawn_code is not None and len(tiles) >= 2
+                else None
+            )
+            return rm.HandRecognitionResult(
+                tiles=tiles,
+                mpsz_compact=mpsz_compact,
+                mpsz_plain=mpsz_plain,
+                mpsz_split_drawn=mpsz_split,
+                stage_rect=(0, 0, 800, 600),
+                rivers=rivers if rivers is not None else {},
+                drawn_tile=drawn_tile,
+                mahjong_detected=True,
+                melds=melds if melds is not None else {},
+            )
+
+        # 1) Real 吃碰.png: default report (show_cn=False, show_hand=True)
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+        out_default = _capture_report(res_cp)
+        self.assertIn("--- 手牌识别结果 ---", out_default)
+        self.assertIn("日麻牌理记法 (MPSZ): 340678m112279p2s + 6m", out_default)
+        self.assertIn("普通五记法 (不含赤0): 345678m112279p2s + 6m", out_default)
+        for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
+            self.assertNotIn(removed, out_default)
+        self.assertIn("自家(下) (6 张): 257212z", out_default)
+        self.assertIn("下家(右) (7 张): 2p9m21z27p6m", out_default)
+        self.assertIn("对家(上) (9 张): 9s47z9m8p138m2s", out_default)
+        self.assertIn("上家(左) (8 张): 8s31z20m31s7p", out_default)
+        self.assertIn("--- 牌河+副露汇总 ---", out_default)
+        self.assertIn(f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['table_visible_mpsz']}", out_default)
+
+        # 2) Real 吃碰.png with show_cn=True
+        out_cn = _capture_report(res_cp, show_cn=True)
+        self.assertIn("--- 手牌识别结果 ---", out_cn)
+        self.assertIn("从左到右中文牌面:", out_cn)
+        self.assertIn("[摸牌: 六万(6m)]", out_cn)
+        self.assertIn("自家(下) (6 张): 257212z | 中文: 南 白 中 南 东 南", out_cn)
+        for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
+            self.assertNotIn(removed, out_cn)
+
+        # 3) Real 吃碰.png with show_hand=False
+        out_no_hand = _capture_report(res_cp, show_cn=True, show_hand=False)
+        self.assertNotIn("--- 手牌识别结果 ---", out_no_hand)
+        self.assertNotIn("日麻牌理记法 (MPSZ):", out_no_hand)
+        self.assertNotIn("从左到右中文牌面:", out_no_hand)
+        self.assertIn("--- 牌河识别结果 ---", out_no_hand)
+        self.assertIn("--- 牌河+副露汇总 ---", out_no_hand)
+
+        # 4) Drawn tile itself is aka-5 (0m / 0p / 0s)
+        for aka_drawn, plain_drawn in [("0m", "5m"), ("0p", "5p"), ("0s", "5s")]:
+            syn_aka_draw = _make_hand_result(["1m", "2m", "3m"], drawn_code=aka_drawn)
+            out_aka = _capture_report(syn_aka_draw)
+            self.assertIn(f"日麻牌理记法 (MPSZ): 123m + {aka_drawn}", out_aka)
+            self.assertIn(f"普通五记法 (不含赤0): 123m + {plain_drawn}", out_aka)
+
+        syn_both_aka = _make_hand_result(["3m", "0m", "6m"], drawn_code="0s")
+        out_both_aka = _capture_report(syn_both_aka)
+        self.assertIn("日麻牌理记法 (MPSZ): 306m + 0s", out_both_aka)
+        self.assertIn("普通五记法 (不含赤0): 356m + 5s", out_both_aka)
+
+        # 5) Without drawn tile: prints mpsz_compact without '+'
+        syn_no_draw = _make_hand_result(["1m", "2m", "3m", "4p", "5p", "6p"], drawn_code=None)
+        out_no_draw = _capture_report(syn_no_draw)
+        self.assertIn("--- 手牌识别结果 ---", out_no_draw)
+        self.assertIn("日麻牌理记法 (MPSZ): 123m456p", out_no_draw)
+        self.assertNotIn(" + ", out_no_draw)
+        self.assertNotIn("普通五记法 (不含赤0):", out_no_draw)
+
+        syn_no_draw_aka = _make_hand_result(["3m", "4m", "0m", "1p", "2p"], drawn_code=None)
+        out_no_draw_aka = _capture_report(syn_no_draw_aka)
+        self.assertIn("日麻牌理记法 (MPSZ): 340m12p", out_no_draw_aka)
+        self.assertIn("普通五记法 (不含赤0): 345m12p", out_no_draw_aka)
+        self.assertNotIn(" + ", out_no_draw_aka)
+
+        # 6) Riichi river tile annotation in show_cn=True vs show_cn=False
+        quad = ((0, 0), (10, 0), (10, 10), (0, 10))
+        riichi_rivers = {
+            "self": rm.PlayerRiverResult(
+                seat="self",
+                seat_cn=rm.RIVER_SEAT_CN["self"],
+                tiles=[
+                    rm.DiscardTile("1z", 0.99, (0, 0, 10, 10), quad, "self", 0, 0, is_riichi=False),
+                    rm.DiscardTile("2z", 0.99, (0, 0, 10, 10), quad, "self", 0, 1, is_riichi=True),
+                ],
+                mpsz_ordered="12z",
+                mpsz_sorted="12z",
+            ),
+            "right": rm.PlayerRiverResult("right", rm.RIVER_SEAT_CN["right"], [], "", ""),
+            "across": rm.PlayerRiverResult("across", rm.RIVER_SEAT_CN["across"], [], "", ""),
+            "left": rm.PlayerRiverResult("left", rm.RIVER_SEAT_CN["left"], [], "", ""),
+        }
+        syn_riichi = _make_hand_result(["1m", "2m", "3m"], rivers=riichi_rivers)
+        out_riichi_no_cn = _capture_report(syn_riichi, show_cn=False)
+        self.assertIn("自家(下) (2 张): 12z", out_riichi_no_cn)
+        self.assertNotIn("| 中文:", out_riichi_no_cn)
+        out_riichi_cn = _capture_report(syn_riichi, show_cn=True)
+        self.assertIn("自家(下) (2 张): 12z | 中文: 东 南[立直]", out_riichi_cn)
+
+        # 7) Empty rivers + empty melds -> prints '(空)' in summary
+        empty_rivers = {s: rm.PlayerRiverResult(s, rm.RIVER_SEAT_CN[s], [], "", "") for s in rm.RIVER_SEAT_ORDER}
+        empty_melds = {s: rm.PlayerMeldsResult(s, rm.RIVER_SEAT_CN[s], [], []) for s in rm.RIVER_SEAT_ORDER}
+        syn_empty_table = _make_hand_result(["1m", "2m", "3m"], rivers=empty_rivers, melds=empty_melds)
+        out_empty_table = _capture_report(syn_empty_table)
+        self.assertIn("--- 牌河+副露汇总 ---", out_empty_table)
+        self.assertIn("牌河+副露 (MPSZ): (空)", out_empty_table)
+
+        # 8) Neither rivers nor melds enabled -> summary section omitted
+        syn_hand_only = _make_hand_result(["1m", "2m", "3m"], rivers={}, melds={})
+        out_hand_only = _capture_report(syn_hand_only)
+        self.assertNotIn("--- 牌河+副露汇总 ---", out_hand_only)
+        self.assertNotIn("牌河+副露 (MPSZ):", out_hand_only)
+
+        # 9) Empty hand with show_hand=True vs show_hand=False
+        syn_no_tiles = _make_hand_result([], rivers=empty_rivers, melds=empty_melds)
+        out_empty_hand = _capture_report(syn_no_tiles, show_hand=True)
+        self.assertIn("--- 手牌识别结果 ---", out_empty_hand)
+        self.assertIn("未在画面下部检测到麻将立牌", out_empty_hand)
+        out_skip_empty_hand = _capture_report(syn_no_tiles, show_hand=False)
+        self.assertNotIn("--- 手牌识别结果 ---", out_skip_empty_hand)
+        self.assertNotIn("未在画面下部检测到麻将立牌", out_skip_empty_hand)
+
     def test_cli_flags_and_error_handling(self) -> None:
         script = str(REPO_DIR / "recognize_mahjong.py")
         chipeng_path = TEST_DATA_DIR / "吃碰.png"
@@ -819,16 +1106,38 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
-            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"], proc_all.stdout)
-            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], proc_all.stdout)
+            self.assertIn("--- 手牌识别结果 ---", proc_all.stdout)
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", proc_all.stdout)
+            self.assertIn("普通五记法 (不含赤0): 345678m112279p2s + 6m", proc_all.stdout)
+            for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
+                self.assertNotIn(removed, proc_all.stdout)
             self.assertIn("牌河识别结果", proc_all.stdout)
+            self.assertIn("自家(下) (6 张): 257212z", proc_all.stdout)
             self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["rivers_mpsz"]["across"], proc_all.stdout)
             self.assertIn("副露识别结果", proc_all.stdout)
             self.assertIn("吃[567p](鸣7p)", proc_all.stdout)
             self.assertIn("碰[888s](鸣8s)", proc_all.stdout)
             self.assertIn("碰[999s](鸣9s)", proc_all.stdout)
+            self.assertIn("--- 牌河+副露汇总 ---", proc_all.stdout)
+            self.assertIn(
+                f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['table_visible_mpsz']}",
+                proc_all.stdout,
+            )
             self.assertNotIn("调试标注图已保存至:", proc_all.stdout)
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
+
+        for cn_flag in ("--cn", "--chinese"):
+            proc_cn = subprocess.run(
+                [sys.executable, script, "--image", str(chipeng_path), cn_flag],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_cn.returncode, 0, proc_cn.stderr)
+            self.assertIn("--- 手牌识别结果 ---", proc_cn.stdout)
+            self.assertIn("从左到右中文牌面:", proc_cn.stdout)
+            self.assertIn("[摸牌: 六万(6m)]", proc_cn.stdout)
+            self.assertIn("自家(下) (6 张): 257212z | 中文: 南 白 中 南 东 南", proc_cn.stdout)
+            for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
+                self.assertNotIn(removed, proc_cn.stdout)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             proc_save = subprocess.run(
@@ -836,7 +1145,13 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_save.returncode, 0, proc_save.stderr)
-            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], proc_save.stdout)
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_save.stdout)
+            self.assertNotIn("普通五记法 (不含赤0):", proc_save.stdout)
+            self.assertIn("--- 牌河+副露汇总 ---", proc_save.stdout)
+            self.assertIn(
+                f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['table_visible_mpsz']}",
+                proc_save.stdout,
+            )
             self.assertIn("调试标注图已保存至:", proc_save.stdout)
             saved_debug = Path(tmpdir) / "明杆_debug.png"
             self.assertTrue(saved_debug.exists())
@@ -847,27 +1162,49 @@ class TestMahjongRecognition(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_r.returncode, 0, proc_no_r.stderr)
-        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], proc_no_r.stdout)
+        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_no_r.stdout)
         self.assertNotIn("牌河识别结果", proc_no_r.stdout)
         self.assertIn("副露识别结果", proc_no_r.stdout)
         self.assertIn("加杠[3333z](鸣3z)", proc_no_r.stdout)
+        self.assertIn("--- 牌河+副露汇总 ---", proc_no_r.stdout)
+        self.assertIn("牌河+副露 (MPSZ): 3333z", proc_no_r.stdout)
 
         proc_no_m = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-melds"],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_m.returncode, 0, proc_no_m.stderr)
-        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["hand_mpsz"], proc_no_m.stdout)
+        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_no_m.stdout)
         self.assertNotIn("副露识别结果", proc_no_m.stdout)
+        self.assertIn("--- 牌河+副露汇总 ---", proc_no_m.stdout)
+        self.assertIn("牌河+副露 (MPSZ): 1m9p19s2z", proc_no_m.stdout)
+
+        proc_no_rm = subprocess.run(
+            [sys.executable, script, "--image", str(minggan_path), "--no-rivers", "--no-melds"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_no_rm.returncode, 0, proc_no_rm.stderr)
+        self.assertIn("--- 手牌识别结果 ---", proc_no_rm.stdout)
+        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_no_rm.stdout)
+        self.assertNotIn("牌河识别结果", proc_no_rm.stdout)
+        self.assertNotIn("副露识别结果", proc_no_rm.stdout)
+        self.assertNotIn("--- 牌河+副露汇总 ---", proc_no_rm.stdout)
+        self.assertNotIn("牌河+副露 (MPSZ):", proc_no_rm.stdout)
 
         proc_no_h = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-hand"],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_h.returncode, 0, proc_no_h.stderr)
+        self.assertNotIn("--- 手牌识别结果 ---", proc_no_h.stdout)
         self.assertNotIn("日麻牌理记法 (MPSZ):", proc_no_h.stdout)
         self.assertIn("牌河识别结果", proc_no_h.stdout)
         self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["rivers_mpsz"]["across"], proc_no_h.stdout)
+        self.assertIn("--- 牌河+副露汇总 ---", proc_no_h.stdout)
+        self.assertIn(
+            f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['table_visible_mpsz']}",
+            proc_no_h.stdout,
+        )
 
         proc_missing = subprocess.run(
             [sys.executable, script, "--image", str(REPO_DIR / "nonexistent.png")],
@@ -882,6 +1219,8 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
         self.assertIn("--save", proc_help.stdout)
         self.assertIn("--window", proc_help.stdout)
+        self.assertIn("--cn", proc_help.stdout)
+        self.assertIn("--chinese", proc_help.stdout)
         self.assertNotIn("--no-save", proc_help.stdout)
         self.assertNotIn("--window-title", proc_help.stdout)
 

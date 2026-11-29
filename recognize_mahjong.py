@@ -207,6 +207,24 @@ def format_mpsz(tile_codes: Sequence[str], use_zero_for_aka: bool = True, sort_t
     return "".join(groups)
 
 
+def format_table_visible_mpsz(result: HandRecognitionResult) -> str:
+    """
+    汇总四家牌河与四家副露中全部可见麻将牌，合并为一个按日麻标准排序的 MPSZ 字符串（不区分座位）。
+    """
+    codes: List[str] = []
+    for seat in RIVER_SEAT_ORDER:
+        if result.rivers:
+            river = result.rivers.get(seat)
+            if river is not None:
+                codes.extend(t.code for t in river.tiles)
+        if result.melds:
+            mres = result.melds.get(seat)
+            if mres is not None:
+                for grp in mres.melds:
+                    codes.extend(t.code for t in grp.tiles)
+    return format_mpsz(codes, use_zero_for_aka=True, sort_tiles=True)
+
+
 # ============================================================================
 # Windows 窗口定位与高清截图
 # ============================================================================
@@ -3527,38 +3545,48 @@ def save_debug_visualization(
         out_path.write_bytes(encoded.tobytes())
 
 
-def print_recognition_report(result: HandRecognitionResult, source_desc: str) -> None:
-    """在终端打印标准日麻手牌与牌河识别报告"""
+def print_recognition_report(
+    result: HandRecognitionResult,
+    source_desc: str,
+    show_cn: bool = False,
+    show_hand: bool = True,
+) -> None:
+    """在终端打印标准日麻手牌、牌河与副露识别报告"""
     print(f"画面来源: {source_desc}")
     if not result.mahjong_detected:
         print("未在画面中检测到雀魂麻将对局窗口（请确认雀魂已打开、处于对局界面且未被其他窗口遮挡）。")
         return
-    if not result.tiles:
-        print("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
-    else:
-        cn_seq = []
-        code_seq = []
-        for t in result.tiles:
-            cn = TILE_CN_NAMES.get(t.code, t.code)
-            if t.is_drawn_tile:
-                cn_seq.append(f"[摸牌: {cn}({t.code})]")
-                code_seq.append(f"| {t.code}")
-            else:
-                cn_seq.append(f"{cn}({t.code})")
-                code_seq.append(t.code)
 
-        if result.drawn_tile is not None:
-            dt = result.drawn_tile
-            print(f"检测张数: {len(result.tiles)} 张（含自摸牌: {TILE_CN_NAMES.get(dt.code, dt.code)}({dt.code})）")
+    if show_hand:
+        print("--- 手牌识别结果 ---")
+        if not result.tiles:
+            print("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
         else:
-            print(f"检测张数: {len(result.tiles)} 张（当前无摸牌）")
-        print(f"日麻牌理记法 (MPSZ): {result.mpsz_compact}")
-        if result.mpsz_plain != result.mpsz_compact:
-            print(f"普通五记法 (不含赤0): {result.mpsz_plain}")
-        if result.mpsz_split_drawn:
-            print(f"手牌 + 自摸拆分记法: {result.mpsz_split_drawn}")
-        print(f"从左到右逐张编码: {' '.join(code_seq)}")
-        print(f"从左到右中文牌面: {' '.join(cn_seq)}")
+            hand_mpsz = result.mpsz_split_drawn or result.mpsz_compact
+            if result.mpsz_split_drawn and result.drawn_tile is not None and len(result.tiles) >= 2:
+                closed_codes = [t.code for t in result.tiles[:-1]]
+                drawn_plain = (
+                    ("5" + result.drawn_tile.code[1])
+                    if result.drawn_tile.code.startswith("0")
+                    else result.drawn_tile.code
+                )
+                hand_plain = f"{format_mpsz(closed_codes, use_zero_for_aka=False, sort_tiles=True)} + {drawn_plain}"
+            else:
+                hand_plain = result.mpsz_plain
+
+            print(f"日麻牌理记法 (MPSZ): {hand_mpsz}")
+            if hand_plain != hand_mpsz:
+                print(f"普通五记法 (不含赤0): {hand_plain}")
+
+            if show_cn:
+                cn_seq = []
+                for t in result.tiles:
+                    cn = TILE_CN_NAMES.get(t.code, t.code)
+                    if t.is_drawn_tile:
+                        cn_seq.append(f"[摸牌: {cn}({t.code})]")
+                    else:
+                        cn_seq.append(f"{cn}({t.code})")
+                print(f"从左到右中文牌面: {' '.join(cn_seq)}")
 
     if result.rivers:
         print("--- 牌河识别结果 ---")
@@ -3567,16 +3595,14 @@ def print_recognition_report(result: HandRecognitionResult, source_desc: str) ->
             if river is None or not river.tiles:
                 print(f"{RIVER_SEAT_CN[seat]} (0 张): (空)")
                 continue
-            seq_codes = [f"{t.code}[立直]" if t.is_riichi else t.code for t in river.tiles]
-            seq_cn = [
-                f"{TILE_CN_NAMES.get(t.code, t.code)}[立直]" if t.is_riichi else TILE_CN_NAMES.get(t.code, t.code)
-                for t in river.tiles
-            ]
-            print(
-                f"{river.seat_cn} ({len(river.tiles)} 张): {' '.join(seq_codes)} "
-                f"| MPSZ(出牌序): {river.mpsz_ordered} "
-                f"| 中文: {' '.join(seq_cn)}"
-            )
+            if show_cn:
+                seq_cn = [
+                    f"{TILE_CN_NAMES.get(t.code, t.code)}[立直]" if t.is_riichi else TILE_CN_NAMES.get(t.code, t.code)
+                    for t in river.tiles
+                ]
+                print(f"{river.seat_cn} ({len(river.tiles)} 张): {river.mpsz_ordered} | 中文: {' '.join(seq_cn)}")
+            else:
+                print(f"{river.seat_cn} ({len(river.tiles)} 张): {river.mpsz_ordered}")
 
     if result.melds:
         print("--- 副露识别结果 ---")
@@ -3590,6 +3616,11 @@ def print_recognition_report(result: HandRecognitionResult, source_desc: str) ->
                 for g in mres.melds
             ]
             print(f"{mres.seat_cn} ({len(mres.melds)} 组): {' '.join(grp_descs)}")
+
+    if result.rivers or result.melds:
+        print("--- 牌河+副露汇总 ---")
+        combined_mpsz = format_table_visible_mpsz(result)
+        print(f"牌河+副露 (MPSZ): {combined_mpsz or '(空)'}")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -3610,6 +3641,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
     parser.add_argument("--no-melds", action="store_true", help="跳过四家副露识别")
+    parser.add_argument(
+        "--cn",
+        "--chinese",
+        dest="show_cn",
+        action="store_true",
+        help="在手牌与牌河输出中附加中文牌面（默认仅输出 MPSZ 记法）",
+    )
     args = parser.parse_args(argv)
 
     debug_dir = Path(args.debug_dir)
@@ -3654,7 +3692,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         recognize_melds=not args.no_melds,
         from_screen=from_screen,
     )
-    print_recognition_report(result, source_desc)
+    print_recognition_report(result, source_desc, show_cn=args.show_cn, show_hand=not args.no_hand)
 
     if args.save:
         debug_dir.mkdir(parents=True, exist_ok=True)
