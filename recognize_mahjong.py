@@ -168,6 +168,7 @@ class HandRecognitionResult:
     drawn_tile: Optional[DetectedTile] = None
     mahjong_detected: bool = False
     melds: Dict[str, PlayerMeldsResult] = field(default_factory=dict)
+    recognition_time_ms: Optional[float] = None  # 纯图像识别耗时（毫秒），不含截屏、文件读写与分类器初始化
 
 
 def _tile_sort_key(code: str) -> Tuple[int, float, int]:
@@ -3249,6 +3250,7 @@ def analyze_mahjong_image(
     if classifier is None:
         classifier = RiichiTileClassifier()
 
+    recognition_start = time.perf_counter()
     stage_bgr, stage_rect = extract_active_stage(client_bgr)
 
     rivers: Dict[str, PlayerRiverResult] = {}
@@ -3375,6 +3377,7 @@ def analyze_mahjong_image(
         mpsz_split = f"{format_mpsz(closed_codes, use_zero_for_aka=True, sort_tiles=True)} + {drawn_tile.code}"
 
     mahjong_detected = bool(has_compass) if from_screen else bool(has_compass or detected_tiles)
+    recognition_time_ms = max(0.0, (time.perf_counter() - recognition_start) * 1000.0)
 
     return HandRecognitionResult(
         tiles=detected_tiles,
@@ -3387,6 +3390,7 @@ def analyze_mahjong_image(
         drawn_tile=drawn_tile,
         mahjong_detected=mahjong_detected,
         melds=melds,
+        recognition_time_ms=recognition_time_ms,
     )
 
 
@@ -3549,6 +3553,11 @@ def save_debug_visualization(
         out_path.write_bytes(encoded.tobytes())
 
 
+def format_recognition_time(elapsed_ms: float) -> str:
+    """格式化纯图像识别耗时（毫秒，保留 1 位小数）"""
+    return f"{max(0.0, float(elapsed_ms)):.1f} ms"
+
+
 def format_recognition_report(
     result: HandRecognitionResult,
     source_desc: str,
@@ -3559,6 +3568,8 @@ def format_recognition_report(
     lines: List[str] = [f"画面来源: {source_desc}"]
     if not result.mahjong_detected:
         lines.append("未在画面中检测到雀魂麻将对局窗口（请确认雀魂已打开、处于对局界面且未被其他窗口遮挡）。")
+        if result.recognition_time_ms is not None:
+            lines.append(f"识别耗时: {format_recognition_time(result.recognition_time_ms)}")
         return "\n".join(lines)
 
     if show_hand:
@@ -3612,6 +3623,9 @@ def format_recognition_report(
         lines.append("--- 牌河+副露汇总 ---")
         combined_mpsz = format_table_visible_mpsz(result)
         lines.append(f"牌河+副露 (MPSZ): {combined_mpsz or '(空)'}")
+
+    if result.recognition_time_ms is not None:
+        lines.append(f"识别耗时: {format_recognition_time(result.recognition_time_ms)}")
 
     return "\n".join(lines)
 

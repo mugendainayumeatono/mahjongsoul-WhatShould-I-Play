@@ -7,6 +7,7 @@ four-river, window-handle capture, and screen-buffer capture recognition.
 
 import io
 import itertools
+import math
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,10 @@ class TestMahjongRecognition(unittest.TestCase):
         for img_path in images:
             img_bgr = _read_bgr(img_path)
             res = rm.analyze_mahjong_image(img_bgr, classifier=self.clf)
+            self.assertIsInstance(res.recognition_time_ms, float, img_path.name)
+            assert res.recognition_time_ms is not None
+            self.assertTrue(math.isfinite(res.recognition_time_ms), img_path.name)
+            self.assertGreater(res.recognition_time_ms, 0.0, img_path.name)
             if img_path.name not in {"captured_window.png", "captured_screen.png"}:
                 debug_out = DEBUG_OUTPUT_DIR / f"{img_path.stem}_debug.png"
                 rm.save_debug_visualization(img_bgr, res, debug_out)
@@ -599,6 +604,10 @@ class TestMahjongRecognition(unittest.TestCase):
         ]:
             _, res = rm.capture_and_analyze_screen(screen_bgr=img, classifier=self.clf)
             self.assertFalse(res.mahjong_detected, f"{name} unexpectedly detected Mahjong")
+            self.assertIsInstance(res.recognition_time_ms, float, name)
+            assert res.recognition_time_ms is not None
+            self.assertTrue(math.isfinite(res.recognition_time_ms), name)
+            self.assertGreater(res.recognition_time_ms, 0.0, name)
             self.assertIsNone(res.compass_quad_stage, name)
             self.assertEqual(res.tiles, [], name)
             self.assertIsNone(res.drawn_tile, name)
@@ -610,6 +619,7 @@ class TestMahjongRecognition(unittest.TestCase):
             with redirect_stdout(buf):
                 rm.print_recognition_report(res, f"屏幕缓冲区 ({name})")
             self.assertIn("未在画面中检测到雀魂麻将对局窗口", buf.getvalue())
+            self.assertRegex(buf.getvalue().splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
 
     def test_synthetic_all_37_standard_tiles(self) -> None:
         font_path = self.clf._find_available_fonts()[0]
@@ -963,6 +973,7 @@ class TestMahjongRecognition(unittest.TestCase):
             drawn_code: Optional[str] = None,
             rivers: Optional[Dict[str, rm.PlayerRiverResult]] = None,
             melds: Optional[Dict[str, rm.PlayerMeldsResult]] = None,
+            recognition_time_ms: Optional[float] = None,
         ) -> rm.HandRecognitionResult:
             tiles = [
                 rm.DetectedTile(c, 0.99, (i * 30, 0, (i + 1) * 30, 50), is_drawn_tile=False)
@@ -992,6 +1003,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 drawn_tile=drawn_tile,
                 mahjong_detected=True,
                 melds=melds if melds is not None else {},
+                recognition_time_ms=recognition_time_ms,
             )
 
         # 1) Real 吃碰.png: default report (show_cn=False, show_hand=True)
@@ -1010,6 +1022,8 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("上家(左) (8 张): 8s31z20m31s7p", out_default)
         self.assertIn("--- 牌河+副露汇总 ---", out_default)
         self.assertIn(f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['table_visible_mpsz']}", out_default)
+        self.assertRegex(out_default.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
+        self.assertRegex(rep_default.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
 
         # 2) Real 吃碰.png with show_cn=True
         out_cn = _capture_report(res_cp, show_cn=True)
@@ -1020,6 +1034,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("自家(下) (6 张): 257212z | 中文: 南 白 中 南 东 南", out_cn)
         for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
             self.assertNotIn(removed, out_cn)
+        self.assertRegex(out_cn.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
 
         # 3) Real 吃碰.png with show_hand=False
         out_no_hand = _capture_report(res_cp, show_cn=True, show_hand=False)
@@ -1032,6 +1047,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("从左到右中文牌面:", out_no_hand)
         self.assertIn("--- 牌河识别结果 ---", out_no_hand)
         self.assertIn("--- 牌河+副露汇总 ---", out_no_hand)
+        self.assertRegex(out_no_hand.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
 
         # 4) Drawn tile itself is aka-5 (0m / 0p / 0s) — plain-5 line must stay hidden
         for aka_drawn in ("0m", "0p", "0s"):
@@ -1115,11 +1131,200 @@ class TestMahjongRecognition(unittest.TestCase):
             stage_rect=(0, 0, 800, 600),
             mahjong_detected=False,
         )
+        self.assertIsNone(res_not_detected.recognition_time_ms)
         rep_not_detected = rm.format_recognition_report(res_not_detected, "屏幕缓冲区")
         self.assertFalse(rep_not_detected.endswith("\n"))
         self.assertEqual(rep_not_detected + "\n", _capture_report(res_not_detected, "屏幕缓冲区"))
         self.assertIn("画面来源: 屏幕缓冲区", rep_not_detected)
         self.assertIn("未在画面中检测到雀魂麻将对局窗口", rep_not_detected)
+        self.assertNotIn("识别耗时:", rep_not_detected)
+
+        # 11) Recognition time formatting: None omits line; numeric value appends at end (detected & non-detected)
+        self.assertEqual(rm.format_recognition_time(42.36), "42.4 ms")
+        self.assertEqual(rm.format_recognition_time(0.0), "0.0 ms")
+        self.assertEqual(rm.format_recognition_time(-2.5), "0.0 ms")
+
+        syn_no_time = _make_hand_result(
+            ["1m", "2m", "3m"], rivers=empty_rivers, melds=empty_melds, recognition_time_ms=None
+        )
+        self.assertNotIn("识别耗时:", _capture_report(syn_no_time))
+
+        syn_timed = _make_hand_result(
+            ["1m", "2m", "3m"], rivers=empty_rivers, melds=empty_melds, recognition_time_ms=42.36
+        )
+        out_timed = _capture_report(syn_timed)
+        self.assertEqual(out_timed.splitlines()[-1], "识别耗时: 42.4 ms")
+        self.assertLess(out_timed.index("牌河+副露 (MPSZ): (空)"), out_timed.index("识别耗时: 42.4 ms"))
+
+        syn_timed_hand_only = _make_hand_result(["1m", "2m", "3m"], recognition_time_ms=42.36)
+        self.assertEqual(_capture_report(syn_timed_hand_only).splitlines()[-1], "识别耗时: 42.4 ms")
+
+        res_not_detected_timed = rm.HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=(0, 0, 800, 600),
+            mahjong_detected=False,
+            recognition_time_ms=18.2,
+        )
+        rep_not_detected_timed = rm.format_recognition_report(res_not_detected_timed, "屏幕缓冲区")
+        self.assertEqual(rep_not_detected_timed + "\n", _capture_report(res_not_detected_timed, "屏幕缓冲区"))
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", rep_not_detected_timed)
+        self.assertEqual(rep_not_detected_timed.splitlines()[-1], "识别耗时: 18.2 ms")
+
+    def test_recognition_time_excludes_capture_and_io(self) -> None:
+        clock = [100.0]
+
+        def _fake_perf_counter() -> float:
+            return clock[0]
+
+        base_clf = self.clf
+        init_calls = [0]
+
+        def _slow_clf_init(clf_self: rm.RiichiTileClassifier) -> None:
+            init_calls[0] += 1
+            clock[0] += 5.0
+            clf_self._man_templates = base_clf._man_templates
+            clf_self._wind_templates = base_clf._wind_templates
+            clf_self._hatsu_templates = base_clf._hatsu_templates
+
+        real_extract = rm.extract_active_stage
+
+        def _timed_extract(client_bgr: np.ndarray):
+            clock[0] += 0.0425  # 42.5 ms pure recognition
+            return real_extract(client_bgr)
+
+        saved_results: List[rm.HandRecognitionResult] = []
+
+        def _slow_save_debug(
+            client_bgr: np.ndarray, result: rm.HandRecognitionResult, out_path: Path
+        ) -> None:
+            clock[0] += 4.0
+            saved_results.append(result)
+
+        def _slow_capture_screen(*args, **kwargs):
+            clock[0] += 3.0
+            return self.chipeng_full.copy(), (0, 0, 1920, 1080)
+
+        def _slow_find_window(*args, **kwargs):
+            clock[0] += 1.5
+            return (123456, "雀魂麻将", "Jantama_MahjongSoul.exe")
+
+        def _slow_capture_window(*args, **kwargs):
+            clock[0] += 3.0
+            return self.chipeng_stage.copy()
+
+        real_fromfile = rm.np.fromfile
+        real_imdecode = rm.cv2.imdecode
+
+        def _slow_fromfile(*args, **kwargs):
+            clock[0] += 1.5
+            return real_fromfile(*args, **kwargs)
+
+        def _slow_imdecode(*args, **kwargs):
+            clock[0] += 1.5
+            return real_imdecode(*args, **kwargs)
+
+        chipeng_path = TEST_DATA_DIR / "吃碰.png"
+
+        with (
+            mock.patch.object(rm.time, "perf_counter", side_effect=_fake_perf_counter),
+            mock.patch.object(rm.RiichiTileClassifier, "__init__", new=_slow_clf_init),
+            mock.patch.object(rm, "extract_active_stage", side_effect=_timed_extract),
+            mock.patch.object(rm, "save_debug_visualization", side_effect=_slow_save_debug),
+        ):
+            # 1) Direct analyze_mahjong_image with classifier=None excludes classifier init (+5.0s)
+            init_calls[0] = 0
+            t0 = clock[0]
+            res_direct = rm.analyze_mahjong_image(self.chipeng_stage, classifier=None)
+            self.assertEqual(init_calls[0], 1)
+            self.assertAlmostEqual(clock[0] - t0, 5.0425, places=6)
+            self.assertIsNotNone(res_direct.recognition_time_ms)
+            assert res_direct.recognition_time_ms is not None
+            self.assertAlmostEqual(res_direct.recognition_time_ms, 42.5, places=3)
+
+            # 2) Direct capture_and_analyze_screen excludes screen capture (+3.0s) & classifier init (+5.0s)
+            init_calls[0] = 0
+            with mock.patch.object(rm, "capture_screen_buffer_bgr", side_effect=_slow_capture_screen):
+                t0 = clock[0]
+                _, res_cap = rm.capture_and_analyze_screen(classifier=None)
+            self.assertEqual(init_calls[0], 1)
+            self.assertAlmostEqual(clock[0] - t0, 8.0425, places=6)
+            self.assertIsNotNone(res_cap.recognition_time_ms)
+            assert res_cap.recognition_time_ms is not None
+            self.assertAlmostEqual(res_cap.recognition_time_ms, 42.5, places=3)
+
+            # 3) Single-shot --screen --save excludes screen capture (+3.0s), init (+5.0s), and save I/O (+4.0s)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                init_calls[0] = 0
+                saved_results.clear()
+                buf_scr = io.StringIO()
+                t0 = clock[0]
+                with (
+                    mock.patch.object(rm, "capture_screen_buffer_bgr", side_effect=_slow_capture_screen),
+                    redirect_stdout(buf_scr),
+                ):
+                    rc_scr = rm.main(["--screen", "--save", "--debug-dir", tmpdir])
+                self.assertEqual(rc_scr, 0)
+                self.assertEqual(init_calls[0], 1)
+                self.assertAlmostEqual(clock[0] - t0, 12.0425, places=6)
+                self.assertEqual(len(saved_results), 1)
+                self.assertIsNotNone(saved_results[0].recognition_time_ms)
+                assert saved_results[0].recognition_time_ms is not None
+                self.assertAlmostEqual(saved_results[0].recognition_time_ms, 42.5, places=3)
+                lines_scr = [ln for ln in buf_scr.getvalue().splitlines() if ln.strip()]
+                self.assertIn("识别耗时: 42.5 ms", lines_scr)
+                self.assertEqual(lines_scr[-2], "识别耗时: 42.5 ms")
+                self.assertTrue(lines_scr[-1].startswith("调试标注图已保存至:"))
+
+            # 4) Single-shot --window --save excludes window lookup/capture (+4.5s), init (+5.0s), and save I/O (+4.0s)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                init_calls[0] = 0
+                saved_results.clear()
+                buf_win = io.StringIO()
+                t0 = clock[0]
+                with (
+                    mock.patch.object(rm, "find_mahjong_window", side_effect=_slow_find_window),
+                    mock.patch.object(rm, "capture_window_client_bgr", side_effect=_slow_capture_window),
+                    redirect_stdout(buf_win),
+                ):
+                    rc_win = rm.main(["--window", "雀魂麻将", "--save", "--debug-dir", tmpdir])
+                self.assertEqual(rc_win, 0)
+                self.assertEqual(init_calls[0], 1)
+                self.assertAlmostEqual(clock[0] - t0, 13.5425, places=6)
+                self.assertEqual(len(saved_results), 1)
+                self.assertIsNotNone(saved_results[0].recognition_time_ms)
+                assert saved_results[0].recognition_time_ms is not None
+                self.assertAlmostEqual(saved_results[0].recognition_time_ms, 42.5, places=3)
+                lines_win = [ln for ln in buf_win.getvalue().splitlines() if ln.strip()]
+                self.assertIn("识别耗时: 42.5 ms", lines_win)
+                self.assertEqual(lines_win[-2], "识别耗时: 42.5 ms")
+                self.assertTrue(lines_win[-1].startswith("调试标注图已保存至:"))
+
+            # 5) Single-shot --image --save excludes file read/decode (+3.0s), init (+5.0s), and save I/O (+4.0s)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                init_calls[0] = 0
+                saved_results.clear()
+                buf_img = io.StringIO()
+                t0 = clock[0]
+                with (
+                    mock.patch.object(rm.np, "fromfile", side_effect=_slow_fromfile),
+                    mock.patch.object(rm.cv2, "imdecode", side_effect=_slow_imdecode),
+                    redirect_stdout(buf_img),
+                ):
+                    rc_img = rm.main(["--image", str(chipeng_path), "--save", "--debug-dir", tmpdir])
+                self.assertEqual(rc_img, 0)
+                self.assertEqual(init_calls[0], 1)
+                self.assertAlmostEqual(clock[0] - t0, 12.0425, places=6)
+                self.assertEqual(len(saved_results), 1)
+                self.assertIsNotNone(saved_results[0].recognition_time_ms)
+                assert saved_results[0].recognition_time_ms is not None
+                self.assertAlmostEqual(saved_results[0].recognition_time_ms, 42.5, places=3)
+                lines_img = [ln for ln in buf_img.getvalue().splitlines() if ln.strip()]
+                self.assertIn("识别耗时: 42.5 ms", lines_img)
+                self.assertEqual(lines_img[-2], "识别耗时: 42.5 ms")
+                self.assertTrue(lines_img[-1].startswith("调试标注图已保存至:"))
 
     def test_watch_interval_validation(self) -> None:
         self.assertEqual(rm.DEFAULT_WATCH_INTERVAL_SEC, 1.0)
@@ -1258,48 +1463,80 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertTrue(fin_tty.endswith("\n"))
 
     def test_watch_loop_window_and_screen_modes(self) -> None:
-        # 1) Window watch mode: valid -> RuntimeError("window closed") -> recovered valid
+        real_extract = rm.extract_active_stage
+        real_save_debug = rm.save_debug_visualization
+
+        # 1) Window watch mode: valid (12.3 ms) -> RuntimeError("window closed") -> recovered valid (45.6 ms)
         buf_win = io.StringIO()
         rend_win = rm.InPlaceTerminalRenderer(stream=buf_win, columns=120, lines=40)
         sleeps_win: List[float] = []
         interval_win = 1.0
-        with mock.patch.object(
-            rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+        win_clock = [1000.0]
+        win_recog_durations = iter([0.0123, 0.0456])
+        win_captures: List[object] = [
+            self.chipeng_stage.copy(),
+            RuntimeError("window closed"),
+            self.minggan_stage.copy(),
+        ]
+        win_cap_idx = [0]
+
+        def _win_find(*args, **kwargs):
+            win_clock[0] += 1.0
+            return (101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+
+        def _win_capture(*args, **kwargs):
+            win_clock[0] += 2.5
+            item = win_captures[win_cap_idx[0]]
+            win_cap_idx[0] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def _win_extract(client_bgr: np.ndarray):
+            win_clock[0] += next(win_recog_durations)
+            return real_extract(client_bgr)
+
+        def _win_sleep(sec: float) -> None:
+            win_clock[0] += 1.0
+            sleeps_win.append(sec)
+
+        with (
+            mock.patch.object(rm.time, "perf_counter", side_effect=lambda: win_clock[0]),
+            mock.patch.object(rm, "find_mahjong_window", side_effect=_win_find),
+            mock.patch.object(rm, "capture_window_client_bgr", side_effect=_win_capture),
+            mock.patch.object(rm, "extract_active_stage", side_effect=_win_extract),
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.05)),
         ):
-            with mock.patch.object(
-                rm,
-                "capture_window_client_bgr",
-                side_effect=[
-                    self.chipeng_stage.copy(),
-                    RuntimeError("window closed"),
-                    self.minggan_stage.copy(),
-                ],
-            ):
-                with mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.05)):
-                    rc_win = rm.run_watch_loop(
-                        from_screen=False,
-                        window_keyword="雀魂麻将",
-                        interval=interval_win,
-                        classifier=self.clf,
-                        renderer=rend_win,
-                        sleep_fn=sleeps_win.append,
-                        max_iterations=3,
-                    )
+            rc_win = rm.run_watch_loop(
+                from_screen=False,
+                window_keyword="雀魂麻将",
+                interval=interval_win,
+                classifier=self.clf,
+                renderer=rend_win,
+                sleep_fn=_win_sleep,
+                max_iterations=3,
+            )
         self.assertEqual(rc_win, 0)
         raw_win = buf_win.getvalue()
         frames_win = raw_win.split("\x1b[J")
         self.assertEqual(len(frames_win), 4)
         self.assertEqual(frames_win[3], "\n")
         self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], frames_win[0])
+        self.assertIn("识别耗时: 12.3 ms\x1b[K", frames_win[0])
+        self.assertLess(frames_win[0].index("识别耗时: 12.3 ms"), frames_win[0].index("[持续监视 |"))
         self.assertIn("\x1b[K", frames_win[0])
         self.assertNotRegex(frames_win[0], r"\x1b\[\d*A")
 
         self.assertRegex(frames_win[1], r"^\r\x1b\[[1-9]\d*A")
         self.assertIn("窗口获取失败：window closed", frames_win[1])
+        self.assertNotIn("识别耗时:", frames_win[1])
         self.assertIn("\x1b[K", frames_win[1])
 
         self.assertRegex(frames_win[2], r"^\r\x1b\[[1-9]\d*A")
         self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], frames_win[2])
+        self.assertIn("识别耗时: 45.6 ms\x1b[K", frames_win[2])
+        self.assertNotIn("12.3 ms", frames_win[2])
+        self.assertLess(frames_win[2].index("识别耗时: 45.6 ms"), frames_win[2].index("[持续监视 |"))
         self.assertIn("\x1b[K", frames_win[2])
 
         self.assertNotIn("\x1b[0A", raw_win)
@@ -1308,39 +1545,64 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertGreaterEqual(dur, 0.0)
             self.assertLessEqual(dur, interval_win)
 
-        # 2) Screen watch mode: blank/no-Mahjong frame -> capture error -> Mahjong appears
+        # 2) Screen watch mode: blank/no-Mahjong -> capture error -> Mahjong appears -> no-Mahjong in-place update
         buf_scr = io.StringIO()
         rend_scr = rm.InPlaceTerminalRenderer(stream=buf_scr, columns=120, lines=40)
         sleeps_scr: List[float] = []
         blank_desktop = np.full((1080, 1920, 3), 32, dtype=np.uint8)
-        with mock.patch.object(
-            rm,
-            "capture_screen_buffer_bgr",
-            side_effect=[
-                (blank_desktop, (0, 0, 1920, 1080)),
-                RuntimeError("screen temporarily busy"),
-                (self.minggan_full.copy(), (0, 0, 1920, 1080)),
-            ],
+        scr_clock = [2000.0]
+        scr_recog_durations = iter([0.0184, 0.0372, 0.0159])
+        scr_captures: List[object] = [
+            (blank_desktop, (0, 0, 1920, 1080)),
+            RuntimeError("screen temporarily busy"),
+            (self.minggan_full.copy(), (0, 0, 1920, 1080)),
+            (blank_desktop, (0, 0, 1920, 1080)),
+        ]
+        scr_cap_idx = [0]
+
+        def _scr_capture(*args, **kwargs):
+            scr_clock[0] += 2.0
+            item = scr_captures[scr_cap_idx[0]]
+            scr_cap_idx[0] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def _scr_extract(client_bgr: np.ndarray):
+            scr_clock[0] += next(scr_recog_durations)
+            return real_extract(client_bgr)
+
+        with (
+            mock.patch.object(rm.time, "perf_counter", side_effect=lambda: scr_clock[0]),
+            mock.patch.object(rm, "capture_screen_buffer_bgr", side_effect=_scr_capture),
+            mock.patch.object(rm, "extract_active_stage", side_effect=_scr_extract),
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(200.0, 0.05)),
         ):
-            with mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(200.0, 0.05)):
-                rc_scr = rm.run_watch_loop(
-                    from_screen=True,
-                    interval=0.5,
-                    classifier=self.clf,
-                    renderer=rend_scr,
-                    sleep_fn=sleeps_scr.append,
-                    max_iterations=3,
-                )
+            rc_scr = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                classifier=self.clf,
+                renderer=rend_scr,
+                sleep_fn=sleeps_scr.append,
+                max_iterations=4,
+            )
         self.assertEqual(rc_scr, 0)
         frames_scr = buf_scr.getvalue().split("\x1b[J")
-        self.assertEqual(len(frames_scr), 4)
-        self.assertEqual(frames_scr[3], "\n")
+        self.assertEqual(len(frames_scr), 5)
+        self.assertEqual(frames_scr[4], "\n")
         self.assertIn("未在画面中检测到雀魂麻将对局窗口", frames_scr[0])
+        self.assertIn("识别耗时: 18.4 ms\x1b[K", frames_scr[0])
         self.assertRegex(frames_scr[1], r"^\r\x1b\[[1-9]\d*A")
         self.assertIn("屏幕缓冲区获取失败：screen temporarily busy", frames_scr[1])
+        self.assertNotIn("识别耗时:", frames_scr[1])
         self.assertRegex(frames_scr[2], r"^\r\x1b\[[1-9]\d*A")
         self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], frames_scr[2])
-        self.assertEqual(len(sleeps_scr), 2)
+        self.assertIn("识别耗时: 37.2 ms\x1b[K", frames_scr[2])
+        self.assertRegex(frames_scr[3], r"^\r\x1b\[[1-9]\d*A")
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", frames_scr[3])
+        self.assertIn("识别耗时: 15.9 ms\x1b[K", frames_scr[3])
+        self.assertNotIn("37.2 ms", frames_scr[3])
+        self.assertEqual(len(sleeps_scr), 3)
         for dur in sleeps_scr:
             self.assertGreaterEqual(dur, 0.0)
             self.assertLessEqual(dur, 0.5)
@@ -1370,29 +1632,49 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(rc_kb, 0)
         self.assertEqual(len(kb_sleeps), 1)
         self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], buf_kb.getvalue())
+        self.assertRegex(buf_kb.getvalue(), r"识别耗时: \d+\.\d ms")
         self.assertTrue(buf_kb.getvalue().endswith("\n"))
 
-        # 4) save=True writes raw & debug images to debug_dir and embeds save path inside rendered frame
+        # 4) save=True writes raw & debug images to debug_dir, excludes save I/O from timing, and embeds save path inside rendered frame
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             buf_save = io.StringIO()
             stdout_leak = io.StringIO()
             rend_save = rm.InPlaceTerminalRenderer(stream=buf_save, columns=120, lines=40)
-            with mock.patch.object(
-                rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+            save_clock = [3000.0]
+
+            def _save_cap(*args, **kwargs):
+                save_clock[0] += 2.0
+                return self.chipeng_stage.copy()
+
+            def _save_extract(client_bgr: np.ndarray):
+                save_clock[0] += 0.0215
+                return real_extract(client_bgr)
+
+            def _save_vis(client_bgr: np.ndarray, result: rm.HandRecognitionResult, out_path: Path) -> None:
+                save_clock[0] += 4.0
+                real_save_debug(client_bgr, result, out_path)
+
+            with (
+                mock.patch.object(rm.time, "perf_counter", side_effect=lambda: save_clock[0]),
+                mock.patch.object(
+                    rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+                ),
+                mock.patch.object(rm, "capture_window_client_bgr", side_effect=_save_cap),
+                mock.patch.object(rm, "extract_active_stage", side_effect=_save_extract),
+                mock.patch.object(rm, "save_debug_visualization", side_effect=_save_vis),
+                redirect_stdout(stdout_leak),
             ):
-                with mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()):
-                    with redirect_stdout(stdout_leak):
-                        rc_save = rm.run_watch_loop(
-                            from_screen=False,
-                            interval=1.0,
-                            save=True,
-                            debug_dir=tmp_path,
-                            classifier=self.clf,
-                            renderer=rend_save,
-                            sleep_fn=lambda _: None,
-                            max_iterations=1,
-                        )
+                rc_save = rm.run_watch_loop(
+                    from_screen=False,
+                    interval=1.0,
+                    save=True,
+                    debug_dir=tmp_path,
+                    classifier=self.clf,
+                    renderer=rend_save,
+                    sleep_fn=lambda _: None,
+                    max_iterations=1,
+                )
             self.assertEqual(rc_save, 0)
             self.assertEqual(stdout_leak.getvalue(), "")
             raw_img = tmp_path / "captured_window.png"
@@ -1402,6 +1684,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertGreater(raw_img.stat().st_size, 0)
             self.assertGreater(vis_img.stat().st_size, 0)
             frame_save = buf_save.getvalue().split("\x1b[J")[0]
+            self.assertIn("识别耗时: 21.5 ms\x1b[K", frame_save)
             self.assertIn(f"调试标注图已保存至: {vis_img.resolve()}", frame_save)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1432,6 +1715,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertGreater(raw_scr_img.stat().st_size, 0)
             self.assertGreater(vis_scr_img.stat().st_size, 0)
             frame_save_scr = buf_save_scr.getvalue().split("\x1b[J")[0]
+            self.assertRegex(frame_save_scr, r"识别耗时: \d+\.\d ms\x1b\[K")
             self.assertIn(f"调试标注图已保存至: {vis_scr_img.resolve()}", frame_save_scr)
 
     def test_cli_flags_and_error_handling(self) -> None:
@@ -1462,6 +1746,8 @@ class TestMahjongRecognition(unittest.TestCase):
                 proc_all.stdout,
             )
             self.assertNotIn("调试标注图已保存至:", proc_all.stdout)
+            all_lines = [ln for ln in proc_all.stdout.splitlines() if ln.strip()]
+            self.assertRegex(all_lines[-1], r"^识别耗时: \d+\.\d ms$")
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
         for cn_flag in ("--cn", "--chinese"):
@@ -1476,6 +1762,8 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("自家(下) (6 张): 257212z | 中文: 南 白 中 南 东 南", proc_cn.stdout)
             for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
                 self.assertNotIn(removed, proc_cn.stdout)
+            cn_lines = [ln for ln in proc_cn.stdout.splitlines() if ln.strip()]
+            self.assertRegex(cn_lines[-1], r"^识别耗时: \d+\.\d ms$")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             proc_save = subprocess.run(
@@ -1491,6 +1779,9 @@ class TestMahjongRecognition(unittest.TestCase):
                 proc_save.stdout,
             )
             self.assertIn("调试标注图已保存至:", proc_save.stdout)
+            save_lines = [ln for ln in proc_save.stdout.splitlines() if ln.strip()]
+            self.assertRegex(save_lines[-2], r"^识别耗时: \d+\.\d ms$")
+            self.assertTrue(save_lines[-1].startswith("调试标注图已保存至:"))
             saved_debug = Path(tmpdir) / "明杆_debug.png"
             self.assertTrue(saved_debug.exists())
             self.assertGreater(saved_debug.stat().st_size, 0)
@@ -1506,6 +1797,8 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("加杠[3333z](鸣3z)", proc_no_r.stdout)
         self.assertIn("--- 牌河+副露汇总 ---", proc_no_r.stdout)
         self.assertIn("牌河+副露 (MPSZ): 3333z", proc_no_r.stdout)
+        no_r_lines = [ln for ln in proc_no_r.stdout.splitlines() if ln.strip()]
+        self.assertRegex(no_r_lines[-1], r"^识别耗时: \d+\.\d ms$")
 
         proc_no_m = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-melds"],
@@ -1516,6 +1809,8 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("副露识别结果", proc_no_m.stdout)
         self.assertIn("--- 牌河+副露汇总 ---", proc_no_m.stdout)
         self.assertIn("牌河+副露 (MPSZ): 1m9p19s2z", proc_no_m.stdout)
+        no_m_lines = [ln for ln in proc_no_m.stdout.splitlines() if ln.strip()]
+        self.assertRegex(no_m_lines[-1], r"^识别耗时: \d+\.\d ms$")
 
         proc_no_rm = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-rivers", "--no-melds"],
@@ -1528,6 +1823,8 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("副露识别结果", proc_no_rm.stdout)
         self.assertNotIn("--- 牌河+副露汇总 ---", proc_no_rm.stdout)
         self.assertNotIn("牌河+副露 (MPSZ):", proc_no_rm.stdout)
+        no_rm_lines = [ln for ln in proc_no_rm.stdout.splitlines() if ln.strip()]
+        self.assertRegex(no_rm_lines[-1], r"^识别耗时: \d+\.\d ms$")
 
         proc_no_h = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-hand"],
@@ -1543,6 +1840,8 @@ class TestMahjongRecognition(unittest.TestCase):
             f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['table_visible_mpsz']}",
             proc_no_h.stdout,
         )
+        no_h_lines = [ln for ln in proc_no_h.stdout.splitlines() if ln.strip()]
+        self.assertRegex(no_h_lines[-1], r"^识别耗时: \d+\.\d ms$")
 
         proc_missing = subprocess.run(
             [sys.executable, script, "--image", str(REPO_DIR / "nonexistent.png")],
@@ -1626,6 +1925,7 @@ class TestMahjongRecognition(unittest.TestCase):
         out_watch = buf_watch.getvalue()
         self.assertIn("间隔: 0.2s", out_watch)
         self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], out_watch)
+        self.assertRegex(out_watch, r"识别耗时: \d+\.\d ms")
         self.assertIn("\r", out_watch)
         self.assertRegex(out_watch, r"\x1b\[[1-9]\d*A")
         self.assertNotIn("\x1b[0A", out_watch)
