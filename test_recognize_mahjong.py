@@ -6,6 +6,7 @@ four-river, window-handle capture, and screen-buffer capture recognition.
 """
 
 import io
+import itertools
 import subprocess
 import sys
 import tempfile
@@ -996,6 +997,9 @@ class TestMahjongRecognition(unittest.TestCase):
         # 1) Real 吃碰.png: default report (show_cn=False, show_hand=True)
         res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
         out_default = _capture_report(res_cp)
+        rep_default = rm.format_recognition_report(res_cp, "unit-test")
+        self.assertFalse(rep_default.endswith("\n"))
+        self.assertEqual(rep_default + "\n", out_default)
         self.assertIn("--- 手牌识别结果 ---", out_default)
         self.assertIn("日麻牌理记法 (MPSZ): 340678m112279p2s + 6m", out_default)
         for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
@@ -1009,6 +1013,7 @@ class TestMahjongRecognition(unittest.TestCase):
 
         # 2) Real 吃碰.png with show_cn=True
         out_cn = _capture_report(res_cp, show_cn=True)
+        self.assertEqual(rm.format_recognition_report(res_cp, "unit-test", show_cn=True) + "\n", out_cn)
         self.assertIn("--- 手牌识别结果 ---", out_cn)
         self.assertIn("从左到右中文牌面:", out_cn)
         self.assertIn("[摸牌: 六万(6m)]", out_cn)
@@ -1018,6 +1023,10 @@ class TestMahjongRecognition(unittest.TestCase):
 
         # 3) Real 吃碰.png with show_hand=False
         out_no_hand = _capture_report(res_cp, show_cn=True, show_hand=False)
+        self.assertEqual(
+            rm.format_recognition_report(res_cp, "unit-test", show_cn=True, show_hand=False) + "\n",
+            out_no_hand,
+        )
         self.assertNotIn("--- 手牌识别结果 ---", out_no_hand)
         self.assertNotIn("日麻牌理记法 (MPSZ):", out_no_hand)
         self.assertNotIn("从左到右中文牌面:", out_no_hand)
@@ -1096,6 +1105,334 @@ class TestMahjongRecognition(unittest.TestCase):
         out_skip_empty_hand = _capture_report(syn_no_tiles, show_hand=False)
         self.assertNotIn("--- 手牌识别结果 ---", out_skip_empty_hand)
         self.assertNotIn("未在画面下部检测到麻将立牌", out_skip_empty_hand)
+
+        # 10) Non-Mahjong result formatting via format_recognition_report matches print_recognition_report
+        res_not_detected = rm.HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=(0, 0, 800, 600),
+            mahjong_detected=False,
+        )
+        rep_not_detected = rm.format_recognition_report(res_not_detected, "屏幕缓冲区")
+        self.assertFalse(rep_not_detected.endswith("\n"))
+        self.assertEqual(rep_not_detected + "\n", _capture_report(res_not_detected, "屏幕缓冲区"))
+        self.assertIn("画面来源: 屏幕缓冲区", rep_not_detected)
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", rep_not_detected)
+
+    def test_watch_interval_validation(self) -> None:
+        self.assertEqual(rm.DEFAULT_WATCH_INTERVAL_SEC, 1.0)
+        self.assertEqual(rm.MIN_WATCH_INTERVAL_SEC, 0.1)
+        self.assertEqual(rm.WATCH_INTERVAL_STEP_SEC, 0.1)
+
+        valid_cases = [
+            (0.1, 0.1),
+            (0.2, 0.2),
+            (0.3, 0.3),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (1.5, 1.5),
+            (2.0, 2.0),
+            (10.0, 10.0),
+            (0.30000000000000004, 0.3),
+            (0.1 + 0.2, 0.3),
+            (0.6000000000000001, 0.6),
+        ]
+        for raw, expected in valid_cases:
+            got = rm.parse_watch_interval(raw)
+            self.assertEqual(got, expected, f"raw={raw!r}")
+            self.assertEqual(repr(got), repr(expected), f"float noise for raw={raw!r}: {got!r}")
+
+        invalid_cases = [
+            0,
+            0.0,
+            -0.1,
+            -1.0,
+            0.05,
+            0.09,
+            0.15,
+            0.25,
+            1.01,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ]
+        for bad in invalid_cases:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for interval={bad!r}"):
+                rm.parse_watch_interval(bad)
+
+    def test_in_place_terminal_renderer(self) -> None:
+        # 1) Multi-frame overwrite lifecycle on non-TTY io.StringIO
+        buf = io.StringIO()
+        rend = rm.InPlaceTerminalRenderer(stream=buf, columns=80, lines=40)
+
+        # Frame 1: multi-line initial render (3 rows)
+        rend.render("Header\nHand: 123m\nStatus")
+        chunk1 = buf.getvalue()
+        self.assertIn("\x1b[K", chunk1)
+        self.assertIn("\x1b[J", chunk1)
+        self.assertNotRegex(chunk1, r"\x1b\[\d*A")
+        self.assertNotIn("\x1b[0A", chunk1)
+        self.assertFalse(chunk1.endswith("\n"))
+        self.assertEqual(chunk1.count("\x1b[K"), 3)
+
+        # Frame 2: multi-line overwriting multi-line (4 rows over prev_rows=3 -> move up 2)
+        pos = len(buf.getvalue())
+        rend.render("L1\nL2\nL3\nL4")
+        chunk2 = buf.getvalue()[pos:]
+        self.assertTrue(chunk2.startswith("\r\x1b[2A"), repr(chunk2))
+        self.assertNotIn("\x1b[0A", chunk2)
+        self.assertIn("\x1b[K", chunk2)
+        self.assertIn("\x1b[J", chunk2)
+        self.assertFalse(chunk2.endswith("\n"))
+
+        # Frame 3: shrinking from multi-line (prev_rows=4) to 1 line -> move up 3 + clear below
+        pos = len(buf.getvalue())
+        rend.render("Only one line")
+        chunk3 = buf.getvalue()[pos:]
+        self.assertTrue(chunk3.startswith("\r\x1b[3A"), repr(chunk3))
+        self.assertNotIn("\x1b[0A", chunk3)
+        self.assertIn("\x1b[K", chunk3)
+        self.assertIn("\x1b[J", chunk3)
+        self.assertFalse(chunk3.endswith("\n"))
+
+        # Frame 4: expanding from 1 line (prev_rows=1) to multi-line -> \r without \x1b[0A
+        pos = len(buf.getvalue())
+        rend.render("Row A\nRow B\nRow C")
+        chunk4 = buf.getvalue()[pos:]
+        self.assertTrue(chunk4.startswith("\r"), repr(chunk4))
+        self.assertNotIn("\x1b[0A", chunk4)
+        self.assertNotRegex(chunk4, r"\x1b\[\d*A")
+        self.assertIn("\x1b[K", chunk4)
+        self.assertIn("\x1b[J", chunk4)
+        self.assertFalse(chunk4.endswith("\n"))
+
+        # finish() appends trailing newline
+        pos = len(buf.getvalue())
+        rend.finish()
+        chunk_fin = buf.getvalue()[pos:]
+        self.assertEqual(chunk_fin, "\n")
+        self.assertTrue(buf.getvalue().endswith("\n"))
+        self.assertNotIn("\x1b[0A", buf.getvalue())
+
+        # 2) Wide Chinese characters in narrow columns=20 wrap accurately into prev_rows
+        buf_cn = io.StringIO()
+        rend_cn = rm.InPlaceTerminalRenderer(stream=buf_cn, columns=20, lines=40)
+        # Line 1: 12 CJK chars = width 24 -> 2 rows; Line 2: 10 CJK chars = width 20 -> 1 row;
+        # Line 3: 21 CJK chars = width 42 -> 3 rows. Total prev_rows = 6 -> move_up = 5.
+        wide_text = (
+            "雀魂麻将手牌牌河副露识别\n"
+            "一二三四五六七八九十\n"
+            "一二三四五六七八九十一二三四五六七八九十一"
+        )
+        rend_cn.render(wide_text)
+        pos = len(buf_cn.getvalue())
+        rend_cn.render("短")
+        chunk_cn2 = buf_cn.getvalue()[pos:]
+        self.assertTrue(chunk_cn2.startswith("\r\x1b[5A"), repr(chunk_cn2))
+        self.assertNotIn("\x1b[0A", chunk_cn2)
+        rend_cn.finish()
+        self.assertTrue(buf_cn.getvalue().endswith("\n"))
+
+        # 3) TTY stream hides cursor on first render and restores cursor + newline on finish()
+        class _FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        buf_tty = _FakeTTY()
+        with mock.patch.object(rm, "_enable_windows_ansi", return_value=True):
+            rend_tty = rm.InPlaceTerminalRenderer(stream=buf_tty, columns=80, lines=40)
+            rend_tty.render("A\nB")
+            first_tty = buf_tty.getvalue()
+            self.assertTrue(first_tty.startswith("\x1b[?25l"), repr(first_tty))
+            pos = len(first_tty)
+            rend_tty.render("C\nD")
+            second_tty = buf_tty.getvalue()[pos:]
+            self.assertNotIn("\x1b[?25l", second_tty)
+            self.assertTrue(second_tty.startswith("\r\x1b[1A"), repr(second_tty))
+            pos = len(buf_tty.getvalue())
+            rend_tty.finish()
+            fin_tty = buf_tty.getvalue()[pos:]
+            self.assertIn("\x1b[?25h", fin_tty)
+            self.assertTrue(fin_tty.endswith("\n"))
+
+    def test_watch_loop_window_and_screen_modes(self) -> None:
+        # 1) Window watch mode: valid -> RuntimeError("window closed") -> recovered valid
+        buf_win = io.StringIO()
+        rend_win = rm.InPlaceTerminalRenderer(stream=buf_win, columns=120, lines=40)
+        sleeps_win: List[float] = []
+        interval_win = 1.0
+        with mock.patch.object(
+            rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+        ):
+            with mock.patch.object(
+                rm,
+                "capture_window_client_bgr",
+                side_effect=[
+                    self.chipeng_stage.copy(),
+                    RuntimeError("window closed"),
+                    self.minggan_stage.copy(),
+                ],
+            ):
+                with mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.05)):
+                    rc_win = rm.run_watch_loop(
+                        from_screen=False,
+                        window_keyword="雀魂麻将",
+                        interval=interval_win,
+                        classifier=self.clf,
+                        renderer=rend_win,
+                        sleep_fn=sleeps_win.append,
+                        max_iterations=3,
+                    )
+        self.assertEqual(rc_win, 0)
+        raw_win = buf_win.getvalue()
+        frames_win = raw_win.split("\x1b[J")
+        self.assertEqual(len(frames_win), 4)
+        self.assertEqual(frames_win[3], "\n")
+        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], frames_win[0])
+        self.assertIn("\x1b[K", frames_win[0])
+        self.assertNotRegex(frames_win[0], r"\x1b\[\d*A")
+
+        self.assertRegex(frames_win[1], r"^\r\x1b\[[1-9]\d*A")
+        self.assertIn("窗口获取失败：window closed", frames_win[1])
+        self.assertIn("\x1b[K", frames_win[1])
+
+        self.assertRegex(frames_win[2], r"^\r\x1b\[[1-9]\d*A")
+        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], frames_win[2])
+        self.assertIn("\x1b[K", frames_win[2])
+
+        self.assertNotIn("\x1b[0A", raw_win)
+        self.assertEqual(len(sleeps_win), 2)
+        for dur in sleeps_win:
+            self.assertGreaterEqual(dur, 0.0)
+            self.assertLessEqual(dur, interval_win)
+
+        # 2) Screen watch mode: blank/no-Mahjong frame -> capture error -> Mahjong appears
+        buf_scr = io.StringIO()
+        rend_scr = rm.InPlaceTerminalRenderer(stream=buf_scr, columns=120, lines=40)
+        sleeps_scr: List[float] = []
+        blank_desktop = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        with mock.patch.object(
+            rm,
+            "capture_screen_buffer_bgr",
+            side_effect=[
+                (blank_desktop, (0, 0, 1920, 1080)),
+                RuntimeError("screen temporarily busy"),
+                (self.minggan_full.copy(), (0, 0, 1920, 1080)),
+            ],
+        ):
+            with mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(200.0, 0.05)):
+                rc_scr = rm.run_watch_loop(
+                    from_screen=True,
+                    interval=0.5,
+                    classifier=self.clf,
+                    renderer=rend_scr,
+                    sleep_fn=sleeps_scr.append,
+                    max_iterations=3,
+                )
+        self.assertEqual(rc_scr, 0)
+        frames_scr = buf_scr.getvalue().split("\x1b[J")
+        self.assertEqual(len(frames_scr), 4)
+        self.assertEqual(frames_scr[3], "\n")
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", frames_scr[0])
+        self.assertRegex(frames_scr[1], r"^\r\x1b\[[1-9]\d*A")
+        self.assertIn("屏幕缓冲区获取失败：screen temporarily busy", frames_scr[1])
+        self.assertRegex(frames_scr[2], r"^\r\x1b\[[1-9]\d*A")
+        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], frames_scr[2])
+        self.assertEqual(len(sleeps_scr), 2)
+        for dur in sleeps_scr:
+            self.assertGreaterEqual(dur, 0.0)
+            self.assertLessEqual(dur, 0.5)
+
+        # 3) KeyboardInterrupt during first sleep returns 0 cleanly and finish() appends newline
+        buf_kb = io.StringIO()
+        rend_kb = rm.InPlaceTerminalRenderer(stream=buf_kb, columns=120, lines=40)
+        kb_sleeps: List[float] = []
+
+        def _interrupt_first_sleep(sec: float) -> None:
+            kb_sleeps.append(sec)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(
+            rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+        ):
+            with mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()):
+                with mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(300.0, 0.05)):
+                    rc_kb = rm.run_watch_loop(
+                        from_screen=False,
+                        interval=1.0,
+                        classifier=self.clf,
+                        renderer=rend_kb,
+                        sleep_fn=_interrupt_first_sleep,
+                        max_iterations=None,
+                    )
+        self.assertEqual(rc_kb, 0)
+        self.assertEqual(len(kb_sleeps), 1)
+        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], buf_kb.getvalue())
+        self.assertTrue(buf_kb.getvalue().endswith("\n"))
+
+        # 4) save=True writes raw & debug images to debug_dir and embeds save path inside rendered frame
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            buf_save = io.StringIO()
+            stdout_leak = io.StringIO()
+            rend_save = rm.InPlaceTerminalRenderer(stream=buf_save, columns=120, lines=40)
+            with mock.patch.object(
+                rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")
+            ):
+                with mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()):
+                    with redirect_stdout(stdout_leak):
+                        rc_save = rm.run_watch_loop(
+                            from_screen=False,
+                            interval=1.0,
+                            save=True,
+                            debug_dir=tmp_path,
+                            classifier=self.clf,
+                            renderer=rend_save,
+                            sleep_fn=lambda _: None,
+                            max_iterations=1,
+                        )
+            self.assertEqual(rc_save, 0)
+            self.assertEqual(stdout_leak.getvalue(), "")
+            raw_img = tmp_path / "captured_window.png"
+            vis_img = tmp_path / "detected_window_debug.png"
+            self.assertTrue(raw_img.exists())
+            self.assertTrue(vis_img.exists())
+            self.assertGreater(raw_img.stat().st_size, 0)
+            self.assertGreater(vis_img.stat().st_size, 0)
+            frame_save = buf_save.getvalue().split("\x1b[J")[0]
+            self.assertIn(f"调试标注图已保存至: {vis_img.resolve()}", frame_save)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            buf_save_scr = io.StringIO()
+            stdout_leak_scr = io.StringIO()
+            rend_save_scr = rm.InPlaceTerminalRenderer(stream=buf_save_scr, columns=120, lines=40)
+            with mock.patch.object(
+                rm, "capture_screen_buffer_bgr", return_value=(self.minggan_full.copy(), (0, 0, 1920, 1080))
+            ):
+                with redirect_stdout(stdout_leak_scr):
+                    rc_save_scr = rm.run_watch_loop(
+                        from_screen=True,
+                        interval=1.0,
+                        save=True,
+                        debug_dir=tmp_path,
+                        classifier=self.clf,
+                        renderer=rend_save_scr,
+                        sleep_fn=lambda _: None,
+                        max_iterations=1,
+                    )
+            self.assertEqual(rc_save_scr, 0)
+            self.assertEqual(stdout_leak_scr.getvalue(), "")
+            raw_scr_img = tmp_path / "captured_screen.png"
+            vis_scr_img = tmp_path / "detected_screen_debug.png"
+            self.assertTrue(raw_scr_img.exists())
+            self.assertTrue(vis_scr_img.exists())
+            self.assertGreater(raw_scr_img.stat().st_size, 0)
+            self.assertGreater(vis_scr_img.stat().st_size, 0)
+            frame_save_scr = buf_save_scr.getvalue().split("\x1b[J")[0]
+            self.assertIn(f"调试标注图已保存至: {vis_scr_img.resolve()}", frame_save_scr)
 
     def test_cli_flags_and_error_handling(self) -> None:
         script = str(REPO_DIR / "recognize_mahjong.py")
@@ -1234,6 +1571,11 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("--window", proc_help.stdout)
         self.assertIn("--cn", proc_help.stdout)
         self.assertIn("--chinese", proc_help.stdout)
+        self.assertIn("--watch", proc_help.stdout)
+        self.assertIn("--interval", proc_help.stdout)
+        self.assertIn("1.0", proc_help.stdout)
+        self.assertIn("100ms", proc_help.stdout)
+        self.assertIn("0.1", proc_help.stdout)
         self.assertIn("debug_output", proc_help.stdout)
         self.assertNotIn("--no-save", proc_help.stdout)
         self.assertNotIn("--window-title", proc_help.stdout)
@@ -1244,6 +1586,52 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_legacy.returncode, 2, f"Expected exit code 2 for {legacy_flag}")
+
+        proc_watch_img = subprocess.run(
+            [sys.executable, script, "--watch", "--image", str(chipeng_path)],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_watch_img.returncode, 2)
+
+        for bad_iv in ("0.05", "0.15", "0", "-1"):
+            proc_bad_iv = subprocess.run(
+                [sys.executable, script, "--interval", bad_iv],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_bad_iv.returncode, 2, f"Expected exit code 2 for --interval {bad_iv}")
+
+        # End-to-end CLI watch mode with --interval 0.2 --screen
+        cli_sleeps: List[float] = []
+
+        def _cli_sleep(sec: float) -> None:
+            cli_sleeps.append(sec)
+            if len(cli_sleeps) >= 2:
+                raise KeyboardInterrupt
+
+        buf_watch = io.StringIO()
+        with mock.patch.object(
+            rm, "capture_screen_buffer_bgr", return_value=(self.minggan_full.copy(), (0, 0, 1920, 1080))
+        ):
+            with mock.patch.object(rm, "RiichiTileClassifier", return_value=self.clf) as mock_clf_cls:
+                with mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(500.0, 0.02)):
+                    with mock.patch.object(rm.time, "sleep", side_effect=_cli_sleep):
+                        with redirect_stdout(buf_watch):
+                            rc_watch = rm.main(["--watch", "--interval", "0.2", "--screen"])
+        self.assertEqual(rc_watch, 0)
+        mock_clf_cls.assert_called_once_with()
+        self.assertEqual(len(cli_sleeps), 2)
+        for dur in cli_sleeps:
+            self.assertGreater(dur, 0.0)
+            self.assertLessEqual(dur, 0.2)
+        out_watch = buf_watch.getvalue()
+        self.assertIn("间隔: 0.2s", out_watch)
+        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], out_watch)
+        self.assertIn("\r", out_watch)
+        self.assertRegex(out_watch, r"\x1b\[[1-9]\d*A")
+        self.assertNotIn("\x1b[0A", out_watch)
+        self.assertIn("\x1b[K", out_watch)
+        self.assertIn("\x1b[J", out_watch)
+        self.assertTrue(out_watch.endswith("\n"))
 
 
 if __name__ == "__main__":

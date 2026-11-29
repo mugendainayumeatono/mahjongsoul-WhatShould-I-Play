@@ -13,18 +13,22 @@
     python recognize_mahjong.py
     python recognize_mahjong.py --image path/to/screenshot.png
     python recognize_mahjong.py --window "雀魂麻将" --save --debug-dir debug_output
+    python recognize_mahjong.py --watch --interval 0.5
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import math
 import os
+import shutil
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -3545,25 +3549,25 @@ def save_debug_visualization(
         out_path.write_bytes(encoded.tobytes())
 
 
-def print_recognition_report(
+def format_recognition_report(
     result: HandRecognitionResult,
     source_desc: str,
     show_cn: bool = False,
     show_hand: bool = True,
-) -> None:
-    """在终端打印标准日麻手牌、牌河与副露识别报告"""
-    print(f"画面来源: {source_desc}")
+) -> str:
+    """将标准日麻手牌、牌河与副露识别报告格式化为多行文本"""
+    lines: List[str] = [f"画面来源: {source_desc}"]
     if not result.mahjong_detected:
-        print("未在画面中检测到雀魂麻将对局窗口（请确认雀魂已打开、处于对局界面且未被其他窗口遮挡）。")
-        return
+        lines.append("未在画面中检测到雀魂麻将对局窗口（请确认雀魂已打开、处于对局界面且未被其他窗口遮挡）。")
+        return "\n".join(lines)
 
     if show_hand:
-        print("--- 手牌识别结果 ---")
+        lines.append("--- 手牌识别结果 ---")
         if not result.tiles:
-            print("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
+            lines.append("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
         else:
             hand_mpsz = result.mpsz_split_drawn or result.mpsz_compact
-            print(f"日麻牌理记法 (MPSZ): {hand_mpsz}")
+            lines.append(f"日麻牌理记法 (MPSZ): {hand_mpsz}")
 
             if show_cn:
                 cn_seq = []
@@ -3573,41 +3577,283 @@ def print_recognition_report(
                         cn_seq.append(f"[摸牌: {cn}({t.code})]")
                     else:
                         cn_seq.append(f"{cn}({t.code})")
-                print(f"从左到右中文牌面: {' '.join(cn_seq)}")
+                lines.append(f"从左到右中文牌面: {' '.join(cn_seq)}")
 
     if result.rivers:
-        print("--- 牌河识别结果 ---")
+        lines.append("--- 牌河识别结果 ---")
         for seat in RIVER_SEAT_ORDER:
             river = result.rivers.get(seat)
             if river is None or not river.tiles:
-                print(f"{RIVER_SEAT_CN[seat]} (0 张): (空)")
+                lines.append(f"{RIVER_SEAT_CN[seat]} (0 张): (空)")
                 continue
             if show_cn:
                 seq_cn = [
                     f"{TILE_CN_NAMES.get(t.code, t.code)}[立直]" if t.is_riichi else TILE_CN_NAMES.get(t.code, t.code)
                     for t in river.tiles
                 ]
-                print(f"{river.seat_cn} ({len(river.tiles)} 张): {river.mpsz_ordered} | 中文: {' '.join(seq_cn)}")
+                lines.append(f"{river.seat_cn} ({len(river.tiles)} 张): {river.mpsz_ordered} | 中文: {' '.join(seq_cn)}")
             else:
-                print(f"{river.seat_cn} ({len(river.tiles)} 张): {river.mpsz_ordered}")
+                lines.append(f"{river.seat_cn} ({len(river.tiles)} 张): {river.mpsz_ordered}")
 
     if result.melds:
-        print("--- 副露识别结果 ---")
+        lines.append("--- 副露识别结果 ---")
         for seat in RIVER_SEAT_ORDER:
             mres = result.melds.get(seat)
             if mres is None or not mres.melds:
-                print(f"{RIVER_SEAT_CN[seat]} (0 组): (无)")
+                lines.append(f"{RIVER_SEAT_CN[seat]} (0 组): (无)")
                 continue
             grp_descs = [
                 f"{g.meld_type_cn}[{g.mpsz}](鸣{g.called_tile})" if g.called_tile else f"{g.meld_type_cn}[{g.mpsz}]"
                 for g in mres.melds
             ]
-            print(f"{mres.seat_cn} ({len(mres.melds)} 组): {' '.join(grp_descs)}")
+            lines.append(f"{mres.seat_cn} ({len(mres.melds)} 组): {' '.join(grp_descs)}")
 
     if result.rivers or result.melds:
-        print("--- 牌河+副露汇总 ---")
+        lines.append("--- 牌河+副露汇总 ---")
         combined_mpsz = format_table_visible_mpsz(result)
-        print(f"牌河+副露 (MPSZ): {combined_mpsz or '(空)'}")
+        lines.append(f"牌河+副露 (MPSZ): {combined_mpsz or '(空)'}")
+
+    return "\n".join(lines)
+
+
+def print_recognition_report(
+    result: HandRecognitionResult,
+    source_desc: str,
+    show_cn: bool = False,
+    show_hand: bool = True,
+) -> None:
+    """在终端打印标准日麻手牌、牌河与副露识别报告"""
+    print(format_recognition_report(result, source_desc, show_cn=show_cn, show_hand=show_hand))
+
+
+# ============================================================================
+# 持续监视与终端原地刷新
+# ============================================================================
+
+DEFAULT_WATCH_INTERVAL_SEC: float = 1.0
+MIN_WATCH_INTERVAL_SEC: float = 0.1  # 最小分度值 100ms
+WATCH_INTERVAL_STEP_SEC: float = 0.1
+
+
+def parse_watch_interval(value: float) -> float:
+    """校验并规范化持续监视刷新间隔（最小 0.1 秒 / 100ms，且必须为 0.1 秒的整数倍）"""
+    if not math.isfinite(value) or value < MIN_WATCH_INTERVAL_SEC - 1e-9:
+        raise ValueError("监视间隔必须大于等于 0.1 秒（100ms）")
+    steps = round(value / WATCH_INTERVAL_STEP_SEC)
+    if abs(value - steps * WATCH_INTERVAL_STEP_SEC) > 1e-6:
+        raise ValueError("监视间隔的最小分度值为 0.1 秒（100ms），请传入 0.1 秒的整数倍，如 0.1、0.5、1.0")
+    return round(steps * WATCH_INTERVAL_STEP_SEC, 1)
+
+
+def _enable_windows_ansi() -> bool:
+    """在 Windows 控制台上启用 ANSI / VT100 虚拟终端序列支持"""
+    if sys.platform != "win32":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        STD_OUTPUT_HANDLE = -11
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+        if not handle or handle == -1:
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        if mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    except Exception:
+        return False
+
+
+def _terminal_display_width(text: str) -> int:
+    """估算文本在等宽终端中占用的显示列数（宽字符/全角按 2 列计，其余按 1 列计）"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+class InPlaceTerminalRenderer:
+    """基于 ANSI 转义序列的终端原地覆写渲染器（避免持续监视时刷屏）"""
+
+    def __init__(
+        self,
+        stream: Optional[object] = None,
+        columns: Optional[int] = None,
+        lines: Optional[int] = None,
+    ) -> None:
+        self.stream = stream if stream is not None else sys.stdout
+        self._columns = columns
+        self._lines = lines
+        self._prev_rows: int = 0
+        self._rendered: bool = False
+        self._cursor_hidden: bool = False
+        if self._is_tty() and sys.platform == "win32":
+            _enable_windows_ansi()
+
+    def _is_tty(self) -> bool:
+        isatty = getattr(self.stream, "isatty", None)
+        if callable(isatty):
+            try:
+                return bool(isatty())
+            except Exception:
+                return False
+        return False
+
+    def _get_terminal_size(self) -> Tuple[int, int]:
+        if self._columns is not None and self._lines is not None:
+            return max(1, int(self._columns)), max(1, int(self._lines))
+        ts = shutil.get_terminal_size(fallback=(120, 40))
+        cols = max(1, int(self._columns)) if self._columns is not None else max(1, ts.columns)
+        lines = max(1, int(self._lines)) if self._lines is not None else max(1, ts.lines)
+        return cols, lines
+
+    def render(self, text: str) -> None:
+        raw_lines = text.split("\n") if text else [""]
+        term_cols, term_lines = self._get_terminal_size()
+
+        parts: List[str] = []
+        if not self._rendered and self._is_tty() and not self._cursor_hidden:
+            parts.append("\x1b[?25l")
+            self._cursor_hidden = True
+
+        if self._rendered:
+            parts.append("\r")
+            move_up = min(self._prev_rows - 1, max(term_lines - 1, 0))
+            if move_up > 0:
+                parts.append(f"\x1b[{move_up}A")
+
+        parts.append("\n".join(f"{line}\x1b[K" for line in raw_lines))
+        parts.append("\x1b[J")
+        buf = "".join(parts)
+
+        self.stream.write(buf)
+        flush = getattr(self.stream, "flush", None)
+        if callable(flush):
+            flush()
+
+        rows = sum(
+            max(1, (_terminal_display_width(line) - 1) // max(term_cols, 1) + 1) if line else 1
+            for line in raw_lines
+        )
+        self._prev_rows = rows
+        self._rendered = True
+
+    def finish(self) -> None:
+        parts: List[str] = []
+        if self._cursor_hidden:
+            parts.append("\x1b[?25h")
+            self._cursor_hidden = False
+        if self._rendered:
+            parts.append("\n")
+            self._rendered = False
+            self._prev_rows = 0
+        if parts:
+            self.stream.write("".join(parts))
+            flush = getattr(self.stream, "flush", None)
+            if callable(flush):
+                flush()
+
+
+def run_watch_loop(
+    *,
+    from_screen: bool,
+    window_keyword: str = "雀魂麻将",
+    monitor_index: Optional[int] = None,
+    interval: float = DEFAULT_WATCH_INTERVAL_SEC,
+    recognize_hand: bool = True,
+    recognize_rivers: bool = True,
+    recognize_melds: bool = True,
+    show_cn: bool = False,
+    save: bool = False,
+    debug_dir: Path = Path("debug_output"),
+    classifier: Optional[RiichiTileClassifier] = None,
+    renderer: Optional[InPlaceTerminalRenderer] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    max_iterations: Optional[int] = None,
+) -> int:
+    """持续监视窗口或屏幕画面，并在终端中原地覆写刷新识别结果"""
+    interval_sec = parse_watch_interval(interval)
+    if max_iterations is not None and max_iterations <= 0:
+        return 0
+
+    clf = classifier if classifier is not None else RiichiTileClassifier()
+    rend = renderer if renderer is not None else InPlaceTerminalRenderer()
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    debug_path = Path(debug_dir)
+
+    count = 0
+    try:
+        while True:
+            tick_start = time.monotonic()
+            client_bgr: Optional[np.ndarray] = None
+            source_desc = ""
+            error_text: Optional[str] = None
+
+            if from_screen:
+                try:
+                    client_bgr, cap_rect = capture_screen_buffer_bgr(monitor_index=monitor_index)
+                    source_desc = (
+                        f"屏幕缓冲区 (区域={cap_rect[0]},{cap_rect[1]}..{cap_rect[2]},{cap_rect[3]}, "
+                        f"分辨率={client_bgr.shape[1]}x{client_bgr.shape[0]})"
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    error_text = f"画面来源: 屏幕缓冲区\n屏幕缓冲区获取失败：{exc}"
+            else:
+                try:
+                    hwnd, win_title, proc_name = find_mahjong_window(window_keyword)
+                    client_bgr = capture_window_client_bgr(hwnd)
+                    source_desc = (
+                        f"窗口「{win_title}」(HWND={hwnd}, 进程={proc_name or '未知'}, "
+                        f"分辨率={client_bgr.shape[1]}x{client_bgr.shape[0]})"
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    error_text = f"画面来源: 窗口「{window_keyword}」\n窗口获取失败：{exc}"
+
+            if error_text is not None or client_bgr is None:
+                frame_text = error_text or f"画面来源: {'屏幕缓冲区' if from_screen else f'窗口「{window_keyword}」'}\n画面获取失败"
+            else:
+                result = analyze_mahjong_image(
+                    client_bgr,
+                    classifier=clf,
+                    recognize_hand=recognize_hand,
+                    recognize_rivers=recognize_rivers,
+                    recognize_melds=recognize_melds,
+                    from_screen=from_screen,
+                )
+                frame_text = format_recognition_report(
+                    result,
+                    source_desc,
+                    show_cn=show_cn,
+                    show_hand=recognize_hand,
+                )
+                if save:
+                    debug_path.mkdir(parents=True, exist_ok=True)
+                    raw_name = "captured_screen.png" if from_screen else "captured_window.png"
+                    vis_name = "detected_screen_debug.png" if from_screen else "detected_window_debug.png"
+                    raw_out = debug_path / raw_name
+                    ok, enc = cv2.imencode(".png", client_bgr)
+                    if ok:
+                        raw_out.write_bytes(enc.tobytes())
+                    vis_out = debug_path / vis_name
+                    save_debug_visualization(client_bgr, result, vis_out)
+                    frame_text += f"\n调试标注图已保存至: {vis_out.resolve()}"
+
+            now_ts = time.time()
+            tenths = min(9, int((now_ts % 1.0) * 10))
+            now_str = time.strftime("%H:%M:%S", time.localtime(now_ts)) + f".{tenths}"
+            frame_text += f"\n[持续监视 | 间隔: {interval_sec:.1f}s | 更新: {now_str} | 按 Ctrl+C 退出]"
+            rend.render(frame_text)
+
+            count += 1
+            if max_iterations is not None and count >= max_iterations:
+                break
+
+            remaining = max(0.0, interval_sec - (time.monotonic() - tick_start))
+            sleeper(remaining)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        rend.finish()
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -3635,9 +3881,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="在手牌与牌河输出中附加中文牌面（默认仅输出 MPSZ 记法）",
     )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="持续监视当前窗口或屏幕，按设定间隔原地刷新输出（按 Ctrl+C 退出）",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_WATCH_INTERVAL_SEC,
+        help="配合 --watch 使用：监视刷新间隔，单位秒（默认：1.0，最小分度值 0.1 秒 / 100ms）",
+    )
     args = parser.parse_args(argv)
 
+    try:
+        watch_interval = parse_watch_interval(args.interval)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.watch and args.image:
+        parser.error("--watch 仅支持监视窗口或屏幕（--screen），不能与 --image 同时使用")
+
     debug_dir = Path(args.debug_dir)
+    if args.watch:
+        return run_watch_loop(
+            from_screen=args.screen,
+            window_keyword=args.window,
+            monitor_index=args.monitor,
+            interval=watch_interval,
+            recognize_hand=not args.no_hand,
+            recognize_rivers=not args.no_rivers,
+            recognize_melds=not args.no_melds,
+            show_cn=args.show_cn,
+            save=args.save,
+            debug_dir=debug_dir,
+        )
+
     from_screen = False
     img_path: Optional[Path] = None
 
