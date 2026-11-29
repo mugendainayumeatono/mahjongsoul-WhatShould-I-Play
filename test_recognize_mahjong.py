@@ -98,7 +98,6 @@ def _list_test_data_images() -> List[Path]:
         p for p in TEST_DATA_DIR.iterdir()
         if p.is_file()
         and p.suffix.lower() in IMAGE_EXTENSIONS
-        and not p.stem.endswith("_debug")
     )
 
 
@@ -1948,9 +1947,9 @@ class TestMahjongRecognition(unittest.TestCase):
             sample_test_dir = tmp_path / "sample_in"
             sample_test_dir.mkdir()
             shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "明杆.png")
-            shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "明杆_debug.png")
+            shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "sample_debug.png")
             found = it.collect_test_images(sample_test_dir)
-            self.assertEqual([p.name for p in found], ["明杆.png"])
+            self.assertEqual([p.name for p in found], ["sample_debug.png", "明杆.png"])
 
             sample_out_dir = tmp_path / "sample_out"
             buf = io.StringIO()
@@ -1959,6 +1958,8 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertTrue((sample_out_dir / "明杆_debug.png").exists())
             self.assertGreater((sample_out_dir / "明杆_debug.png").stat().st_size, 0)
+            self.assertTrue((sample_out_dir / "sample_debug_debug.png").exists())
+            self.assertGreater((sample_out_dir / "sample_debug_debug.png").stat().st_size, 0)
             res_txt = sample_out_dir / "明杆_result.txt"
             self.assertTrue(res_txt.exists())
             res_content = res_txt.read_text(encoding="utf-8")
@@ -1966,7 +1967,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("从左到右中文牌面:", res_content)
             report_txt = sample_out_dir / "integration_report.txt"
             self.assertTrue(report_txt.exists())
-            self.assertIn("1/1 通过", report_txt.read_text(encoding="utf-8"))
+            self.assertIn("2/2 通过", report_txt.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -47,14 +47,13 @@ class ImageIntegrationOutcome:
 
 
 def collect_test_images(test_dir: Path) -> List[Path]:
-    """收集测试目录中的全部待测图片（按文件名排序，跳过 *_debug 输出图）"""
+    """收集测试目录中的全部待测图片（按文件名排序）"""
     if not test_dir.exists() or not test_dir.is_dir():
         return []
     return sorted(
         p for p in test_dir.iterdir()
         if p.is_file()
         and p.suffix.lower() in IMAGE_EXTENSIONS
-        and not p.stem.endswith("_debug")
     )
 
 
