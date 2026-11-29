@@ -158,6 +158,33 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
         },
         "table_visible_mpsz": "789m6s122355z",
     },
+    "测试图_11.png": {
+        "stage_rect": (1080, 67, 1874, 665),
+        "hand_codes": ["2m", "2m", "6m", "7m", "3p", "4p", "9p", "9p", "0s", "6s", "7s", "8s", "9s", "7s"],
+        "hand_mpsz": "2267m3499p067789s",
+        "drawn_code": "7s",
+        "split_mpsz": "2267m3499p06789s + 7s",
+        "rivers": {
+            "self": ["3z", "1p", "1s", "7z", "9m", "1m", "8p", "9s", "3p", "4m", "4m"],
+            "right": ["4z", "6m", "8m", "7z", "2p", "9m", "3z", "1p", "2p", "4p", "8m", "5s", "5p"],
+            "across": ["1m", "2z", "1s", "9m", "3z", "2z", "1p", "9s", "6z", "1s", "6z"],
+            "left": ["6z", "5z", "9m", "6z", "4z", "3z", "2z", "1p", "8m", "4s", "5m"],
+        },
+        "rivers_mpsz": {
+            "self": "3z1p1s7z91m8p9s3p44m",
+            "right": "4z68m7z2p9m3z124p8m5s5p",
+            "across": "1m2z1s9m32z1p9s6z1s6z",
+            "left": "65z9m6432z1p8m4s5m",
+        },
+        "riichi_indices": {"self": [], "right": [], "across": [], "left": []},
+        "melds": {
+            "self": [],
+            "right": [("pon", "111z", "1z"), ("pon", "666s", "6s")],
+            "across": [],
+            "left": [("chi", "234m", "4m")],
+        },
+        "table_visible_mpsz": "1123444568889999m1111223458p1114566699s1112223333445666677z",
+    },
     "自家副露_明杆.png": {
         "hand_codes": ["3m", "9m", "9m", "3p", "3p", "9p", "2s", "6s", "1z", "4z", "8m"],
         "hand_mpsz": "3899m339p26s14z",
@@ -259,10 +286,11 @@ class TestMahjongRecognition(unittest.TestCase):
 
             self.assertTrue(res.mahjong_detected, img_path.name)
             self.assertIsNotNone(res.compass_quad_stage, img_path.name)
-            self.assertLessEqual(abs(res.stage_rect[0] - 1050), 4, img_path.name)
-            self.assertLessEqual(abs(res.stage_rect[1] - 54), 4, img_path.name)
-            self.assertLessEqual(abs(res.stage_rect[2] - 1847), 4, img_path.name)
-            self.assertLessEqual(abs(res.stage_rect[3] - 651), 4, img_path.name)
+            exp_rect = exp.get("stage_rect", (1050, 54, 1847, 651))
+            self.assertLessEqual(abs(res.stage_rect[0] - exp_rect[0]), 4, img_path.name)
+            self.assertLessEqual(abs(res.stage_rect[1] - exp_rect[1]), 4, img_path.name)
+            self.assertLessEqual(abs(res.stage_rect[2] - exp_rect[2]), 4, img_path.name)
+            self.assertLessEqual(abs(res.stage_rect[3] - exp_rect[3]), 4, img_path.name)
 
             self.assertEqual([t.code for t in res.tiles], exp["hand_codes"], img_path.name)
             self.assertEqual(res.mpsz_compact, exp["hand_mpsz"], img_path.name)

@@ -3018,7 +3018,7 @@ class RiichiTileClassifier:
         bonuses = {"東": 0.0, "南": 0.0, "西": 0.0, "北": 0.0}
         if mid_col < 0.22:
             bonuses["北"] += 0.18
-        if top_span > 0.58 and top_mid > 0.20 and valley_x >= 0.12:
+        if top_span > 0.72 and top_mid > 0.20 and valley_x >= 0.12:
             bonuses["西"] += 0.16
         if top_span < 0.42 and low_left > 0.45 and low_right > 0.45:
             bonuses["南"] += 0.15
@@ -3081,7 +3081,20 @@ class RiichiTileClassifier:
 
     @staticmethod
     def _is_stick_vs_circle(mask: np.ndarray) -> bool:
-        """判断四角独立元素是细长索子竹条 (True) 还是圆形筒子饼纹 (False)"""
+        """判断独立元素是细长索子竹条 (True) 还是圆形筒子饼纹 (False)"""
+        # 优先基于各独立连通域自身高宽比判断，避免四角区域误把中心竹条/饰纹并入包围盒拉扁长宽比
+        tot = max(int(mask.sum()), 1)
+        n_c, _, st_c, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        comp_ratios: List[float] = []
+        for lbl in range(1, n_c):
+            bw = int(st_c[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(st_c[lbl, cv2.CC_STAT_HEIGHT])
+            area = int(st_c[lbl, cv2.CC_STAT_AREA])
+            if max(30, int(0.06 * tot)) <= area <= int(0.40 * tot):
+                comp_ratios.append(float(bh) / float(max(bw, 1)))
+        if len(comp_ratios) >= 3:
+            return float(np.median(comp_ratios)) > 1.48
+
         h, w = mask.shape
         quads = [
             mask[:int(0.46 * h), :int(0.46 * w)],
@@ -3091,11 +3104,13 @@ class RiichiTileClassifier:
         ]
         ratios: List[float] = []
         for q in quads:
-            ys, xs = np.where(q > 0)
-            if len(ys) >= 8:
-                bh = float(ys.max() - ys.min() + 1)
-                bw = float(max(xs.max() - xs.min() + 1, 1))
-                ratios.append(bh / bw)
+            nq, _, sq, _ = cv2.connectedComponentsWithStats(q.astype(np.uint8), connectivity=8)
+            if nq > 1:
+                best_q = max(range(1, nq), key=lambda k: int(sq[k, cv2.CC_STAT_AREA]))
+                if int(sq[best_q, cv2.CC_STAT_AREA]) >= 16:
+                    bh = float(sq[best_q, cv2.CC_STAT_HEIGHT])
+                    bw = float(max(int(sq[best_q, cv2.CC_STAT_WIDTH]), 1))
+                    ratios.append(bh / bw)
         if not ratios:
             return False
         return float(np.median(ratios)) > 1.48
@@ -3328,7 +3343,8 @@ class RiichiTileClassifier:
             ys, xs = np.where(green)
             x_span = float(xs.max() - xs.min() + 1) / W if len(xs) else 0.0
             mid_y = self._center_valley_y(green, half_win=10)
-            mid_x = float(green[:, int(0.41 * W):int(0.59 * W)].mean())
+            cx_g = int(round(0.5 * (float(xs.min()) + float(xs.max())))) if len(xs) else (W // 2)
+            mid_x = float(green[:, max(0, cx_g - 6):min(W, cx_g + 7)].mean())
 
             cy_g = int(round(0.5 * (float(ys.min()) + float(ys.max())))) if len(ys) else int(0.50 * H)
             top_xs = np.where(green[:max(2, cy_g - 2), :])[1]
@@ -3368,7 +3384,7 @@ class RiichiTileClassifier:
                 1e-4,
             )
 
-            if val_l < 0.05 and val_r < 0.05 and center_col > 0.65 * outer_col:
+            if val_l < 0.16 and val_r < 0.16 and center_col > 0.65 * outer_col:
                 return "6s", 0.96
             return "8s", 0.95
 
@@ -3522,7 +3538,7 @@ class RiichiTileClassifier:
             min(tl, tr, bl, br) > 0.045
             and (
                 (cool_mid_x < 0.075 and cool_mid_y < 0.075)
-                or (min(tl, tr, bl, br) > 0.18 and cool_mid_y < 0.03 and cool_mid_x < 0.18)
+                or (min(tl, tr, bl, br) > 0.18 and cool_mid_y < 0.04 and cool_mid_x < 0.35)
             )
             and (red_mid_col_share > 0.55 or (red_mid_col_wide > 0.85 and min(tl, tr, bl, br) > 0.18))
             and red_mid_row_share > 0.42
