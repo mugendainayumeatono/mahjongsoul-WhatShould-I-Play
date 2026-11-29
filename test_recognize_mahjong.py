@@ -1933,6 +1933,41 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("\x1b[J", out_watch)
         self.assertTrue(out_watch.endswith("\n"))
 
+    def test_integration_test_script(self) -> None:
+        import shutil
+        import integration_test as it
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            empty_test_dir = tmp_path / "empty_in"
+            empty_test_dir.mkdir()
+            empty_out_dir = tmp_path / "empty_out"
+            rc_empty = it.main(["--test-dir", str(empty_test_dir), "--debug-dir", str(empty_out_dir)])
+            self.assertEqual(rc_empty, 1)
+
+            sample_test_dir = tmp_path / "sample_in"
+            sample_test_dir.mkdir()
+            shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "明杆.png")
+            shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "明杆_debug.png")
+            found = it.collect_test_images(sample_test_dir)
+            self.assertEqual([p.name for p in found], ["明杆.png"])
+
+            sample_out_dir = tmp_path / "sample_out"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_ok = it.main(["--test-dir", str(sample_test_dir), "--debug-dir", str(sample_out_dir), "--cn"])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue((sample_out_dir / "明杆_debug.png").exists())
+            self.assertGreater((sample_out_dir / "明杆_debug.png").stat().st_size, 0)
+            res_txt = sample_out_dir / "明杆_result.txt"
+            self.assertTrue(res_txt.exists())
+            res_content = res_txt.read_text(encoding="utf-8")
+            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], res_content)
+            self.assertIn("从左到右中文牌面:", res_content)
+            report_txt = sample_out_dir / "integration_report.txt"
+            self.assertTrue(report_txt.exists())
+            self.assertIn("1/1 通过", report_txt.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
