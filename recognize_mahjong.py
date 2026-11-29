@@ -779,8 +779,8 @@ def extract_active_stage(client_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[int,
     return stage_bgr, (sx1, sy1, sx2, sy2)
 
 
-def _fill_interior_holes(mask_u8: np.ndarray) -> np.ndarray:
-    """填充二值掩码内部封闭孔洞（使麻将牌白底内部的彩色图案变成实心白色矩形）"""
+def _fill_interior_holes(mask_u8: np.ndarray, max_hole_area: Optional[int] = None) -> np.ndarray:
+    """填充二值掩码内部封闭孔洞（使麻将牌白底内部的彩色图案变成实心白色矩形）；可选限制最大孔洞面积以防误填大块背景"""
     h, w = mask_u8.shape
     padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
     padded[1:-1, 1:-1] = mask_u8
@@ -788,6 +788,14 @@ def _fill_interior_holes(mask_u8: np.ndarray) -> np.ndarray:
     ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
     cv2.floodFill(flood, ff_mask, (0, 0), 255)
     holes = cv2.bitwise_not(flood)[1:-1, 1:-1]
+    if max_hole_area is not None:
+        n_hl, lbl_hl, st_hl, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
+        if n_hl > 1:
+            keep_lut = np.zeros(n_hl, dtype=np.uint8)
+            keep_lut[1:] = (st_hl[1:, cv2.CC_STAT_AREA] <= max_hole_area).astype(np.uint8) * 255
+            holes = keep_lut[lbl_hl]
+        else:
+            holes = np.zeros_like(holes)
     return cv2.bitwise_or(mask_u8, holes)
 
 
@@ -996,6 +1004,7 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
                 cuts.append(snap_x)
         cuts.append(bw)
 
+        block_ys_rel: List[Tuple[int, int, int, int]] = []
         for k in range(n_tiles):
             tx1_rel, tx2_rel = cuts[k], cuts[k + 1]
             slice_mask = block_solid[:, tx1_rel:tx2_rel]
@@ -1022,7 +1031,25 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
 
             if (ty2_rel - ty1_rel) > med_h * 1.12:
                 ty1_rel = ty2_rel - int(round(med_h))
+            block_ys_rel.append((tx1_rel, ty1_rel, tx2_rel, ty2_rel))
 
+        # 恢复被宝牌斜向暗影截断底边或顶边的单牌高度（不影响正常高度的悬停弹起牌）
+        if n_tiles >= 2:
+            full_h_tiles = [(y1r, y2r) for _, y1r, _, y2r in block_ys_rel if (y2r - y1r) >= med_h * 0.90]
+            if full_h_tiles:
+                blk_y1_med = float(np.median([p[0] for p in full_h_tiles]))
+                blk_y2_med = float(np.median([p[1] for p in full_h_tiles]))
+                restored_ys: List[Tuple[int, int, int, int]] = []
+                for tx1_rel, ty1_rel, tx2_rel, ty2_rel in block_ys_rel:
+                    if (ty2_rel - ty1_rel) < med_h * 0.92:
+                        if abs(ty1_rel - blk_y1_med) <= med_h * 0.08:
+                            ty2_rel = min(by2 - by1, ty1_rel + int(round(med_h)))
+                        elif abs(ty2_rel - blk_y2_med) <= med_h * 0.08:
+                            ty1_rel = max(0, ty2_rel - int(round(med_h)))
+                    restored_ys.append((tx1_rel, ty1_rel, tx2_rel, ty2_rel))
+                block_ys_rel = restored_ys
+
+        for tx1_rel, ty1_rel, tx2_rel, ty2_rel in block_ys_rel:
             gx1 = rx1 + bx1 + tx1_rel
             gx2 = rx1 + bx1 + tx2_rel
             gy1 = ry1 + by1 + ty1_rel
@@ -1233,13 +1260,34 @@ def detect_table_compass(
     roi_h, roi_w = roi_bgr.shape[:2]
     roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
     roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-    tile_barrier = cv2.dilate(work_tile_mask[ry1:ry2, rx1:rx2], np.ones((3, 3), dtype=np.uint8))
 
-    # 记分盘主体为深灰黑框，东北角/各角点缀风牌标志（红/蓝/深色），但不得跨越牌底隔离带
+    # 将桌央白底掩码中的狭长立直棒（宽/高<=16px、长宽比>=2.0）与四角小字标从河牌隔离带中剔除，
+    # 避免立直棒在记分盘边框内挖出凹槽导致单应性矩阵畸变
+    raw_tm = work_tile_mask[ry1:ry2, rx1:rx2]
+    n_tm, lbl_tm, st_tm, _ = cv2.connectedComponentsWithStats(raw_tm, connectivity=8)
+    clean_tm = np.zeros_like(raw_tm)
+    stick_mask = np.zeros_like(raw_tm)
+    for t_lbl in range(1, n_tm):
+        tx, ty, tw, th, t_area = st_tm[t_lbl]
+        touches_border = (tx <= 1 or ty <= 1 or (tx + tw) >= (roi_w - 1) or (ty + th) >= (roi_h - 1))
+        short_side = min(tw, th)
+        long_side = max(tw, th)
+        if (not touches_border) and short_side <= 15 and long_side >= 20 and (float(long_side) / float(max(short_side, 1)) >= 2.1) and t_area <= 550:
+            stick_mask[lbl_tm == t_lbl] = 255
+            continue
+        if (not touches_border) and t_area < 250 and short_side <= 16 and long_side <= 22:
+            continue
+        clean_tm[lbl_tm == t_lbl] = 255
+
+    tile_barrier = cv2.dilate(clean_tm, np.ones((3, 3), dtype=np.uint8))
+    stick_fill = cv2.dilate(stick_mask, np.ones((5, 5), dtype=np.uint8)) > 0
+
+    # 记分盘主体为深灰黑框，东北角/各角点缀风牌标志（红/蓝/深色），同时仅在紧邻记分盘主体处修补内嵌立直棒区域
     h_ch, s_ch, v_ch = roi_hsv[:, :, 0], roi_hsv[:, :, 1], roi_hsv[:, :, 2]
     dark_body = (v_ch < 120) & (s_ch < 130)
     red_badge = ((h_ch <= 12) | (h_ch >= 168)) & (s_ch > 110) & (v_ch < 195)
-    c_mask = ((tile_barrier == 0) & (dark_body | red_badge)).astype(np.uint8) * 255
+    near_core = cv2.dilate(((tile_barrier == 0) & (dark_body | red_badge)).astype(np.uint8) * 255, np.ones((7, 7), dtype=np.uint8)) > 0
+    c_mask = ((tile_barrier == 0) & (dark_body | red_badge | (stick_fill & near_core))).astype(np.uint8) * 255
 
     c_mask = cv2.morphologyEx(c_mask, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
     c_mask = cv2.morphologyEx(c_mask, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
@@ -1287,16 +1335,16 @@ def detect_table_compass(
     rs_list: List[float] = []
     for yr in range(int(bh * 0.12), int(bh * 0.88)):
         xs = np.where(comp[by + yr, bx:bx + bw])[0]
-        if len(xs) > bw * 0.70:
+        if len(xs) > bw * 0.55:
             ys_list.append(float(ry1 + by + yr))
             ls_list.append(float(rx1 + bx + xs[0]))
             rs_list.append(float(rx1 + bx + xs[-1]))
 
     tops: List[float] = []
     bots: List[float] = []
-    for xr in range(int(bw * 0.20), int(bw * 0.80)):
+    for xr in range(int(bw * 0.18), int(bw * 0.82)):
         ys = np.where(comp[by:by + bh, bx + xr])[0]
-        if len(ys) > bh * 0.70:
+        if len(ys) > bh * 0.55:
             tops.append(float(ry1 + by + ys[0]))
             bots.append(float(ry1 + by + ys[-1]))
 
@@ -1312,15 +1360,66 @@ def detect_table_compass(
         b = float(x0) - m * float(y0)
         return m, b
 
-    fit_l = _fit_x_of_y(ys_list, ls_list)
-    fit_r = _fit_x_of_y(ys_list, rs_list)
+    def _fit_outer_side(ys: List[float], xs: List[float], side: str) -> Optional[Tuple[float, float]]:
+        """拟合外包络直线，免疫彩色/异形立直棒或回合发光条在边中段造成的内凹缺口"""
+        y_arr = np.array(ys, dtype=np.float32)
+        x_arr = np.array(xs, dtype=np.float32)
+        n = len(y_arr)
+        span_y = float(y_arr[-1] - y_arr[0])
+        if n < 8 or span_y < 15.0:
+            return _fit_x_of_y(ys, xs)
+        idx_top = np.where(y_arr <= y_arr[0] + 0.40 * span_y)[0]
+        idx_bot = np.where(y_arr >= y_arr[0] + 0.60 * span_y)[0]
+        best: Optional[Tuple[float, float, float]] = None
+        for i in idx_top[::2]:
+            for j in idx_bot[::2]:
+                dy = float(y_arr[j] - y_arr[i])
+                if dy < 15.0:
+                    continue
+                m = float(x_arr[j] - x_arr[i]) / dy
+                if abs(m) > 0.30:
+                    continue
+                b = float(x_arr[i]) - m * float(y_arr[i])
+                pred = m * y_arr + b
+                diff = (x_arr - pred) if side == "right" else (pred - x_arr)
+                n_out = int((diff > 2.0).sum())
+                if n_out > max(2, int(0.06 * n)):
+                    continue
+                n_in = int((np.abs(diff) <= 2.2).sum())
+                score = float(n_in) - 3.0 * float(n_out)
+                if best is None or score > best[0]:
+                    best = (score, m, b)
+        if best is None:
+            return _fit_x_of_y(ys, xs)
+        _, m, b = best
+        inliers = np.abs(x_arr - (m * y_arr + b)) <= 2.5
+        if int(inliers.sum()) >= 6:
+            refit = _fit_x_of_y(y_arr[inliers].tolist(), x_arr[inliers].tolist())
+            if refit is not None:
+                return refit
+        return m, b
+
+    def _outer_plateau(vals: List[float], want_min: bool) -> float:
+        """取最外侧平台中位数，同时忽略极端角落风牌凸起与中段立直棒凹槽"""
+        arr = np.sort(np.array(vals, dtype=np.float32))
+        if not want_min:
+            arr = arr[::-1]
+        min_cnt = max(4, int(round(0.12 * len(arr))))
+        for v in arr:
+            inliers = arr[np.abs(arr - v) <= 2.0]
+            if len(inliers) >= min_cnt:
+                return float(np.median(inliers))
+        return float(np.median(arr))
+
+    fit_l = _fit_outer_side(ys_list, ls_list, side="left")
+    fit_r = _fit_outer_side(ys_list, rs_list, side="right")
     if fit_l is None or fit_r is None:
         return None
 
     ml, bl = fit_l
     mr, br = fit_r
-    y_top = float(np.median(tops))
-    y_bot = float(np.median(bots))
+    y_top = _outer_plateau(tops, want_min=True)
+    y_bot = _outer_plateau(bots, want_min=False)
     if y_bot - y_top <= 20.0:
         return None
 
@@ -1473,10 +1572,14 @@ def _detect_riichi_tile_interval(
     col_top_full: np.ndarray,
     col_height_full: np.ndarray,
     x_origin: int,
+    w_img_row: Optional[np.ndarray] = None,
+    row_msk_full: Optional[np.ndarray] = None,
+    seam_sig: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[int, int]]:
     """
     在连续舍牌水平区间 [x_start, x_end] 中检测是否存在横置立直宣言牌。
-    横置牌宽度约为 1.25~1.55 * tw_nom，且顶部明显低于直立牌（或高度明显更矮）。
+    当提供本排彩色图像 w_img_row 与掩码 row_msk_full 时，使用剔除 3D 灰色侧壁后的亮牌面高度与横置宽高比不变量检测，
+    对透视缩短（frac_mod 偏小）和多排紧邻完全鲁棒；否则退化为纯轮廓高度检测。
     """
     span = x_end - x_start
     if span < tw_nom * 1.15:
@@ -1493,14 +1596,89 @@ def _detect_riichi_tile_interval(
     if int(valid_h.sum()) < int(tw_nom * 0.8):
         return None
 
-    # 计算总宽度相对直立牌节距的余数，判断是否具备横置多出的 ~0.35 * tw_nom
-    upright_est = span / tw_nom
-    frac_mod = upright_est - math.floor(upright_est) if "math" in globals() else (upright_est - int(upright_est))
     # 单独一张横置牌: span 在 [1.18*tw_nom, 1.62*tw_nom] 且高度 < 0.84 * th_nom
     if 1.18 * tw_nom <= span <= 1.62 * tw_nom and float(np.median(heights_seg[valid_h])) < 0.84 * th_nom:
         return (x_start, x_end)
 
-    # 多张牌中包含一张横置牌时，总宽通常偏离整倍节距 0.18..0.68
+    def _longest_true_run(mask_1d: np.ndarray) -> Optional[Tuple[int, int]]:
+        best_l = 0
+        best_s: Optional[Tuple[int, int]] = None
+        c_st: Optional[int] = None
+        for idx_r, flg in enumerate(mask_1d):
+            if flg and c_st is None:
+                c_st = idx_r
+            elif not flg and c_st is not None:
+                if idx_r - c_st > best_l:
+                    best_l = idx_r - c_st
+                    best_s = (c_st, idx_r)
+                c_st = None
+        if c_st is not None and (len(mask_1d) - c_st) > best_l:
+            best_s = (c_st, len(mask_1d))
+        return best_s
+
+    # 优先使用亮牌面高度 + 横置宽高比不变量（排除灰暗 3D 牌身立面对横置高度与宽度的干扰，且不依赖 frac_mod）
+    if w_img_row is not None and row_msk_full is not None:
+        sub_img = w_img_row[:, rel_a:rel_b]
+        sub_msk = row_msk_full[:, rel_a:rel_b] > 0
+        if sub_img.size > 0 and sub_msk.any():
+            sub_hsv = cv2.cvtColor(sub_img, cv2.COLOR_BGR2HSV)
+            v_r = sub_hsv[:, :, 2]
+            s_r = sub_hsv[:, :, 1]
+            neutral_v = v_r[sub_msk & (s_r < 32)]
+            if neutral_v.size < 20:
+                neutral_v = v_r[sub_msk]
+            if neutral_v.size >= 20:
+                fv_row = float(np.percentile(neutral_v, 85))
+                b_msk = sub_msk & (v_r >= fv_row * 0.85)
+                b_has = b_msk.any(axis=0)
+                rh_sub = b_msk.shape[0]
+                b_top = np.where(b_has, np.argmax(b_msk, axis=0), rh_sub).astype(np.float32)
+                b_bot = np.where(b_has, rh_sub - np.argmax(b_msk[::-1, :], axis=0), 0).astype(np.float32)
+                b_h = np.maximum(0.0, b_bot - b_top)
+                b_valid = b_h > (th_nom * 0.30)
+                if int(b_valid.sum()) >= int(tw_nom * 0.8):
+                    b_ref_h = float(np.percentile(b_h[b_valid], 80))
+                    low_b = b_valid & ((b_ref_h - b_h) >= max(8.0, 0.12 * th_nom))
+                    low_b_u8 = cv2.morphologyEx(
+                        (low_b.astype(np.uint8))[None, :] * 255,
+                        cv2.MORPH_CLOSE,
+                        np.ones((1, 7), dtype=np.uint8),
+                    )[0] > 0
+                    seg_b = _longest_true_run(low_b_u8)
+                    if seg_b is not None:
+                        sa, sb = seg_b
+                        best_l = sb - sa
+                        sub_h_vals = b_h[sa:sb][b_valid[sa:sb]]
+                        med_h = float(np.median(sub_h_vals)) if sub_h_vals.size else b_ref_h
+                        if (
+                            1.00 * tw_nom <= best_l <= 1.62 * tw_nom
+                            and b_ref_h > 1.0
+                            and (med_h / b_ref_h) <= 0.84
+                            and med_h > 1.0
+                            and (float(best_l) / med_h) >= 1.10
+                        ):
+                            rx_a = x_start + sa
+                            rx_b = x_start + sb
+                            if seam_sig is not None and len(seam_sig) > 4:
+                                if (rx_a - x_start) >= 0.45 * tw_nom:
+                                    r_rel = rx_a - x_origin
+                                    w1 = max(2, r_rel - 8)
+                                    w2 = min(len(seam_sig) - 2, r_rel + 6)
+                                    if w2 > w1 and float(seam_sig[w1:w2].max()) > 0.0:
+                                        rx_a = x_origin + w1 + int(np.argmax(seam_sig[w1:w2]))
+                                if (x_end - rx_b) >= 0.45 * tw_nom:
+                                    r_rel = rx_b - x_origin
+                                    w1 = max(2, r_rel - 5)
+                                    w2 = min(len(seam_sig) - 2, r_rel + 10)
+                                    if w2 > w1 and float(seam_sig[w1:w2].max()) > 0.0:
+                                        rx_b = x_origin + w1 + int(np.argmax(seam_sig[w1:w2]))
+                            if 1.04 * tw_nom <= (rx_b - rx_a) <= 1.62 * tw_nom:
+                                return (rx_a, rx_b)
+            return None
+
+    # 纯轮廓退化路径（兼容无彩色图像的合成单元测试）
+    upright_est = span / tw_nom
+    frac_mod = upright_est - math.floor(upright_est) if "math" in globals() else (upright_est - int(upright_est))
     if not (0.18 <= frac_mod <= 0.72):
         return None
 
@@ -1510,25 +1688,11 @@ def _detect_riichi_tile_interval(
         ((tops_seg - ref_top) >= max(4.0, 0.12 * th_nom))
         | ((ref_h - heights_seg) >= max(8.0, 0.11 * th_nom))
     )
-    # 寻找最长连续“顶部下沉或高度明显变矮”片段
-    best_len = 0
-    best_seg = None
-    cur_start: Optional[int] = None
-    for i, flag in enumerate(low_mask):
-        if flag and cur_start is None:
-            cur_start = i
-        elif not flag and cur_start is not None:
-            if i - cur_start > best_len:
-                best_len = i - cur_start
-                best_seg = (cur_start, i)
-            cur_start = None
-    if cur_start is not None and (len(low_mask) - cur_start) > best_len:
-        best_len = len(low_mask) - cur_start
-        best_seg = (cur_start, len(low_mask))
-
+    best_seg = _longest_true_run(low_mask)
     if best_seg is None:
         return None
-    if 1.15 * tw_nom <= best_len <= 1.62 * tw_nom:
+    best_len = best_seg[1] - best_seg[0]
+    if 1.06 * tw_nom <= best_len <= 1.62 * tw_nom:
         return (x_start + best_seg[0], x_start + best_seg[1])
     return None
 
@@ -1567,14 +1731,15 @@ def segment_discard_rivers(
     warped = cv2.warpPerspective(stage_bgr, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_CUBIC)
     w_tile = cv2.warpPerspective(tile_bg, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_NEAREST)
     w_solid = cv2.morphologyEx(w_tile, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
-    w_solid = _fill_interior_holes(w_solid)
+    # 限制最大填洞面积 (~2.5 张牌)，防止桌面闭合反光线围成的整块桌布背景被误填成虚假第 3 排牌河
+    w_solid = _fill_interior_holes(w_solid, max_hole_area=int(round(0.12 * S * S)))
     w_solid = cv2.morphologyEx(w_solid, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
 
     seat_configs = [
         ("self",   None,                          "bottom", 0.181),
-        ("right",  cv2.ROTATE_90_CLOCKWISE,       "left",   0.189),
+        ("right",  cv2.ROTATE_90_CLOCKWISE,       "left",   0.181),
         ("across", cv2.ROTATE_180,                "top",    0.180),
-        ("left",   cv2.ROTATE_90_COUNTERCLOCKWISE, "right",  0.190),
+        ("left",   cv2.ROTATE_90_COUNTERCLOCKWISE, "right",  0.181),
     ]
 
     rivers_raw: Dict[str, List[dict]] = {seat: [] for seat in RIVER_SEAT_ORDER}
@@ -1582,6 +1747,7 @@ def segment_discard_rivers(
     for seat, rot_code, south_edge, tw_ratio in seat_configs:
         w_img = warped if rot_code is None else cv2.rotate(warped, rot_code)
         w_msk = w_solid if rot_code is None else cv2.rotate(w_solid, rot_code)
+        w_raw_t = w_tile if rot_code is None else cv2.rotate(w_tile, rot_code)
         w_gray = cv2.cvtColor(w_img, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
         tw_nom = tw_ratio * S
@@ -1602,6 +1768,7 @@ def segment_discard_rivers(
 
         ry_cur = y_scan_a + int(hit_y[0])
         x_row0_start: Optional[int] = None
+        prev_seam_line: Optional[Tuple[float, float, float]] = None
 
         for r_idx in range(3):
             if r_idx > 0:
@@ -1612,20 +1779,28 @@ def segment_discard_rivers(
                     break
 
                 # 在上一排底边下方寻找第 r_idx 排起始 y
-                search_ya = max(ry_cur + int(0.18 * S), ry_prev_bot)
+                sx_a = x_row0_start if x_row0_start is not None else slot0_a
+                sx_b = min(CANVAS, sx_a + int(round(0.20 * S)))
+                if prev_seam_line is not None:
+                    sm_p, y0_p, x0_p = prev_seam_line
+                    sx_mid = 0.5 * float(sx_a + sx_b)
+                    search_ya = max(ry_cur + int(0.18 * S), int(round(y0_p + sm_p * (sx_mid - x0_p))))
+                else:
+                    search_ya = max(ry_cur + int(0.18 * S), ry_prev_bot)
                 search_yb = min(CANVAS - int(0.20 * S), search_ya + int(0.14 * S))
                 if search_yb <= search_ya:
                     break
-                sx_a = x_row0_start if x_row0_start is not None else slot0_a
-                sx_b = min(CANVAS, sx_a + int(round(0.20 * S)))
                 occ_next = (w_msk[search_ya:search_yb, sx_a:sx_b] > 0).mean(axis=1)
                 hits_next = np.where(occ_next >= 0.30)[0]
                 if len(hits_next) == 0:
                     break
                 ry_cand = search_ya + int(hits_next[0])
-                # 确认左侧第 0 张位置确实存在实体牌块（防止误入下方头像/按钮）
+                # 确认左侧第 0 张位置确实存在实体白底牌块（同时校验填洞前原始白底掩码，防止误入桌布/头像/按钮）
                 check_h = min(CANVAS, ry_cand + int(round(0.20 * S)))
-                if float((w_msk[ry_cand:check_h, sx_a:sx_b] > 0).mean()) < 0.35:
+                if (
+                    float((w_msk[ry_cand:check_h, sx_a:sx_b] > 0).mean()) < 0.35
+                    or float((w_raw_t[ry_cand:check_h, sx_a:sx_b] > 0).mean()) < 0.25
+                ):
                     break
                 ry_cur = ry_cand
 
@@ -1639,11 +1814,12 @@ def segment_discard_rivers(
                     while ry_cur < top_lim and float(np.percentile(w_gray[ry_cur, slot0_a:slot0_b], 85)) < fv_top * 0.90:
                         ry_cur += 1
 
-            # 确定本排底边 ry2：默认约 0.285*S，若下方存在紧邻下一排则在 [0.195*S, 0.275*S] 找水平暗缝谷底
+            # 确定本排底边 ry2：默认约 0.285*S，若下方存在紧邻下一排则在 [0.195*S, 0.285*S] 找水平/微倾暗缝谷底
             ry_max = min(CANVAS, ry_cur + int(round(0.295 * S)))
             seam_ya = ry_cur + int(round(0.21 * S))
             seam_yb = min(ry_max, ry_cur + int(round(0.288 * S)))
             ry2 = ry_max
+            cur_seam_line: Optional[Tuple[float, float, float]] = None
             if seam_yb > seam_ya + 4:
                 x_check_a = x_row0_start if x_row0_start is not None else slot0_a
                 x_check_b = min(CANVAS, x_check_a + int(round(0.95 * S)))
@@ -1652,12 +1828,32 @@ def segment_discard_rivers(
                 if float(row_fill_seam[min_idx]) < 0.38:
                     ry2 = seam_ya + min_idx + 1
                 else:
-                    # 掩码上下排连在一起时，在 [0.195*S, 0.275*S] 用每行 85 分位亮度找牌间暗缝（不受字形笔画干扰）
+                    # 掩码上下排连在一起时，按单牌切片采样暗缝谷底并拟合微倾直线，防止斜视角下左右牌上下互侵
                     seam_g_ya = ry_cur + int(round(0.195 * S))
-                    seam_g_yb = min(ry_max, ry_cur + int(round(0.275 * S)))
+                    seam_g_yb = min(ry_max, ry_cur + int(round(0.285 * S)))
                     if seam_g_yb > seam_g_ya + 2:
                         row_p85_seam = np.percentile(w_gray[seam_g_ya:seam_g_yb, x_check_a:x_check_b], 85, axis=1)
                         ry2 = seam_g_ya + int(np.argmin(row_p85_seam)) + 1
+                        s_pts_x: List[float] = []
+                        s_pts_y: List[float] = []
+                        for k_sl in range(6):
+                            sl_a = int(round(x_check_a + k_sl * tw_nom))
+                            sl_b = min(CANVAS, int(round(x_check_a + (k_sl + 1) * tw_nom)))
+                            if sl_b - sl_a < 16:
+                                break
+                            if float((w_msk[seam_g_ya:seam_g_yb, sl_a:sl_b] > 0).mean()) >= 0.50:
+                                sl_p85 = np.percentile(w_gray[seam_g_ya:seam_g_yb, sl_a:sl_b], 85, axis=1)
+                                s_pts_x.append(0.5 * float(sl_a + sl_b))
+                                s_pts_y.append(float(seam_g_ya + int(np.argmin(sl_p85)) + 1))
+                        if len(s_pts_x) >= 3:
+                            s_pts = np.stack([s_pts_x, s_pts_y], axis=1).reshape(-1, 1, 2).astype(np.float32)
+                            vx_s, vy_s, x0_s, y0_s = cv2.fitLine(s_pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
+                            if abs(float(vx_s)) > 1e-4:
+                                sm_s = float(np.clip(float(vy_s) / float(vx_s), -0.06, 0.06))
+                                if abs(sm_s) * 5.0 * tw_nom >= 4.0:
+                                    y_at_ca = float(y0_s) + sm_s * (float(x_check_a) - float(x0_s))
+                                    cur_seam_line = (sm_s, y_at_ca, float(x_check_a))
+                                    ry2 = min(ry_max, max(ry2, int(round(y_at_ca + sm_s * max(0.0, 5.5 * tw_nom)))))
 
             if ry2 - ry_cur < int(0.14 * S):
                 break
@@ -1760,7 +1956,10 @@ def segment_discard_rivers(
                 seam_sig[rx] = margin_dark * 1.4 + step_jump
 
             riichi_iv = _detect_riichi_tile_interval(
-                x_start, x_end, tw_nom, th_nom, col_top, col_h, x_zone1
+                x_start, x_end, tw_nom, th_nom, col_top, col_h, x_zone1,
+                w_img_row=w_img[ry_cur:ry2, x_zone1:x_zone2],
+                row_msk_full=row_msk,
+                seam_sig=seam_sig,
             )
             intervals: List[Tuple[int, int, bool]] = []
             if riichi_iv is not None:
@@ -1778,22 +1977,33 @@ def segment_discard_rivers(
                     max_tiles=(6 if r_idx < 2 else None),
                 )
 
-            # 先测量本排直立牌的统一上下边界，避免单张暗色大花纹牌纵向上下被半截
+            # 先测量本排直立牌的上下边界（若存在倾斜排间暗缝则按每张牌横向中心计算局部顶/底界）
             upright_ys: List[Tuple[int, int]] = []
             tile_ys: List[Tuple[int, int]] = []
+            has_tilted_seam = (prev_seam_line is not None) or (cur_seam_line is not None)
             for tx1, tx2, is_riichi in intervals:
+                tx_ctr = 0.5 * float(tx1 + tx2)
+                loc_ry1 = ry_cur
+                if prev_seam_line is not None:
+                    sm_p, y0_p, x0_p = prev_seam_line
+                    loc_ry1 = max(0, min(ry2 - 14, int(round(y0_p + sm_p * (tx_ctr - x0_p)))))
+                loc_ry2 = ry2
+                if cur_seam_line is not None:
+                    sm_c, y0_c, x0_c = cur_seam_line
+                    loc_ry2 = min(CANVAS, max(loc_ry1 + 14, int(round(y0_c + sm_c * (tx_ctr - x0_c)))))
+
                 tw_slice = max(1, tx2 - tx1)
                 mc1 = tx1 + int(tw_slice * 0.20)
                 mc2 = max(mc1 + 1, tx2 - int(tw_slice * 0.20))
-                inner_msk = w_msk[ry_cur:ry2, mc1:mc2] > 0
+                inner_msk = w_msk[loc_ry1:loc_ry2, mc1:mc2] > 0
                 valid_cols = np.where(inner_msk.sum(axis=0) >= th_nom * 0.35)[0]
                 if len(valid_cols) > 0:
                     tops = np.argmax(inner_msk[:, valid_cols], axis=0)
-                    bots = (ry2 - ry_cur) - np.argmax(inner_msk[::-1, valid_cols], axis=0)
-                    ty1_i = ry_cur + int(np.median(tops))
-                    ty2_i = ry_cur + int(np.median(bots))
+                    bots = (loc_ry2 - loc_ry1) - np.argmax(inner_msk[::-1, valid_cols], axis=0)
+                    ty1_i = loc_ry1 + int(np.median(tops))
+                    ty2_i = loc_ry1 + int(np.median(bots))
                 else:
-                    ty1_i, ty2_i = ry_cur, ry2
+                    ty1_i, ty2_i = loc_ry1, loc_ry2
                 tile_ys.append((ty1_i, ty2_i))
                 if not is_riichi and (ty2_i - ty1_i) >= th_nom * 0.72:
                     upright_ys.append((ty1_i, ty2_i))
@@ -1805,7 +2015,7 @@ def segment_discard_rivers(
                 row_ty1, row_ty2 = ry_cur, ry2
 
             for idx_in_row, ((tx1, tx2, is_riichi), (ty1, ty2)) in enumerate(zip(intervals, tile_ys)):
-                if not is_riichi and (
+                if (not has_tilted_seam) and (not is_riichi) and (
                     (ty2 - ty1) < (row_ty2 - row_ty1) * 0.84
                     or (ty2 - ty1) > (row_ty2 - row_ty1) * 1.12
                 ):
@@ -1848,6 +2058,7 @@ def segment_discard_rivers(
                 )
 
             ry_prev_bot = ry2
+            prev_seam_line = cur_seam_line
 
     return compass_quad, rivers_raw
 
@@ -1954,12 +2165,12 @@ def segment_player_melds(
         "left": {
             "rot": cv2.ROTATE_90_COUNTERCLOCKWISE,
             "south": "right",
-            "y_base": (1.90, 2.35),
-            "y_kakan": 1.68,
-            "x_anchor": (1.76, 2.12),
+            "y_base": (2.10, 2.66),
+            "y_kakan": 1.88,
+            "x_anchor": (1.76, 2.25),
             "x_min": 0.10,
-            "tw_up": 0.180 * S,
-            "tw_side": 0.236 * S,
+            "tw_up": 0.202 * S,
+            "tw_side": 0.265 * S,
         },
     }
 
@@ -2093,10 +2304,26 @@ def segment_player_melds(
             continue
 
         y_bot = int(round(float(np.median(col_bot[valid_cols])))) + ya
-        non_stacked = valid_cols & ((col_bot - col_top) < 0.34 * S)
+        # 拟合副露底边 Huber 直线（斜率限幅 ±0.10），消除斜视角下副露排微倾导致的顶/底边漂移
+        vc_xs = np.where(valid_cols)[0].astype(np.float32)
+        b_slope = 0.0
+        b_inter = float(np.median(col_bot[valid_cols]))
+        if len(vc_xs) >= 12:
+            b_pts = np.stack([vc_xs, col_bot[valid_cols].astype(np.float32)], axis=1).reshape(-1, 1, 2)
+            vx_b, vy_b, x0_b, y0_b = cv2.fitLine(b_pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
+            if abs(float(vx_b)) > 1e-4:
+                b_slope = float(np.clip(float(vy_b) / float(vx_b), -0.10, 0.10))
+                b_inter = float(y0_b) - b_slope * float(x0_b)
+        xs_all = np.arange(rw_seg, dtype=np.float32)
+        base_line = b_slope * xs_all + b_inter
+        h_local = base_line - col_top
+
+        non_stacked = valid_cols & (h_local < 0.34 * S)
         top_ref_pool = col_top[non_stacked] if non_stacked.any() else col_top[valid_cols]
         y_up_top_rel = float(np.percentile(top_ref_pool, 20))
         y_up_top = int(round(y_up_top_rel)) + ya
+        h_ref_pool = h_local[non_stacked] if non_stacked.any() else h_local[valid_cols]
+        h_up_ref = float(np.percentile(h_ref_pool, 80))
 
         # 逐列标注：'S' 加杠上下叠牌、'H' 横置吃碰杠、'U' 直立牌、'.' 空隙
         labels: List[str] = []
@@ -2104,11 +2331,10 @@ def segment_player_melds(
             if not valid_cols[i]:
                 labels.append(".")
                 continue
-            ct = float(col_top[i])
-            ch = float(col_bot[i] - ct)
-            if ct <= y_up_top_rel - 0.08 * S and ch >= 0.34 * S:
+            hl = float(h_local[i])
+            if hl >= max(0.34 * S, h_up_ref + 0.08 * S):
                 labels.append("S")
-            elif ct >= y_up_top_rel + 0.032 * S:
+            elif hl <= h_up_ref - 0.032 * S:
                 labels.append("H")
             else:
                 labels.append("U")
@@ -2157,45 +2383,52 @@ def segment_player_melds(
         # 处理下家/上家斜视角下直立牌 3D 暗色侧壁悬垂遮挡横置牌造成的 H/U 交界偏移
         if len(merged_runs) >= 2 and south_edge in ("left", "right"):
             v_img = cv2.cvtColor(w_img[ya:yb, xa:xb], cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
-            y_ov1 = max(0, int(round(y_up_top_rel)) + 2)
-            y_ov2 = min(yb - ya, y_ov1 + max(8, int(round(0.045 * S))))
-            if y_ov2 > y_ov1 + 2:
-                max_shift = max(8, int(round(0.08 * S)))
-                for idx in range(len(merged_runs) - 1):
-                    l1, a1, b1 = merged_runs[idx]
-                    l2, a2, b2 = merged_runs[idx + 1]
-                    if l1 == "H" and l2 == "U" and abs(a2 - b1) <= 6:
-                        uw = b2 - a2
-                        ref_slice = v_img[y_ov1:y_ov2, rel_start + a2 + max(4, uw // 3):rel_start + b2 - max(2, uw // 8)]
-                        if ref_slice.size == 0:
-                            continue
-                        ref_v = float(np.percentile(ref_slice, 80))
-                        lim = min(max_shift, max(0, uw - min_run))
-                        shift = 0
-                        while shift < lim:
-                            col_v = float(np.percentile(v_img[y_ov1:y_ov2, rel_start + a2 + shift], 80))
-                            if col_v >= ref_v * 0.90:
-                                break
-                            shift += 1
-                        if shift > 0:
-                            merged_runs[idx] = ("H", a1, a2 + shift)
-                            merged_runs[idx + 1] = ("U", a2 + shift, b2)
-                    elif l1 == "U" and l2 == "H" and abs(a2 - b1) <= 6:
-                        uw = b1 - a1
-                        ref_slice = v_img[y_ov1:y_ov2, rel_start + a1 + max(2, uw // 8):rel_start + b1 - max(4, uw // 3)]
-                        if ref_slice.size == 0:
-                            continue
-                        ref_v = float(np.percentile(ref_slice, 80))
-                        lim = min(max_shift, max(0, uw - min_run))
-                        shift = 0
-                        while shift < lim:
-                            col_v = float(np.percentile(v_img[y_ov1:y_ov2, rel_start + b1 - 1 - shift], 80))
-                            if col_v >= ref_v * 0.90:
-                                break
-                            shift += 1
-                        if shift > 0:
-                            merged_runs[idx] = ("U", a1, b1 - shift)
-                            merged_runs[idx + 1] = ("H", b1 - shift, b2)
+            max_shift = max(8, int(round(0.08 * S)))
+            for idx in range(len(merged_runs) - 1):
+                l1, a1, b1 = merged_runs[idx]
+                l2, a2, b2 = merged_runs[idx + 1]
+                if l1 == "H" and l2 == "U" and abs(a2 - b1) <= 6:
+                    u_tops = col_top[a2:b2][valid_cols[a2:b2]]
+                    y_ov1 = max(0, int(round(float(np.median(u_tops)) if u_tops.size else y_up_top_rel)) + 2)
+                    y_ov2 = min(yb - ya, y_ov1 + max(8, int(round(0.045 * S))))
+                    if y_ov2 <= y_ov1 + 2:
+                        continue
+                    uw = b2 - a2
+                    ref_slice = v_img[y_ov1:y_ov2, rel_start + a2 + max(4, uw // 3):rel_start + b2 - max(2, uw // 8)]
+                    if ref_slice.size == 0:
+                        continue
+                    ref_v = float(np.percentile(ref_slice, 80))
+                    lim = min(max_shift, max(0, uw - min_run))
+                    shift = 0
+                    while shift < lim:
+                        col_v = float(np.percentile(v_img[y_ov1:y_ov2, rel_start + a2 + shift], 80))
+                        if col_v >= ref_v * 0.90:
+                            break
+                        shift += 1
+                    if shift > 0:
+                        merged_runs[idx] = ("H", a1, a2 + shift)
+                        merged_runs[idx + 1] = ("U", a2 + shift, b2)
+                elif l1 == "U" and l2 == "H" and abs(a2 - b1) <= 6:
+                    u_tops = col_top[a1:b1][valid_cols[a1:b1]]
+                    y_ov1 = max(0, int(round(float(np.median(u_tops)) if u_tops.size else y_up_top_rel)) + 2)
+                    y_ov2 = min(yb - ya, y_ov1 + max(8, int(round(0.045 * S))))
+                    if y_ov2 <= y_ov1 + 2:
+                        continue
+                    uw = b1 - a1
+                    ref_slice = v_img[y_ov1:y_ov2, rel_start + a1 + max(2, uw // 8):rel_start + b1 - max(4, uw // 3)]
+                    if ref_slice.size == 0:
+                        continue
+                    ref_v = float(np.percentile(ref_slice, 80))
+                    lim = min(max_shift, max(0, uw - min_run))
+                    shift = 0
+                    while shift < lim:
+                        col_v = float(np.percentile(v_img[y_ov1:y_ov2, rel_start + b1 - 1 - shift], 80))
+                        if col_v >= ref_v * 0.90:
+                            break
+                        shift += 1
+                    if shift > 0:
+                        merged_runs[idx] = ("U", a1, b1 - shift)
+                        merged_runs[idx + 1] = ("H", b1 - shift, b2)
 
         # 预先计算垂直拼缝信号（与 segment_discard_rivers 一致）
         roi_gray = cv2.cvtColor(w_img[ya:yb, xa:xb], cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -2227,8 +2460,14 @@ def segment_player_melds(
             if lbl == "U":
                 sub_ivs = _split_river_upright_span(run_x1, run_x2, tw_up, seam_sig, x_origin_abs)
                 for tx1, tx2, _ in sub_ivs:
-                    ty1 = max(ya, y_up_top)
-                    ty2 = min(yb, y_bot)
+                    ca = max(0, tx1 - x_origin_abs + 2)
+                    cb = min(rw_seg, tx2 - x_origin_abs - 2)
+                    if cb <= ca:
+                        ca, cb = max(0, tx1 - x_origin_abs), min(rw_seg, tx2 - x_origin_abs)
+                    tops_sub = col_top[ca:cb][valid_cols[ca:cb]]
+                    bots_sub = col_bot[ca:cb][valid_cols[ca:cb]]
+                    ty1 = max(ya, ya + int(round(float(np.median(tops_sub))))) if tops_sub.size else max(ya, y_up_top)
+                    ty2 = min(yb, ya + int(round(float(np.median(bots_sub))))) if bots_sub.size else min(yb, y_bot)
                     if ty2 - ty1 < 12 or tx2 - tx1 < 10:
                         continue
                     # 判定是否暗杠牌背
@@ -2278,8 +2517,9 @@ def segment_player_melds(
                     if cb <= ca:
                         ca, cb = max(0, tx1 - x_origin_abs), min(rw_seg, tx2 - x_origin_abs)
                     tops_sub = col_top[ca:cb][valid_cols[ca:cb]]
+                    bots_sub = col_bot[ca:cb][valid_cols[ca:cb]]
                     ty1 = max(ya, ya + int(round(float(np.median(tops_sub))))) if tops_sub.size else max(ya, y_up_top)
-                    ty2 = min(yb, y_bot)
+                    ty2 = min(yb, ya + int(round(float(np.median(bots_sub))))) if bots_sub.size else min(yb, y_bot)
                     if ty2 - ty1 < 12 or tx2 - tx1 < 10:
                         continue
                     clean_crop, _ = _trim_discard_tile_face(w_img[ty1:ty2, tx1:tx2], south_edge=south_edge)
@@ -2309,8 +2549,9 @@ def segment_player_melds(
                     if cb <= ca:
                         ca, cb = max(0, tx1 - x_origin_abs), min(rw_seg, tx2 - x_origin_abs)
                     tops_sub = col_top[ca:cb][valid_cols[ca:cb]]
+                    bots_sub = col_bot[ca:cb][valid_cols[ca:cb]]
                     ty_top_s = max(ya, ya + int(round(float(np.percentile(tops_sub, 20))))) if tops_sub.size else ya
-                    ty_bot_s = min(yb, y_bot)
+                    ty_bot_s = min(yb, ya + int(round(float(np.median(bots_sub))))) if bots_sub.size else min(yb, y_bot)
                     if ty_bot_s - ty_top_s < 24 or tx2 - tx1 < 10:
                         continue
                     mid_nom = int(round(0.5 * (ty_top_s + ty_bot_s)))
@@ -2658,14 +2899,15 @@ class RiichiTileClassifier:
         if len(bands) == 2:
             bot_band = crop[bands[1][0]:bands[1][1], :]
             bot_center = float(bot_band[:, int(0.42 * gw):int(0.58 * gw)].mean())
+            bot_low_center = float(bot_band[int(0.40 * bot_band.shape[0]):, int(0.40 * gw):int(0.60 * gw)].mean())
             bot_ar = float(bands[1][1] - bands[1][0]) / float(max(gw, 1))
             gap_ratio = float(bands[1][0] - bands[0][1]) / float(max(gh, 1))
             top_h_ratio = float(bands[0][1] - bands[0][0]) / float(max(gh, 1))
-            if bot_center > 0.18 and bot_ar < 0.36 and gap_ratio >= 0.16:
+            if bot_center > 0.18 and bot_low_center > 0.15 and bot_ar < 0.36 and gap_ratio >= 0.16:
                 return "2m", 0.96
-            if bot_center > 0.18 and gap_ratio < 0.16 and top_h_ratio >= 0.38:
+            if bot_center > 0.38 and bot_low_center > 0.20 and bot_ar < 0.32 and gap_ratio < 0.16 and top_h_ratio >= 0.38:
                 return "3m", 0.92
-            if bot_center < 0.08:
+            if bot_center < 0.08 or (bot_low_center < 0.12 and bot_ar >= 0.25):
                 return "6m", 0.95
 
         # 2. 多字体模板匹配 + 结构拓扑先验打分
@@ -2697,6 +2939,12 @@ class RiichiTileClassifier:
         row_max = float(crop[int(0.20 * gh):int(0.55 * gh), :].mean(axis=1).max())
         if holes >= 2 and left_wall > 0.24 and right_wall > 0.24 and mid_band < 0.72 and top_w_ratio > 0.45 and bot_tip_center >= 0.10:
             bonuses["四"] += 0.18
+        elif holes == 0:
+            bonuses["四"] -= 0.10
+        top_right_corner = float(crop[:max(2, int(0.45 * gh)), min(gw - 1, int(0.72 * gw)):].mean())
+        bot_right_hook = float(crop[int(0.55 * gh):, min(gw - 1, int(0.68 * gw)):].mean())
+        if holes == 0 and top_right_corner < 0.10 and bot_right_hook > 0.20 and bot_half_center > 0.15:
+            bonuses["九"] += 0.12
         if holes >= 1 and bot_bar > 0.32 and (left_wall < 0.22 or mid_band >= 0.74):
             bonuses["五"] += 0.12
         if bot_half_center < 0.05 and len(bands) >= 1 and top_w_ratio > 0.58:
@@ -2857,7 +3105,7 @@ class RiichiTileClassifier:
         mask: np.ndarray,
         color_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """剥离低分辨率舍牌外围残留的紧贴边界窄条拼缝/立体暗边噪点（保留贴边彩色花纹主体）"""
+        """剥离低分辨率舍牌外围残留的紧贴边界窄条拼缝/3D牌背绿边噪点（保留贴边真实花纹与居中横画）"""
         h, w = mask.shape
         n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
         out = mask.copy()
@@ -2865,17 +3113,22 @@ class RiichiTileClassifier:
             x, y, bw, bh, area = stats[lbl]
             x2, y2 = x + bw, y + bh
             comp_mask = labels == lbl
-            if color_mask is not None and area > 0:
-                chroma_ratio = float(color_mask[comp_mask].mean())
-                if chroma_ratio >= 0.25 and (
-                    ((x <= 3 or x2 >= w - 3) and bw >= int(0.10 * w))
-                    or ((y <= 3 or y2 >= h - 3) and bh >= int(0.08 * h))
-                ):
-                    continue
-            if (x <= 3 and bw <= int(0.28 * w)) or (x2 >= w - 3 and bw <= int(0.28 * w)):
+            # 1) 紧贴上下底边且贯穿整张牌宽的细长条（含 3D 绿底牌身厚度边）必为边框伪影，优先剔除
+            if (y <= 2 or y2 >= h - 2) and bh <= int(0.14 * h) and bw >= int(0.75 * w) and (x <= 3 or x2 >= w - 3):
                 out[comp_mask] = False
-            elif (y <= 3 and bh <= int(0.20 * h)) or (y2 >= h - 3 and bh <= int(0.20 * h)):
-                out[comp_mask] = False
+                continue
+            # 2) 紧贴左右侧边的竖条暗缝/3D侧壁立面（整高细条或极细高长宽比竖线，非圆饼或字形笔画）
+            if (x <= 2 or x2 >= w - 2) and (
+                (bw <= int(0.18 * w) and bh >= int(0.75 * h))
+                or (bw <= int(0.08 * w) and (float(bh) / float(max(bw, 1)) >= 3.5))
+            ):
+                if color_mask is None or area == 0 or float(color_mask[comp_mask].mean()) < 0.25:
+                    out[comp_mask] = False
+                continue
+            # 3) 紧贴上下角边缘的极薄横条暗影（保留居中厚横画如 一/二 的顶横）
+            if (y <= 2 or y2 >= h - 2) and bh <= int(0.09 * h) and (x <= 4 or x2 >= w - 4):
+                if color_mask is None or area == 0 or float(color_mask[comp_mask].mean()) < 0.25:
+                    out[comp_mask] = False
         return out
 
     def classify_tile(
@@ -2919,7 +3172,24 @@ class RiichiTileClassifier:
         Hc, Sc, Vc = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
         absorb = 245.0 - np.minimum(np.minimum(R_ch, G_ch), B_ch).astype(np.float32)
-        is_ink = (absorb > 48.0) | ((Sc > 65) & (Vc < 228))
+
+        # 检测宝牌动态特效产生的平坦中性灰斜向暗带：与真实深黑字迹/圆饼（陡峭梯度或极低亮度）区分，
+        # 仅在确实存在大面积平坦中灰暗带时自适应抬高中性灰墨迹阈值，消除暗带误识别为黑墨
+        gray_wb = cv2.cvtColor(wb_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        gx_wb = cv2.Sobel(gray_wb, cv2.CV_32F, 1, 0, ksize=3)
+        gy_wb = cv2.Sobel(gray_wb, cv2.CV_32F, 0, 1, ksize=3)
+        grad_wb = np.hypot(gx_wb, gy_wb)
+        flat_gray = (absorb > 48.0) & (absorb < 118.0) & (Sc <= 26) & (grad_wb < 42.0)
+        flat_core = cv2.erode((flat_gray.astype(np.uint8)) * 255, np.ones((5, 5), dtype=np.uint8)) > 0
+        if float(flat_core.mean()) >= 0.035:
+            dark_abs_thresh = min(132.0, max(108.0, float(np.percentile(absorb[flat_core], 95)) + 16.0))
+            is_ink = (
+                (absorb > dark_abs_thresh)
+                | ((Sc > 38) & (absorb > 48.0))
+                | ((Sc > 65) & (Vc < 228))
+            )
+        else:
+            is_ink = (absorb > 48.0) | ((Sc > 65) & (Vc < 228))
         is_ink = cv2.morphologyEx(is_ink.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((2, 2), dtype=np.uint8)) > 0
         if is_small:
             chroma_rg = (
@@ -2956,11 +3226,17 @@ class RiichiTileClassifier:
             )
         dark_raw = is_ink & (~red) & (~gold) & (~green)
 
-        # 膨胀红绿区域，剥离红/绿图案外围的抗锯齿/深色描边，得到真正独立的黑/深藏青笔迹
-        halo_k = 11 if is_small else 5
+        # 膨胀红绿区域，剥离红/绿图案外围的抗锯齿/深色描边，得到真正独立的黑/深藏青笔迹；
+        # 低分辨率下采用双层光晕保护强黑字迹，避免紧邻红“萬”的 二/六 下笔画被吞没
         rg_u8 = ((red | green | gold).astype(np.uint8)) * 255
-        halo = cv2.dilate(rg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (halo_k, halo_k))) > 0
-        pure_dark = dark_raw & (~halo)
+        if is_small:
+            halo_tight = cv2.dilate(rg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+            halo_wide = cv2.dilate(rg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+            strong_black = (absorb >= 105.0) & (Sc <= 36)
+            pure_dark = dark_raw & (~halo_tight) & (strong_black | (~halo_wide))
+        else:
+            halo = cv2.dilate(rg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+            pure_dark = dark_raw & (~halo)
         cool = pure_dark | green
 
         tot = float(max(int(is_ink.sum()), 1))
@@ -3023,10 +3299,20 @@ class RiichiTileClassifier:
                     if top_rel_span < 0.48 and bot_rel_span < 0.36:
                         return "7z", 0.97
 
-            # 赤五万 vs 赤五筒 / 赤五索：赤五万在上下中轴 (x≈0.5, y≈0.22 & 0.78) 有浓密汉字笔迹；赤五筒/赤五索上下中间为空白
+            # 赤五万 vs 赤五筒 / 赤五索：
+            # 赤五筒/赤五索为上下高度对称的五点/五条结构（正中存在第 5 枚圆饼/竹条，sym_ud 高且无中线断层）；
+            # 赤五万为上“伍”下“萬”（上下不对称且中部存在水平断层），兼顾高光局部冲淡下半部“萬”的情况
+            sym_ud_r = self._sym_iou(red, axis=0)
+            mid_y_r = self._center_valley_y(red, half_win=10)
+            center_r = float(red[int(0.38 * H):int(0.62 * H), int(0.34 * W):int(0.66 * W)].mean())
+            is_five_pattern = (sym_ud_r >= 0.60 and mid_y_r >= 0.10 and center_r >= 0.40)
+
             top_center_red = float(red[int(0.10 * H):int(0.34 * H), int(0.43 * W):int(0.57 * W)].mean())
             bot_center_red = float(red[int(0.64 * H):int(0.90 * H), int(0.43 * W):int(0.57 * W)].mean())
-            if top_center_red > 0.10 and bot_center_red > 0.12:
+            if (not is_five_pattern) and (
+                (top_center_red > 0.10 and bot_center_red > 0.12)
+                or (sym_ud_r < 0.52 and mid_y_r < 0.06)
+            ):
                 return "0m", 0.96
 
             if self._is_stick_vs_circle(red):
@@ -3068,14 +3354,21 @@ class RiichiTileClassifier:
             if mid_y > 0.09 or (sym_ud < 0.56 and sym_lr < 0.62):
                 return "6z", 0.96
 
-            # 6s vs 8s：6s为三列竖直竹条，列间 [0.33..0.41] 与 [0.59..0.67] 有两条纵向空白走廊；8s由斜向M/W竹条桥接无空谷
-            px = green.mean(axis=0)
-            val_l = float(px[int(0.32 * W):int(0.41 * W)].min())
-            val_r = float(px[int(0.59 * W):int(0.68 * W)].min())
-            center_col = float(px[int(0.45 * W):int(0.55 * W)].max())
-            outer_col = max(float(px[int(0.14 * W):int(0.30 * W)].max()), 1e-4)
+            # 6s vs 8s：相对绿墨自身水平包围盒 [gx1, gx2] 搜索三列竹条间两条纵向空白走廊，消除几像素横向偏移影响
+            gx1 = int(xs.min()) if len(xs) else 0
+            gx2 = int(xs.max()) + 1 if len(xs) else W
+            gw_g = max(3, gx2 - gx1)
+            px_rel = green[:, gx1:gx2].mean(axis=0)
+            val_l = float(px_rel[int(0.22 * gw_g):max(int(0.22 * gw_g) + 1, int(0.42 * gw_g))].min())
+            val_r = float(px_rel[int(0.58 * gw_g):max(int(0.58 * gw_g) + 1, int(0.78 * gw_g))].min())
+            center_col = float(px_rel[int(0.42 * gw_g):max(int(0.42 * gw_g) + 1, int(0.58 * gw_g))].max())
+            outer_col = max(
+                float(px_rel[:max(1, int(0.26 * gw_g))].max()),
+                float(px_rel[min(gw_g - 1, int(0.74 * gw_g)):].max()),
+                1e-4,
+            )
 
-            if val_l < 0.035 and val_r < 0.035 and center_col > 0.65 * outer_col:
+            if val_l < 0.05 and val_r < 0.05 and center_col > 0.65 * outer_col:
                 return "6s", 0.96
             return "8s", 0.95
 
@@ -3091,23 +3384,40 @@ class RiichiTileClassifier:
             sym_lr = self._sym_iou(cool, axis=1)
             sym_ud = self._sym_iou(cool, axis=0)
 
-            # 4p：2x2 四角圆饼，纵横十字中心走廊皆空且中段无圆饼
-            mid_band_cool = float(cool[int(0.38 * H):int(0.62 * H), :].mean())
-            if mid_y < 0.030 and mid_x < 0.030 and x_span > 0.45 and mid_band_cool < 0.04:
+            tight_mid_y = 1.0
+            top_wh = 1.0
+            if len(ys) >= 6:
+                ty1_c, ty2_c = int(ys.min()), int(ys.max()) + 1
+                tx1_c, tx2_c = int(xs.min()), int(xs.max()) + 1
+                tight_c = cool[ty1_c:ty2_c, tx1_c:tx2_c]
+                th_t, tw_t = tight_c.shape
+                tight_mid_y = float(tight_c[int(0.42 * th_t):max(int(0.42 * th_t) + 1, int(0.58 * th_t)), :].mean())
+                top_half = tight_c[:max(2, th_t // 2), :]
+                thy, thx = np.where(top_half)
+                if len(thy) >= 4:
+                    top_wh = float(thx.max() - thx.min() + 1) / float(max(1, thy.max() - thy.min() + 1))
+
+            # 4p：2x2 四角圆饼，水平中带明显留白，双列宽度大（上/下半部宽矮 top_wh >= 1.50，区别于单列 2p 与四排 8p）
+            if mid_y < 0.035 and tight_mid_y < 0.08 and (
+                (mid_x < 0.06 and x_span > 0.45)
+                or (x_span >= 0.80 and top_wh >= 1.50)
+            ):
                 return "4p", 0.97
 
-            # 2p：上下两枚居中圆饼，水平中带留白，纵向中轴线有浓密墨迹
-            if mid_y < 0.030 and mid_x >= 0.06:
+            # 2p：上下两枚居中圆饼，水平中带留白，纵向中轴线有浓密墨迹，且单列居中 (top_wh < 1.50)
+            if mid_y < 0.035 and mid_x >= 0.06 and top_wh < 1.50:
                 return "2p", 0.97
 
-            # 8p：左右两列各4枚圆饼，纵向中轴走廊空或高度对称，且上下高度跨度大（区别于“北”等风字牌）
+            # 8p：左右两列各4枚圆饼，纵向跨度大且上下半部均含两排圆饼 (top_wh < 1.50)，排除宽扁的“西”(3z)与“北”(4z)
             side_col_max = max(
                 float(cool.mean(axis=0)[int(0.14 * W):int(0.40 * W)].max()),
                 float(cool.mean(axis=0)[int(0.60 * W):int(0.86 * W)].max()),
                 1e-4,
             )
-            if y_span > 0.66 and sym_lr > 0.65 and sym_ud > 0.62 and (
-                mid_x < 0.030 or (sym_lr > 0.76 and sym_ud > 0.62) or (sym_lr > 0.70 and sym_ud > 0.70 and mid_x < 0.55 * side_col_max)
+            if y_span > 0.74 and top_wh < 1.50 and sym_lr > 0.65 and sym_ud > 0.62 and (
+                mid_x < 0.030
+                or (sym_lr > 0.76 and sym_ud > 0.62 and x_span <= 0.85)
+                or (sym_lr > 0.70 and sym_ud > 0.70 and mid_x < 0.55 * side_col_max)
             ):
                 return "8p", 0.97
 
@@ -3143,9 +3453,15 @@ class RiichiTileClassifier:
 
             red_ys_d1 = np.where(red)[0]
             top_cut = min(int(0.60 * H), max(int(0.46 * H), int(red_ys_d1.min()))) if len(red_ys_d1) else int(0.50 * H)
-            top_numeral_mask = pure_dark[:top_cut, :]
+            top_numeral_mask = pure_dark[:top_cut, :].copy()
             if int(top_numeral_mask.sum()) < 12:
-                top_numeral_mask = cool[:top_cut, :]
+                top_numeral_mask = cool[:top_cut, :].copy()
+            # 剔除万子上半部紧贴左右边缘的极细竖直倒角暗影（防止 一万 外框被拉伸成 六/八）
+            n_tn, lbl_tn, st_tn, _ = cv2.connectedComponentsWithStats(top_numeral_mask.astype(np.uint8), connectivity=8)
+            for tl in range(1, n_tn):
+                tx_n, ty_n, tw_n, th_n, _ = st_tn[tl]
+                if (tx_n <= 2 or (tx_n + tw_n) >= (W - 2)) and tw_n <= 8 and th_n >= max(12, int(2.5 * tw_n)):
+                    top_numeral_mask[lbl_tn == tl] = False
             return self._classify_manzu_numeral(top_numeral_mask)
 
         # D2. 上红下绿：七索 (7s，顶部居中1根红竹 + 下方6根绿竹)
@@ -3194,8 +3510,12 @@ class RiichiTileClassifier:
         tr = float(cool[:int(0.38 * H), int(0.62 * W):].mean())
         bl = float(cool[int(0.62 * H):, :int(0.38 * W)].mean())
         br = float(cool[int(0.62 * H):, int(0.62 * W):].mean())
-        cool_mid_x = self._center_valley_x(cool, half_win=7)
-        cool_mid_y = self._center_valley_y(cool, half_win=8)
+        # 剔除中心红圆饼自带的深色外环描边后再测冷色十字中轴走廊，消除 5p 中心红饼黑边造成的误拦截
+        red_ring = cv2.dilate((red.astype(np.uint8)) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 0
+        cool_outer = cool & (~red_ring)
+        cool_mid_x = self._center_valley_x(cool_outer, half_win=7)
+        cool_mid_y = self._center_valley_y(cool_outer, half_win=8)
+        red_mid_col_wide = float(red[:, int(0.25 * W):int(0.75 * W)].sum()) / red_tot
 
         # 四角全有冷色元素、且冷色不在十字中轴出现（中心留给独立红五元素）：5p 或 5s
         if (
@@ -3204,10 +3524,10 @@ class RiichiTileClassifier:
                 (cool_mid_x < 0.075 and cool_mid_y < 0.075)
                 or (min(tl, tr, bl, br) > 0.18 and cool_mid_y < 0.03 and cool_mid_x < 0.18)
             )
-            and red_mid_col_share > 0.55
+            and (red_mid_col_share > 0.55 or (red_mid_col_wide > 0.85 and min(tl, tr, bl, br) > 0.18))
             and red_mid_row_share > 0.42
         ):
-            if (g_frac > 0.42 and d_frac < 0.12) or self._is_stick_vs_circle(cool):
+            if (g_frac > 0.42 and d_frac < 0.12) or (g_frac >= 0.12 and self._is_stick_vs_circle(cool)):
                 return "5s", 0.96
             return "5p", 0.96
 

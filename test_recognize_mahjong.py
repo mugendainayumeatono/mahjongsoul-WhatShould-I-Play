@@ -31,6 +31,31 @@ DEBUG_OUTPUT_DIR = REPO_DIR / "debug_output"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
+    "上家副漏.png": {
+        "hand_codes": ["3m", "2p", "2p", "3p", "4p", "6p", "6p", "7p", "2s", "3s"],
+        "hand_mpsz": "3m2234667p23s",
+        "drawn_code": None,
+        "split_mpsz": None,
+        "rivers": {
+            "self": ["9p", "5z", "1m", "6s", "1m"],
+            "right": ["2z", "1m", "9s", "7s", "9m", "7z", "1s"],
+            "across": ["1s", "9m", "5z", "8s", "8s"],
+            "left": ["2m", "4s", "2z", "4m"],
+        },
+        "rivers_mpsz": {
+            "self": "9p5z1m6s1m",
+            "right": "2z1m97s9m7z1s",
+            "across": "1s9m5z88s",
+            "left": "2m4s2z4m",
+        },
+        "melds": {
+            "self": [("chi", "234m", "2m")],
+            "right": [("pon", "666m", "6m")],
+            "across": [],
+            "left": [("minkan", "7777m", "7m")],
+        },
+        "table_visible_mpsz": "11122344666777799m9p11467889s22557z",
+    },
     "下家&对家副露.png": {
         "hand_codes": ["3m", "4m", "0m", "6m", "7m", "8m", "1p", "1p", "2p", "2p", "7p", "9p", "2s", "6m"],
         "hand_mpsz": "3406678m112279p2s",
@@ -38,15 +63,15 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
         "split_mpsz": "340678m112279p2s + 6m",
         "rivers": {
             "self": ["2z", "5z", "7z", "2z", "1z", "2z"],
-            "right": ["2p", "9m", "2z", "1z", "2p", "7p", "6m"],
+            "right": ["2p", "9m", "2z", "1z", "4p", "7p", "6m"],
             "across": ["9s", "4z", "7z", "9m", "8p", "1m", "3m", "8m", "2s"],
-            "left": ["8s", "3z", "1z", "2m", "0m", "3s", "1s", "7p"],
+            "left": ["8s", "3z", "1z", "2m", "0p", "3s", "1s", "7p"],
         },
         "rivers_mpsz": {
             "self": "257212z",
-            "right": "2p9m21z27p6m",
+            "right": "2p9m21z47p6m",
             "across": "9s47z9m8p138m2s",
-            "left": "8s31z20m31s7p",
+            "left": "8s31z2m0p31s7p",
         },
         "melds": {
             "self": [],
@@ -54,13 +79,90 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
             "across": [("chi", "567p", "7p"), ("pon", "888s", "8s")],
             "left": [],
         },
-        "table_visible_mpsz": "12306899m22567778p12388889999s111222234577z",
+        "table_visible_mpsz": "1236899m240567778p12388889999s111222234577z",
+    },
+    "下家立直.png": {
+        "hand_codes": ["2p", "4p", "1s", "2s", "3s", "5s", "6s", "6s", "8s", "9s", "3z", "6z", "6z"],
+        "hand_mpsz": "24p12356689s366z",
+        "drawn_code": None,
+        "split_mpsz": None,
+        "rivers": {
+            "self": ["9p", "2z", "8m", "9m", "3m", "5z", "4m", "5z", "7m", "1z", "4z", "8p"],
+            "right": ["2s", "7z", "1m", "5p", "1m", "6z", "5z", "1m", "1s", "4s", "8s"],
+            "across": ["7z", "9s", "1z", "7z", "9m", "9m", "1p", "4z", "8m", "3m", "6m", "3z"],
+            "left": ["2z", "7z", "1m", "3z", "5p", "6z", "3z", "5p", "4z", "5z", "5m", "9m"],
+        },
+        "rivers_mpsz": {
+            "self": "9p2z893m5z4m5z7m14z8p",
+            "right": "2s7z1m5p1m65z1m148s",
+            "across": "7z9s17z99m1p4z836m3z",
+            "left": "27z1m3z5p63z5p45z59m",
+        },
+        "riichi_indices": {"self": [], "right": [3], "across": [], "left": []},
+        "melds": {
+            "self": [],
+            "right": [],
+            "across": [("chi", "067m", "7m")],
+            "left": [("pon", "111p", "1p")],
+        },
+        "table_visible_mpsz": "1111334056677889999m111155589p12489s11223334445555667777z",
+    },
+    "对家立直.png": {
+        "hand_codes": ["4m", "5m", "6m", "7m", "8m", "8p", "8p", "2s", "3s", "4s"],
+        "hand_mpsz": "45678m88p234s",
+        "drawn_code": None,
+        "split_mpsz": None,
+        "rivers": {
+            "self": ["1s", "1z", "1m", "2z", "2m", "7p", "2p", "6z", "4z", "6s", "3p", "6p"],
+            "right": ["4z", "5s", "8m", "9s", "7z", "3z", "6m", "2m", "8s", "9m", "7p"],
+            "across": ["3z", "7z", "6z", "3m", "3m", "1p", "9s", "6m", "1p", "6p", "8s"],
+            "left": ["1z", "7z", "8m", "8p", "2z", "9p", "1m", "1s", "3s", "2p"],
+        },
+        "rivers_mpsz": {
+            "self": "1s1z1m2z2m72p64z6s36p",
+            "right": "4z5s8m9s73z62m8s9m7p",
+            "across": "376z33m1p9s6m16p8s",
+            "left": "17z8m8p2z9p1m13s2p",
+        },
+        "riichi_indices": {"self": [], "right": [], "across": [9], "left": []},
+        "melds": {
+            "self": [("pon", "555z", "5z")],
+            "right": [],
+            "across": [],
+            "left": [],
+        },
+        "table_visible_mpsz": "11223366889m11223667789p113568899s1122334455566777z",
+    },
+    "对手牌5P的识别.png": {
+        "hand_codes": ["3m", "4m", "0m", "6m", "1p", "2p", "5p", "4s", "5s", "6s", "9s", "9s", "1z"],
+        "hand_mpsz": "3406m125p45699s1z",
+        "drawn_code": None,
+        "split_mpsz": None,
+        "rivers": {
+            "self": ["9m", "5z"],
+            "right": ["8m", "6s", "7m"],
+            "across": ["3z", "5z", "2z"],
+            "left": ["2z", "1z"],
+        },
+        "rivers_mpsz": {
+            "self": "9m5z",
+            "right": "8m6s7m",
+            "across": "352z",
+            "left": "21z",
+        },
+        "melds": {
+            "self": [],
+            "right": [],
+            "across": [],
+            "left": [],
+        },
+        "table_visible_mpsz": "789m6s122355z",
     },
     "自家副露_明杆.png": {
-        "hand_codes": ["3m", "9m", "9m", "3p", "3p", "9p", "2s", "8s", "1z", "4z", "8m"],
-        "hand_mpsz": "3899m339p28s14z",
+        "hand_codes": ["3m", "9m", "9m", "3p", "3p", "9p", "2s", "6s", "1z", "4z", "8m"],
+        "hand_mpsz": "3899m339p26s14z",
         "drawn_code": "8m",
-        "split_mpsz": "399m339p28s14z + 8m",
+        "split_mpsz": "399m339p26s14z + 8m",
         "rivers": {
             "self": ["2z"],
             "right": ["9s"],
@@ -164,18 +266,26 @@ class TestMahjongRecognition(unittest.TestCase):
 
             self.assertEqual([t.code for t in res.tiles], exp["hand_codes"], img_path.name)
             self.assertEqual(res.mpsz_compact, exp["hand_mpsz"], img_path.name)
-            self.assertIsNotNone(res.drawn_tile, img_path.name)
-            assert res.drawn_tile is not None
-            self.assertEqual(res.drawn_tile.code, exp["drawn_code"], img_path.name)
-            self.assertEqual(res.mpsz_split_drawn, exp["split_mpsz"], img_path.name)
+            if exp["drawn_code"] is not None:
+                self.assertIsNotNone(res.drawn_tile, img_path.name)
+                assert res.drawn_tile is not None
+                self.assertEqual(res.drawn_tile.code, exp["drawn_code"], img_path.name)
+                self.assertEqual(res.mpsz_split_drawn, exp["split_mpsz"], img_path.name)
+            else:
+                self.assertIsNone(res.drawn_tile, img_path.name)
+                self.assertIsNone(res.mpsz_split_drawn, img_path.name)
 
             exp_rivers = exp["rivers"]
             exp_mpsz = exp["rivers_mpsz"]
             exp_melds = exp["melds"]
+            exp_riichi = exp.get("riichi_indices")
             for seat in rm.RIVER_SEAT_ORDER:
                 river = res.rivers[seat]
                 self.assertEqual([t.code for t in river.tiles], exp_rivers[seat], f"{img_path.name}:{seat}")
                 self.assertEqual(river.mpsz_ordered, exp_mpsz[seat], f"{img_path.name}:{seat} mpsz")
+                if exp_riichi is not None:
+                    got_riichi = [i for i, t in enumerate(river.tiles) if t.is_riichi]
+                    self.assertEqual(got_riichi, exp_riichi[seat], f"{img_path.name}:{seat} riichi")
                 got_melds = [
                     (m.meld_type, m.mpsz, m.called_tile)
                     for m in res.melds[seat].melds
@@ -185,6 +295,21 @@ class TestMahjongRecognition(unittest.TestCase):
                 rm.format_table_visible_mpsz(res),
                 exp["table_visible_mpsz"],
                 f"{img_path.name} table visible mpsz",
+            )
+
+            # 校验与 test_data/<stem>_result.txt 人工核验真值逐行一致（第 1 行来源路径忽略盘符大小写，第 2~15 行逐字符精确一致）
+            gt_txt_path = TEST_DATA_DIR / f"{img_path.stem}_result.txt"
+            self.assertTrue(gt_txt_path.exists(), f"Missing ground-truth file {gt_txt_path.name}")
+            gt_lines = gt_txt_path.read_text(encoding="utf-8").splitlines()
+            report_lines = rm.format_recognition_report(
+                res, f"本地图像文件 ({img_path.resolve()})"
+            ).splitlines()
+            self.assertGreaterEqual(len(report_lines), len(gt_lines), img_path.name)
+            self.assertEqual(report_lines[0].lower(), gt_lines[0].lower(), f"{img_path.name} L1")
+            self.assertEqual(
+                report_lines[1:len(gt_lines)],
+                gt_lines[1:],
+                f"{img_path.name} report mismatch vs {gt_txt_path.name}",
             )
 
             if img_path.name == "下家&对家副露.png":
@@ -765,34 +890,28 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_mg.melds["self"].melds], [("kakan", "3333z", "3z")])
         self.assertTrue(any(t.is_kakan_added for t in res_mg.melds["self"].melds[0].tiles))
 
-        # 2) Synthetic left-seat meld projected via table-center 180-deg symmetry in orthographic space
-        compass = rm.detect_table_compass(self.chipeng_stage)
-        self.assertIsNotNone(compass)
-        S, C, CANVAS = 360.0, 1200.0, 2400
-        dst_sq = np.array(
-            [[C - S * 0.5, C - S * 0.5], [C + S * 0.5, C - S * 0.5],
-             [C + S * 0.5, C + S * 0.5], [C - S * 0.5, C + S * 0.5]],
-            dtype=np.float32,
+        # 2) Real left-seat & multi-seat melds on 上家副漏.png and 下家立直.png
+        res_sj = rm.analyze_mahjong_image(
+            _read_bgr(TEST_DATA_DIR / "上家副漏.png"),
+            classifier=self.clf,
+            recognize_hand=False,
+            recognize_rivers=False,
         )
-        H_mat = cv2.getPerspectiveTransform(compass, dst_sq)
-        H_inv = np.linalg.inv(H_mat)
-        warped = cv2.warpPerspective(self.chipeng_stage, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_CUBIC)
-        warped_180 = cv2.rotate(warped, cv2.ROTATE_180)
-        # Left meld zone corresponds to right's [y in C-2.15*S..C-1.25*S, x in C+1.65*S..C+2.38*S] rotated 180 deg
-        lx1, lx2 = int(round(C - 2.38 * S)), int(round(C - 1.65 * S))
-        ly1, ly2 = int(round(C + 1.25 * S)), int(round(C + 2.15 * S))
-        mask_l = np.zeros((CANVAS, CANVAS), dtype=np.uint8)
-        mask_l[ly1:ly2, lx1:lx2] = 255
-        sh, sw = self.chipeng_stage.shape[:2]
-        reproj = cv2.warpPerspective(warped_180, H_inv, (sw, sh), flags=cv2.INTER_CUBIC)
-        reproj_mask = cv2.warpPerspective(mask_l, H_inv, (sw, sh), flags=cv2.INTER_NEAREST) > 0
-        syn_left = self.chipeng_stage.copy()
-        syn_left[reproj_mask] = reproj[reproj_mask]
-        res_left = rm.analyze_mahjong_image(syn_left, classifier=self.clf, recognize_hand=False, recognize_rivers=False)
-        self.assertEqual(
-            [(m.meld_type, m.mpsz, m.called_tile) for m in res_left.melds["left"].melds],
-            [("pon", "999s", "9s")],
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_sj.melds["self"].melds], [("chi", "234m", "2m")])
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_sj.melds["right"].melds], [("pon", "666m", "6m")])
+        self.assertEqual(res_sj.melds["across"].melds, [])
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_sj.melds["left"].melds], [("minkan", "7777m", "7m")])
+
+        res_rr = rm.analyze_mahjong_image(
+            _read_bgr(TEST_DATA_DIR / "下家立直.png"),
+            classifier=self.clf,
+            recognize_hand=False,
+            recognize_rivers=False,
         )
+        self.assertEqual(res_rr.melds["self"].melds, [])
+        self.assertEqual(res_rr.melds["right"].melds, [])
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_rr.melds["across"].melds], [("chi", "067m", "7m")])
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_rr.melds["left"].melds], [("pon", "111p", "1p")])
 
         # 3) Unit test _group_meld_slots for all 5 meld types (chi/pon/minkan/kakan/ankan) & multi-meld DP
         def _mt(code: str, called: bool = False, added: bool = False, back: bool = False) -> rm.MeldTile:
@@ -1017,9 +1136,9 @@ class TestMahjongRecognition(unittest.TestCase):
         for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
             self.assertNotIn(removed, out_default)
         self.assertIn("自家(下) (6 张): 257212z", out_default)
-        self.assertIn("下家(右) (7 张): 2p9m21z27p6m", out_default)
+        self.assertIn("下家(右) (7 张): 2p9m21z47p6m", out_default)
         self.assertIn("对家(上) (9 张): 9s47z9m8p138m2s", out_default)
-        self.assertIn("上家(左) (8 张): 8s31z20m31s7p", out_default)
+        self.assertIn("上家(左) (8 张): 8s31z2m0p31s7p", out_default)
         self.assertIn("--- 牌河+副露汇总 ---", out_default)
         self.assertIn(f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['table_visible_mpsz']}", out_default)
         self.assertRegex(out_default.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
