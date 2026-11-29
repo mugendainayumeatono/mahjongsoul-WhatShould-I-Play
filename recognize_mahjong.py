@@ -3563,20 +3563,7 @@ def print_recognition_report(
             print("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
         else:
             hand_mpsz = result.mpsz_split_drawn or result.mpsz_compact
-            if result.mpsz_split_drawn and result.drawn_tile is not None and len(result.tiles) >= 2:
-                closed_codes = [t.code for t in result.tiles[:-1]]
-                drawn_plain = (
-                    ("5" + result.drawn_tile.code[1])
-                    if result.drawn_tile.code.startswith("0")
-                    else result.drawn_tile.code
-                )
-                hand_plain = f"{format_mpsz(closed_codes, use_zero_for_aka=False, sort_tiles=True)} + {drawn_plain}"
-            else:
-                hand_plain = result.mpsz_plain
-
             print(f"日麻牌理记法 (MPSZ): {hand_mpsz}")
-            if hand_plain != hand_mpsz:
-                print(f"普通五记法 (不含赤0): {hand_plain}")
 
             if show_cn:
                 cn_seq = []

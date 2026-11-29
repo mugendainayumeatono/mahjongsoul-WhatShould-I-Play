@@ -995,8 +995,7 @@ class TestMahjongRecognition(unittest.TestCase):
         out_default = _capture_report(res_cp)
         self.assertIn("--- 手牌识别结果 ---", out_default)
         self.assertIn("日麻牌理记法 (MPSZ): 340678m112279p2s + 6m", out_default)
-        self.assertIn("普通五记法 (不含赤0): 345678m112279p2s + 6m", out_default)
-        for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
+        for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
             self.assertNotIn(removed, out_default)
         self.assertIn("自家(下) (6 张): 257212z", out_default)
         self.assertIn("下家(右) (7 张): 2p9m21z27p6m", out_default)
@@ -1011,7 +1010,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("从左到右中文牌面:", out_cn)
         self.assertIn("[摸牌: 六万(6m)]", out_cn)
         self.assertIn("自家(下) (6 张): 257212z | 中文: 南 白 中 南 东 南", out_cn)
-        for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
+        for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
             self.assertNotIn(removed, out_cn)
 
         # 3) Real 吃碰.png with show_hand=False
@@ -1022,30 +1021,30 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("--- 牌河识别结果 ---", out_no_hand)
         self.assertIn("--- 牌河+副露汇总 ---", out_no_hand)
 
-        # 4) Drawn tile itself is aka-5 (0m / 0p / 0s)
-        for aka_drawn, plain_drawn in [("0m", "5m"), ("0p", "5p"), ("0s", "5s")]:
+        # 4) Drawn tile itself is aka-5 (0m / 0p / 0s) — plain-5 line must stay hidden
+        for aka_drawn in ("0m", "0p", "0s"):
             syn_aka_draw = _make_hand_result(["1m", "2m", "3m"], drawn_code=aka_drawn)
             out_aka = _capture_report(syn_aka_draw)
             self.assertIn(f"日麻牌理记法 (MPSZ): 123m + {aka_drawn}", out_aka)
-            self.assertIn(f"普通五记法 (不含赤0): 123m + {plain_drawn}", out_aka)
+            self.assertNotIn("普通五记法", out_aka)
 
         syn_both_aka = _make_hand_result(["3m", "0m", "6m"], drawn_code="0s")
         out_both_aka = _capture_report(syn_both_aka)
         self.assertIn("日麻牌理记法 (MPSZ): 306m + 0s", out_both_aka)
-        self.assertIn("普通五记法 (不含赤0): 356m + 5s", out_both_aka)
+        self.assertNotIn("普通五记法", out_both_aka)
 
-        # 5) Without drawn tile: prints mpsz_compact without '+'
+        # 5) Without drawn tile: prints mpsz_compact without '+' and never prints plain-5 line
         syn_no_draw = _make_hand_result(["1m", "2m", "3m", "4p", "5p", "6p"], drawn_code=None)
         out_no_draw = _capture_report(syn_no_draw)
         self.assertIn("--- 手牌识别结果 ---", out_no_draw)
         self.assertIn("日麻牌理记法 (MPSZ): 123m456p", out_no_draw)
         self.assertNotIn(" + ", out_no_draw)
-        self.assertNotIn("普通五记法 (不含赤0):", out_no_draw)
+        self.assertNotIn("普通五记法", out_no_draw)
 
         syn_no_draw_aka = _make_hand_result(["3m", "4m", "0m", "1p", "2p"], drawn_code=None)
         out_no_draw_aka = _capture_report(syn_no_draw_aka)
         self.assertIn("日麻牌理记法 (MPSZ): 340m12p", out_no_draw_aka)
-        self.assertIn("普通五记法 (不含赤0): 345m12p", out_no_draw_aka)
+        self.assertNotIn("普通五记法", out_no_draw_aka)
         self.assertNotIn(" + ", out_no_draw_aka)
 
         # 6) Riichi river tile annotation in show_cn=True vs show_cn=False
@@ -1108,8 +1107,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
             self.assertIn("--- 手牌识别结果 ---", proc_all.stdout)
             self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", proc_all.stdout)
-            self.assertIn("普通五记法 (不含赤0): 345678m112279p2s + 6m", proc_all.stdout)
-            for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
+            for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
                 self.assertNotIn(removed, proc_all.stdout)
             self.assertIn("牌河识别结果", proc_all.stdout)
             self.assertIn("自家(下) (6 张): 257212z", proc_all.stdout)
@@ -1136,7 +1134,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("从左到右中文牌面:", proc_cn.stdout)
             self.assertIn("[摸牌: 六万(6m)]", proc_cn.stdout)
             self.assertIn("自家(下) (6 张): 257212z | 中文: 南 白 中 南 东 南", proc_cn.stdout)
-            for removed in ("检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
+            for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "MPSZ(出牌序)"):
                 self.assertNotIn(removed, proc_cn.stdout)
 
         with tempfile.TemporaryDirectory() as tmpdir:
