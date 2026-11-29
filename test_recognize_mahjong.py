@@ -30,7 +30,7 @@ DEBUG_OUTPUT_DIR = REPO_DIR / "debug_output"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
-    "吃碰.png": {
+    "下家&对家副露.png": {
         "hand_codes": ["3m", "4m", "0m", "6m", "7m", "8m", "1p", "1p", "2p", "2p", "7p", "9p", "2s", "6m"],
         "hand_mpsz": "3406678m112279p2s",
         "drawn_code": "6m",
@@ -55,7 +55,7 @@ EXPECTED_TEST_DATA: Dict[str, Dict[str, object]] = {
         },
         "table_visible_mpsz": "12306899m22567778p12388889999s111222234577z",
     },
-    "明杆.png": {
+    "自家副露_明杆.png": {
         "hand_codes": ["3m", "9m", "9m", "3p", "3p", "9p", "2s", "8s", "1z", "4z", "8m"],
         "hand_mpsz": "3899m339p28s14z",
         "drawn_code": "8m",
@@ -107,8 +107,8 @@ class TestMahjongRecognition(unittest.TestCase):
         if not TEST_DATA_DIR.exists():
             raise FileNotFoundError(f"Missing test_data directory: {TEST_DATA_DIR}")
         cls.clf = rm.RiichiTileClassifier()
-        cls.chipeng_full = _read_bgr(TEST_DATA_DIR / "吃碰.png")
-        cls.minggan_full = _read_bgr(TEST_DATA_DIR / "明杆.png")
+        cls.chipeng_full = _read_bgr(TEST_DATA_DIR / "下家&对家副露.png")
+        cls.minggan_full = _read_bgr(TEST_DATA_DIR / "自家副露_明杆.png")
         cls.chipeng_stage, cls.chipeng_rect = rm.extract_active_stage(cls.chipeng_full)
         cls.minggan_stage, cls.minggan_rect = rm.extract_active_stage(cls.minggan_full)
 
@@ -186,7 +186,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 f"{img_path.name} table visible mpsz",
             )
 
-            if img_path.name == "吃碰.png":
+            if img_path.name == "下家&对家副露.png":
                 # Verify tsumogiri vs bright tedashi discrimination on 吃碰.png
                 self.assertFalse(res.rivers["self"].tiles[0].is_tsumogiri)
                 self.assertTrue(res.rivers["self"].tiles[3].is_tsumogiri)
@@ -222,7 +222,7 @@ class TestMahjongRecognition(unittest.TestCase):
                     with redirect_stdout(buf):
                         rc = rm.main(["--window", "雀魂麻将", "--save", "--debug-dir", str(DEBUG_OUTPUT_DIR)])
             self.assertEqual(rc, 0)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", buf.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['split_mpsz']}", buf.getvalue())
 
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
@@ -233,7 +233,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertGreater(saved.shape[1], 300)
         if not live_ok:
             res_saved = rm.analyze_mahjong_image(saved, classifier=self.clf)
-            self.assertEqual([t.code for t in res_saved.tiles], EXPECTED_TEST_DATA["吃碰.png"]["hand_codes"])
+            self.assertEqual([t.code for t in res_saved.tiles], EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_codes"])
 
         # Default (without --save) must process purely in memory and write ZERO files
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -246,7 +246,7 @@ class TestMahjongRecognition(unittest.TestCase):
                         rc_mem = rm.main(["--window", "自定义雀魂", "--debug-dir", tmpdir])
             self.assertEqual(rc_mem, 0)
             mock_find.assert_called_once_with("自定义雀魂")
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", buf_mem.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['split_mpsz']}", buf_mem.getvalue())
             self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
@@ -279,7 +279,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 with redirect_stdout(buf_ok):
                     rc_ok = rm.main(["--screen", "--save", "--debug-dir", str(DEBUG_OUTPUT_DIR)])
             self.assertEqual(rc_ok, 0)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", buf_ok.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", buf_ok.getvalue())
 
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
@@ -296,7 +296,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 with redirect_stdout(buf_mem):
                     rc_mem = rm.main(["--screen", "--debug-dir", tmpdir])
             self.assertEqual(rc_mem, 0)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", buf_mem.getvalue())
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", buf_mem.getvalue())
             self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
@@ -317,8 +317,8 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_multi_resolution_and_pillarboxed_16_9(self) -> None:
         h, w = self.chipeng_stage.shape[:2]
-        exp_hand = EXPECTED_TEST_DATA["吃碰.png"]["hand_codes"]
-        exp_rivers = EXPECTED_TEST_DATA["吃碰.png"]["rivers"]
+        exp_hand = EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_codes"]
+        exp_rivers = EXPECTED_TEST_DATA["下家&对家副露.png"]["rivers"]
 
         # 1.5x upscale
         up = cv2.resize(self.chipeng_stage, (int(round(w * 1.5)), int(round(h * 1.5))), interpolation=cv2.INTER_CUBIC)
@@ -512,7 +512,7 @@ class TestMahjongRecognition(unittest.TestCase):
 
         res_multi = rm.analyze_mahjong_image(synthetic_img, classifier=self.clf, recognize_hand=False)
         got = [t.code for t in res_multi.rivers["self"].tiles]
-        row0_codes = EXPECTED_TEST_DATA["吃碰.png"]["rivers"]["self"]
+        row0_codes = EXPECTED_TEST_DATA["下家&对家副露.png"]["rivers"]["self"]
         expected = row0_codes * 2 + row0_codes[:4]
         self.assertEqual(len(got), 16)
         self.assertEqual(got, expected)
@@ -545,9 +545,9 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_screen_buffer_embedded_mahjong_window(self) -> None:
         sh, sw = self.chipeng_stage.shape[:2]
-        exp_hand = EXPECTED_TEST_DATA["吃碰.png"]["hand_codes"]
-        exp_mpsz = EXPECTED_TEST_DATA["吃碰.png"]["hand_mpsz"]
-        exp_rivers = EXPECTED_TEST_DATA["吃碰.png"]["rivers"]
+        exp_hand = EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_codes"]
+        exp_mpsz = EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"]
+        exp_rivers = EXPECTED_TEST_DATA["下家&对家副露.png"]["rivers"]
 
         # 1) 1920x1080 synthetic desktop with browser-like dark background + bottom white bar + embedded client
         desktop_1080 = np.full((1080, 1920, 3), 30, dtype=np.uint8)
@@ -832,13 +832,13 @@ class TestMahjongRecognition(unittest.TestCase):
         res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_hand=False)
         self.assertEqual(
             rm.format_table_visible_mpsz(res_cp),
-            EXPECTED_TEST_DATA["吃碰.png"]["table_visible_mpsz"],
+            EXPECTED_TEST_DATA["下家&对家副露.png"]["table_visible_mpsz"],
         )
 
         res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_hand=False)
         self.assertEqual(
             rm.format_table_visible_mpsz(res_mg),
-            EXPECTED_TEST_DATA["明杆.png"]["table_visible_mpsz"],
+            EXPECTED_TEST_DATA["自家副露_明杆.png"]["table_visible_mpsz"],
         )
 
         res_mg_no_r = rm.analyze_mahjong_image(
@@ -1020,7 +1020,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("对家(上) (9 张): 9s47z9m8p138m2s", out_default)
         self.assertIn("上家(左) (8 张): 8s31z20m31s7p", out_default)
         self.assertIn("--- 牌河+副露汇总 ---", out_default)
-        self.assertIn(f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['table_visible_mpsz']}", out_default)
+        self.assertIn(f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['table_visible_mpsz']}", out_default)
         self.assertRegex(out_default.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
         self.assertRegex(rep_default.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
 
@@ -1225,7 +1225,7 @@ class TestMahjongRecognition(unittest.TestCase):
             clock[0] += 1.5
             return real_imdecode(*args, **kwargs)
 
-        chipeng_path = TEST_DATA_DIR / "吃碰.png"
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
 
         with (
             mock.patch.object(rm.time, "perf_counter", side_effect=_fake_perf_counter),
@@ -1520,7 +1520,7 @@ class TestMahjongRecognition(unittest.TestCase):
         frames_win = raw_win.split("\x1b[J")
         self.assertEqual(len(frames_win), 4)
         self.assertEqual(frames_win[3], "\n")
-        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], frames_win[0])
+        self.assertIn(EXPECTED_TEST_DATA["下家&对家副露.png"]["split_mpsz"], frames_win[0])
         self.assertIn("识别耗时: 12.3 ms\x1b[K", frames_win[0])
         self.assertLess(frames_win[0].index("识别耗时: 12.3 ms"), frames_win[0].index("[持续监视 |"))
         self.assertIn("\x1b[K", frames_win[0])
@@ -1532,7 +1532,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("\x1b[K", frames_win[1])
 
         self.assertRegex(frames_win[2], r"^\r\x1b\[[1-9]\d*A")
-        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], frames_win[2])
+        self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], frames_win[2])
         self.assertIn("识别耗时: 45.6 ms\x1b[K", frames_win[2])
         self.assertNotIn("12.3 ms", frames_win[2])
         self.assertLess(frames_win[2].index("识别耗时: 45.6 ms"), frames_win[2].index("[持续监视 |"))
@@ -1595,7 +1595,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("屏幕缓冲区获取失败：screen temporarily busy", frames_scr[1])
         self.assertNotIn("识别耗时:", frames_scr[1])
         self.assertRegex(frames_scr[2], r"^\r\x1b\[[1-9]\d*A")
-        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], frames_scr[2])
+        self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], frames_scr[2])
         self.assertIn("识别耗时: 37.2 ms\x1b[K", frames_scr[2])
         self.assertRegex(frames_scr[3], r"^\r\x1b\[[1-9]\d*A")
         self.assertIn("未在画面中检测到雀魂麻将对局窗口", frames_scr[3])
@@ -1630,7 +1630,7 @@ class TestMahjongRecognition(unittest.TestCase):
                     )
         self.assertEqual(rc_kb, 0)
         self.assertEqual(len(kb_sleeps), 1)
-        self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["split_mpsz"], buf_kb.getvalue())
+        self.assertIn(EXPECTED_TEST_DATA["下家&对家副露.png"]["split_mpsz"], buf_kb.getvalue())
         self.assertRegex(buf_kb.getvalue(), r"识别耗时: \d+\.\d ms")
         self.assertTrue(buf_kb.getvalue().endswith("\n"))
 
@@ -1719,8 +1719,8 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_cli_flags_and_error_handling(self) -> None:
         script = str(REPO_DIR / "recognize_mahjong.py")
-        chipeng_path = TEST_DATA_DIR / "吃碰.png"
-        minggan_path = TEST_DATA_DIR / "明杆.png"
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
+        minggan_path = TEST_DATA_DIR / "自家副露_明杆.png"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             proc_all = subprocess.run(
@@ -1729,19 +1729,19 @@ class TestMahjongRecognition(unittest.TestCase):
             )
             self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
             self.assertIn("--- 手牌识别结果 ---", proc_all.stdout)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['split_mpsz']}", proc_all.stdout)
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['split_mpsz']}", proc_all.stdout)
             for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
                 self.assertNotIn(removed, proc_all.stdout)
             self.assertIn("牌河识别结果", proc_all.stdout)
             self.assertIn("自家(下) (6 张): 257212z", proc_all.stdout)
-            self.assertIn(EXPECTED_TEST_DATA["吃碰.png"]["rivers_mpsz"]["across"], proc_all.stdout)
+            self.assertIn(EXPECTED_TEST_DATA["下家&对家副露.png"]["rivers_mpsz"]["across"], proc_all.stdout)
             self.assertIn("副露识别结果", proc_all.stdout)
             self.assertIn("吃[567p](鸣7p)", proc_all.stdout)
             self.assertIn("碰[888s](鸣8s)", proc_all.stdout)
             self.assertIn("碰[999s](鸣9s)", proc_all.stdout)
             self.assertIn("--- 牌河+副露汇总 ---", proc_all.stdout)
             self.assertIn(
-                f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['吃碰.png']['table_visible_mpsz']}",
+                f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['table_visible_mpsz']}",
                 proc_all.stdout,
             )
             self.assertNotIn("调试标注图已保存至:", proc_all.stdout)
@@ -1770,18 +1770,18 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_save.returncode, 0, proc_save.stderr)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_save.stdout)
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_save.stdout)
             self.assertNotIn("普通五记法 (不含赤0):", proc_save.stdout)
             self.assertIn("--- 牌河+副露汇总 ---", proc_save.stdout)
             self.assertIn(
-                f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['table_visible_mpsz']}",
+                f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['table_visible_mpsz']}",
                 proc_save.stdout,
             )
             self.assertIn("调试标注图已保存至:", proc_save.stdout)
             save_lines = [ln for ln in proc_save.stdout.splitlines() if ln.strip()]
             self.assertRegex(save_lines[-2], r"^识别耗时: \d+\.\d ms$")
             self.assertTrue(save_lines[-1].startswith("调试标注图已保存至:"))
-            saved_debug = Path(tmpdir) / "明杆_debug.png"
+            saved_debug = Path(tmpdir) / "自家副露_明杆_debug.png"
             self.assertTrue(saved_debug.exists())
             self.assertGreater(saved_debug.stat().st_size, 0)
 
@@ -1790,7 +1790,7 @@ class TestMahjongRecognition(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_r.returncode, 0, proc_no_r.stderr)
-        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_no_r.stdout)
+        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_no_r.stdout)
         self.assertNotIn("牌河识别结果", proc_no_r.stdout)
         self.assertIn("副露识别结果", proc_no_r.stdout)
         self.assertIn("加杠[3333z](鸣3z)", proc_no_r.stdout)
@@ -1804,7 +1804,7 @@ class TestMahjongRecognition(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(proc_no_m.returncode, 0, proc_no_m.stderr)
-        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_no_m.stdout)
+        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_no_m.stdout)
         self.assertNotIn("副露识别结果", proc_no_m.stdout)
         self.assertIn("--- 牌河+副露汇总 ---", proc_no_m.stdout)
         self.assertIn("牌河+副露 (MPSZ): 1m9p19s2z", proc_no_m.stdout)
@@ -1817,7 +1817,7 @@ class TestMahjongRecognition(unittest.TestCase):
         )
         self.assertEqual(proc_no_rm.returncode, 0, proc_no_rm.stderr)
         self.assertIn("--- 手牌识别结果 ---", proc_no_rm.stdout)
-        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['split_mpsz']}", proc_no_rm.stdout)
+        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_no_rm.stdout)
         self.assertNotIn("牌河识别结果", proc_no_rm.stdout)
         self.assertNotIn("副露识别结果", proc_no_rm.stdout)
         self.assertNotIn("--- 牌河+副露汇总 ---", proc_no_rm.stdout)
@@ -1833,10 +1833,10 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("--- 手牌识别结果 ---", proc_no_h.stdout)
         self.assertNotIn("日麻牌理记法 (MPSZ):", proc_no_h.stdout)
         self.assertIn("牌河识别结果", proc_no_h.stdout)
-        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["rivers_mpsz"]["across"], proc_no_h.stdout)
+        self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["rivers_mpsz"]["across"], proc_no_h.stdout)
         self.assertIn("--- 牌河+副露汇总 ---", proc_no_h.stdout)
         self.assertIn(
-            f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['明杆.png']['table_visible_mpsz']}",
+            f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['table_visible_mpsz']}",
             proc_no_h.stdout,
         )
         no_h_lines = [ln for ln in proc_no_h.stdout.splitlines() if ln.strip()]
@@ -1855,7 +1855,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_default_save.returncode, 0, proc_default_save.stderr)
-            default_saved = Path(tmpdir) / "debug_output" / "明杆_debug.png"
+            default_saved = Path(tmpdir) / "debug_output" / "自家副露_明杆_debug.png"
             self.assertTrue(default_saved.exists())
             self.assertGreater(default_saved.stat().st_size, 0)
             self.assertIn(f"调试标注图已保存至: {default_saved.resolve()}", proc_default_save.stdout)
@@ -1923,7 +1923,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertLessEqual(dur, 0.2)
         out_watch = buf_watch.getvalue()
         self.assertIn("间隔: 0.2s", out_watch)
-        self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], out_watch)
+        self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], out_watch)
         self.assertRegex(out_watch, r"识别耗时: \d+\.\d ms")
         self.assertIn("\r", out_watch)
         self.assertRegex(out_watch, r"\x1b\[[1-9]\d*A")
@@ -1946,28 +1946,28 @@ class TestMahjongRecognition(unittest.TestCase):
 
             sample_test_dir = tmp_path / "sample_in"
             sample_test_dir.mkdir()
-            shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "明杆.png")
-            shutil.copy2(TEST_DATA_DIR / "明杆.png", sample_test_dir / "sample_debug.png")
+            shutil.copy2(TEST_DATA_DIR / "自家副露_明杆.png", sample_test_dir / "自家副露_明杆.png")
+            shutil.copy2(TEST_DATA_DIR / "自家副露_明杆.png", sample_test_dir / "sample_debug.png")
             found = it.collect_test_images(sample_test_dir)
-            self.assertEqual([p.name for p in found], ["sample_debug.png", "明杆.png"])
+            self.assertEqual([p.name for p in found], ["sample_debug.png", "自家副露_明杆.png"])
 
             sample_out_dir = tmp_path / "sample_out"
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc_ok = it.main(["--test-dir", str(sample_test_dir), "--debug-dir", str(sample_out_dir), "--cn"])
             self.assertEqual(rc_ok, 0)
-            self.assertTrue((sample_out_dir / "明杆_debug.png").exists())
-            self.assertGreater((sample_out_dir / "明杆_debug.png").stat().st_size, 0)
+            self.assertTrue((sample_out_dir / "自家副露_明杆_debug.png").exists())
+            self.assertGreater((sample_out_dir / "自家副露_明杆_debug.png").stat().st_size, 0)
             self.assertTrue((sample_out_dir / "sample_debug_debug.png").exists())
             self.assertGreater((sample_out_dir / "sample_debug_debug.png").stat().st_size, 0)
-            res_txt = sample_out_dir / "明杆_result.txt"
+            res_txt = sample_out_dir / "自家副露_明杆_result.txt"
             self.assertTrue(res_txt.exists())
             res_content = res_txt.read_text(encoding="utf-8")
-            self.assertIn(EXPECTED_TEST_DATA["明杆.png"]["split_mpsz"], res_content)
+            self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], res_content)
             self.assertIn("从左到右中文牌面:", res_content)
             report_txt = sample_out_dir / "integration_report.txt"
-            self.assertTrue(report_txt.exists())
-            self.assertIn("2/2 通过", report_txt.read_text(encoding="utf-8"))
+            self.assertFalse(report_txt.exists())
+            self.assertIn("2/2 通过", buf.getvalue())
 
 
 if __name__ == "__main__":

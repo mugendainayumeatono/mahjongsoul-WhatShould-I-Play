@@ -4,9 +4,8 @@
 雀魂麻将识别 CLI 集成测试脚本
 
 遍历 test_data 目录下的全部测试图片，逐张以 `--image` 命令行方式调用
-recognize_mahjong.py 进行端到端识别，并将调试标注图（*_debug.png）、
-单张识别报告（*_result.txt）与汇总报告（integration_report.txt）
-统一输出到 debug_output 目录。
+recognize_mahjong.py 进行端到端识别，并将调试标注图（*_debug.png）与
+单张识别报告（*_result.txt）输出到 debug_output 目录。
 
 用法：
     python integration_test.py
@@ -130,12 +129,6 @@ def run_integration_tests(
 
     debug_dir.mkdir(parents=True, exist_ok=True)
     outcomes: List[ImageIntegrationOutcome] = []
-    report_lines: List[str] = [
-        f"集成测试目录: {test_dir}",
-        f"输出目录: {debug_dir}",
-        f"待测图片数: {len(images)}",
-        "",
-    ]
 
     total = len(images)
     for idx, img_path in enumerate(images, 1):
@@ -156,24 +149,9 @@ def run_integration_tests(
         print(f"结果文本已保存至: {outcome.result_text_path}")
         print()
 
-        report_lines.append(header)
-        if outcome.stdout.strip():
-            report_lines.append(outcome.stdout.rstrip())
-        if outcome.stderr.strip():
-            report_lines.append(f"[stderr]\n{outcome.stderr.rstrip()}")
-        report_lines.append(f"调试标注图: {outcome.debug_image_path.name}")
-        report_lines.append(f"文本结果: {outcome.result_text_path.name}")
-        report_lines.append("")
-
     passed_count = sum(1 for o in outcomes if o.passed)
     summary_line = f"集成测试完成: {passed_count}/{total} 通过，输出目录: {debug_dir.resolve()}"
-    report_lines.append(summary_line)
-
-    summary_path = debug_dir / "integration_report.txt"
-    summary_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
-
     print(summary_line)
-    print(f"汇总报告已保存至: {summary_path.resolve()}")
     return 0 if passed_count == total else 1
 
 
