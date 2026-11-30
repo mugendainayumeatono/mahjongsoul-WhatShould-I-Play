@@ -2275,6 +2275,80 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("不存在的中文测试图.png", real_txt)
             self.assertNotIn("\ufffd", real_txt)
 
+    def test_single_frame_compass_and_face_mask_not_recomputed(self) -> None:
+        stage_shape = self.chipeng_stage.shape[:2]
+
+        # 1) Full stage frame (recognize_rivers=True, recognize_melds=True):
+        #    detect_table_compass runs once; full-stage _build_river_tile_face_mask runs once.
+        face_shapes: List[Tuple[int, int]] = []
+        real_face_mask = rm._build_river_tile_face_mask
+
+        def _spy_face_mask(bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> np.ndarray:
+            face_shapes.append(bgr.shape[:2])
+            return real_face_mask(bgr, hsv=hsv)
+
+        with (
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
+            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+        ):
+            res_full = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+
+        self.assertTrue(res_full.mahjong_detected)
+        self.assertEqual(res_full.mpsz_compact, EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"])
+        self.assertEqual(m_compass.call_count, 1)
+        self.assertEqual(face_shapes.count(stage_shape), 1)
+        self.assertEqual(len(face_shapes), 2)  # 1 small compass ROI + 1 shared full-stage mask
+
+        # 2) Stage frame with recognize_rivers=False still reuses extract_active_stage compass
+        face_shapes.clear()
+        with (
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
+            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+        ):
+            res_no_rivers = rm.analyze_mahjong_image(
+                self.chipeng_stage, classifier=self.clf, recognize_rivers=False
+            )
+
+        self.assertTrue(res_no_rivers.mahjong_detected)
+        self.assertEqual(m_compass.call_count, 1)
+        self.assertEqual(face_shapes.count(stage_shape), 1)
+
+        # 3) Blank non-Mahjong frame: detect_table_compass runs once, zero full-stage face masks
+        blank_bgr = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        face_shapes.clear()
+        with (
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
+            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+        ):
+            res_blank = rm.analyze_mahjong_image(blank_bgr, classifier=self.clf, from_screen=True)
+
+        self.assertFalse(res_blank.mahjong_detected)
+        self.assertEqual(m_compass.call_count, 1)
+        self.assertEqual(face_shapes.count((720, 1280)), 0)
+
+        # 4) Embedded desktop screenshot: compass from located crop is reused by rivers/melds
+        face_shapes.clear()
+        minggan_stage_shape = self.minggan_stage.shape[:2]
+        with (
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
+            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+            mock.patch.object(rm, "segment_discard_rivers", wraps=rm.segment_discard_rivers) as m_rivers,
+        ):
+            res_desk = rm.analyze_mahjong_image(self.minggan_full, classifier=self.clf, from_screen=True)
+
+        self.assertTrue(res_desk.mahjong_detected)
+        self.assertEqual(res_desk.mpsz_compact, EXPECTED_TEST_DATA["自家副露_明杆.png"]["hand_mpsz"])
+        self.assertEqual(m_compass.call_count, 3)  # outer miss + rough locate + final crop (not repeated in rivers)
+        self.assertEqual(m_rivers.call_count, 1)
+        self.assertIsNotNone(m_rivers.call_args.kwargs.get("compass_quad"))
+        self.assertIsNotNone(m_rivers.call_args.kwargs.get("tile_bg_mask"))
+        self.assertEqual(face_shapes.count(minggan_stage_shape), 1)
+
+        # 5) Standalone segment_discard_rivers without cached args still works identically
+        _, standalone_rivers = rm.segment_discard_rivers(self.chipeng_stage)
+        for seat in rm.RIVER_SEAT_ORDER:
+            self.assertEqual(len(standalone_rivers.get(seat, [])), len(res_full.rivers[seat].tiles))
+
 
 if __name__ == "__main__":
     unittest.main()

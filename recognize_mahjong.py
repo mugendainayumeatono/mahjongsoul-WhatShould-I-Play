@@ -24,6 +24,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -582,10 +583,15 @@ def capture_screen_buffer_bgr(
 # 16:9 游戏舞台提取与下部手牌分割
 # ============================================================================
 
-def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+_STAGE_COMPASS_TLS = threading.local()
+
+
+def _locate_embedded_mahjong_stage_with_compass(
+    full_bgr: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray]]:
     """
     当输入图像为整张桌面截图（含浏览器/任务栏等其它窗口）而非单纯游戏窗口时，
-    全局搜索桌央场风/记分盘并吸附到游戏窗口四边，返回 (x1, y1, x2, y2)。
+    全局搜索桌央场风/记分盘并吸附到游戏窗口四边，返回 ((x1, y1, x2, y2), crop_bgr, compass_quad)。
     """
     fh, fw = full_bgr.shape[:2]
     if fh < 240 or fw < 320:
@@ -601,7 +607,7 @@ def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, 
 
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    tile_bg = _build_river_tile_face_mask(small)
+    tile_bg = _build_river_tile_face_mask(small, hsv=hsv)
     tile_bar = cv2.dilate(tile_bg, np.ones((3, 3), dtype=np.uint8))
 
     h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -742,15 +748,26 @@ def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, 
     if (wx2 - wx1) < 320 or (wy2 - wy1) < 240:
         return None
     crop = full_bgr[wy1:wy2, wx1:wx2]
-    if detect_table_compass(crop) is None:
+    crop_compass = detect_table_compass(crop)
+    if crop_compass is None:
         return None
-    return (wx1, wy1, wx2, wy2)
+    return (wx1, wy1, wx2, wy2), crop, crop_compass
 
 
-def extract_active_stage(client_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
+def _locate_embedded_mahjong_stage(full_bgr: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
     """
-    去除窗口非 16:9 比例产生的上下/左右黑边，并支持从整张桌面截图中自动裁剪出雀魂游戏画布。
-    返回 (stage_bgr, (sx1, sy1, sx2, sy2))。
+    当输入图像为整张桌面截图（含浏览器/任务栏等其它窗口）而非单纯游戏窗口时，
+    全局搜索桌央场风/记分盘并吸附到游戏窗口四边，返回 (x1, y1, x2, y2)。
+    """
+    located = _locate_embedded_mahjong_stage_with_compass(full_bgr)
+    return located[0] if located is not None else None
+
+
+def _extract_active_stage_with_compass(
+    client_bgr: np.ndarray,
+) -> Tuple[np.ndarray, Tuple[int, int, int, int], Optional[np.ndarray]]:
+    """
+    去除窗口黑边并定位雀魂画布，同时返回已检测到的桌央记分盘四角坐标以避免重复检测。
     """
     h, w = client_bgr.shape[:2]
     gray = cv2.cvtColor(client_bgr, cv2.COLOR_BGR2GRAY)
@@ -770,13 +787,27 @@ def extract_active_stage(client_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[int,
         sx1, sx2 = int(valid_cols[0]), int(valid_cols[-1]) + 1
         stage_bgr = client_bgr[sy1:sy2, sx1:sx2]
 
-    if detect_table_compass(stage_bgr) is None:
-        embedded = _locate_embedded_mahjong_stage(stage_bgr)
-        if embedded is not None:
-            ex1, ey1, ex2, ey2 = embedded
-            return stage_bgr[ey1:ey2, ex1:ex2], (sx1 + ex1, sy1 + ey1, sx1 + ex2, sy1 + ey2)
+    compass_quad = detect_table_compass(stage_bgr)
+    if compass_quad is None:
+        located = _locate_embedded_mahjong_stage_with_compass(stage_bgr)
+        if located is not None:
+            (ex1, ey1, ex2, ey2), crop, crop_compass = located
+            return crop, (sx1 + ex1, sy1 + ey1, sx1 + ex2, sy1 + ey2), crop_compass
 
-    return stage_bgr, (sx1, sy1, sx2, sy2)
+    return stage_bgr, (sx1, sy1, sx2, sy2), compass_quad
+
+
+def extract_active_stage(client_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
+    """
+    去除窗口非 16:9 比例产生的上下/左右黑边，并支持从整张桌面截图中自动裁剪出雀魂游戏画布。
+    返回 (stage_bgr, (sx1, sy1, sx2, sy2))。
+    """
+    stage_bgr, stage_rect, compass_quad = _extract_active_stage_with_compass(client_bgr)
+    capture = getattr(_STAGE_COMPASS_TLS, "capture", None)
+    if capture is not None:
+        capture["stage"] = stage_bgr
+        capture["compass"] = compass_quad
+    return stage_bgr, stage_rect
 
 
 def _fill_interior_holes(mask_u8: np.ndarray, max_hole_area: Optional[int] = None) -> np.ndarray:
@@ -1205,9 +1236,13 @@ def _probe_drawn_tile_right_of_hand(
 # 牌河定位、透视校正与四家舍牌分割
 # ============================================================================
 
-def _build_river_tile_face_mask(stage_bgr: np.ndarray) -> np.ndarray:
+def _build_river_tile_face_mask(
+    stage_bgr: np.ndarray,
+    hsv: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """构建牌河白色/模切灰白/粉色宝牌底二值掩码，排除高饱和桌布花纹干扰"""
-    hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
+    if hsv is None:
+        hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
     b = stage_bgr[:, :, 0].astype(np.int16)
     g = stage_bgr[:, :, 1].astype(np.int16)
     r = stage_bgr[:, :, 2].astype(np.int16)
@@ -1236,17 +1271,16 @@ def detect_table_compass(
         return None
 
     H_WORK = 600
-    if not (540 <= orig_h <= 660):
+    is_work_native = 540 <= orig_h <= 660
+    if not is_work_native:
         scale = float(H_WORK) / float(orig_h)
         work_w = max(64, int(round(orig_w * scale)))
         work_h = H_WORK
         interp = cv2.INTER_AREA if orig_h > H_WORK else cv2.INTER_CUBIC
         work_bgr = cv2.resize(stage_bgr, (work_w, work_h), interpolation=interp)
-        work_tile_mask = _build_river_tile_face_mask(work_bgr)
     else:
         work_w, work_h = orig_w, orig_h
         work_bgr = stage_bgr
-        work_tile_mask = tile_bg_mask if tile_bg_mask is not None else _build_river_tile_face_mask(work_bgr)
 
     scale_x = float(work_w) / float(orig_w)
     scale_y = float(work_h) / float(orig_h)
@@ -1262,8 +1296,11 @@ def detect_table_compass(
     roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
 
     # 将桌央白底掩码中的狭长立直棒（宽/高<=16px、长宽比>=2.0）与四角小字标从河牌隔离带中剔除，
-    # 避免立直棒在记分盘边框内挖出凹槽导致单应性矩阵畸变
-    raw_tm = work_tile_mask[ry1:ry2, rx1:rx2]
+    # 避免立直棒在记分盘边框内挖出凹槽导致单应性矩阵畸变；仅计算中心 ROI 的牌面掩码避免整帧开销
+    if tile_bg_mask is not None and is_work_native:
+        raw_tm = tile_bg_mask[ry1:ry2, rx1:rx2]
+    else:
+        raw_tm = _build_river_tile_face_mask(roi_bgr, hsv=roi_hsv)
     n_tm, lbl_tm, st_tm, _ = cv2.connectedComponentsWithStats(raw_tm, connectivity=8)
     clean_tm = np.zeros_like(raw_tm)
     stick_mask = np.zeros_like(raw_tm)
@@ -1699,16 +1736,19 @@ def _detect_riichi_tile_interval(
 
 def segment_discard_rivers(
     stage_bgr: np.ndarray,
+    compass_quad: Optional[np.ndarray] = None,
+    tile_bg_mask: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], Dict[str, List[dict]]]:
     """
     基于桌央记分盘单应性变换，将四家牌河统一旋转到正下方标准视角并逐张切分。
     返回 (compass_quad_stage, {seat: [tile_dict, ...]})。
     """
     sh, sw = stage_bgr.shape[:2]
-    tile_bg = _build_river_tile_face_mask(stage_bgr)
-    compass_quad = detect_table_compass(stage_bgr, tile_bg)
+    if compass_quad is None:
+        compass_quad = detect_table_compass(stage_bgr, tile_bg_mask)
     if compass_quad is None:
         return None, {}
+    tile_bg = tile_bg_mask if tile_bg_mask is not None else _build_river_tile_face_mask(stage_bgr)
 
     S = 360.0
     C = 900.0
@@ -2085,6 +2125,7 @@ def segment_player_melds(
     stage_bgr: np.ndarray,
     compass_quad: Optional[np.ndarray] = None,
     hand_bboxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    tile_face_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, List[Dict[str, object]]]:
     """
     利用桌央场风记分盘单应性校正，在四家各自正交坐标系下检测并切分副露槽位。
@@ -2112,7 +2153,9 @@ def segment_player_melds(
     H_mat = cv2.getPerspectiveTransform(compass_quad, dst_sq)
     H_inv = np.linalg.inv(H_mat)
 
-    stage_face_mask = _build_river_tile_face_mask(stage_bgr)
+    stage_face_mask = (
+        tile_face_mask.copy() if tile_face_mask is not None else _build_river_tile_face_mask(stage_bgr)
+    )
     stage_back_mask = _build_tile_back_mask(stage_bgr)
 
     # 先擦除下部手牌立牌区域的掩码，避免立牌误渗入自家或上家(left)副露角落
@@ -3587,15 +3630,40 @@ def analyze_mahjong_image(
         classifier = RiichiTileClassifier()
 
     recognition_start = time.perf_counter()
-    stage_bgr, stage_rect = extract_active_stage(client_bgr)
+    capture_slot: Dict[str, object] = {}
+    prev_capture = getattr(_STAGE_COMPASS_TLS, "capture", None)
+    _STAGE_COMPASS_TLS.capture = capture_slot
+    try:
+        stage_bgr, stage_rect = extract_active_stage(client_bgr)
+    finally:
+        _STAGE_COMPASS_TLS.capture = prev_capture
+
+    if capture_slot.get("stage") is stage_bgr and "compass" in capture_slot:
+        compass_quad = capture_slot["compass"]  # type: ignore[assignment]
+    else:
+        compass_quad = detect_table_compass(stage_bgr)
+
+    has_compass = compass_quad is not None
+    compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = (
+        tuple((float(pt[0]), float(pt[1])) for pt in compass_quad)
+        if compass_quad is not None
+        else None
+    )
+    stage_face_mask: Optional[np.ndarray] = (
+        _build_river_tile_face_mask(stage_bgr)
+        if (has_compass and (recognize_rivers or recognize_melds))
+        else None
+    )
 
     rivers: Dict[str, PlayerRiverResult] = {}
-    compass_quad: Optional[np.ndarray] = None
-    compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = None
     if recognize_rivers:
-        compass_quad, rivers_raw = segment_discard_rivers(stage_bgr)
-        if compass_quad is not None:
-            compass_quad_stage = tuple((float(pt[0]), float(pt[1])) for pt in compass_quad)
+        rivers_raw: Dict[str, List[dict]] = {}
+        if has_compass:
+            _, rivers_raw = segment_discard_rivers(
+                stage_bgr,
+                compass_quad=compass_quad,
+                tile_bg_mask=stage_face_mask,
+            )
 
         all_face_vs = [
             float(item["face_v"])
@@ -3631,12 +3699,6 @@ def analyze_mahjong_image(
                 mpsz_ordered=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=False),
                 mpsz_sorted=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=True),
             )
-        has_compass = compass_quad_stage is not None
-    else:
-        compass_quad = detect_table_compass(stage_bgr)
-        if compass_quad is not None:
-            compass_quad_stage = tuple((float(pt[0]), float(pt[1])) for pt in compass_quad)
-        has_compass = compass_quad is not None
 
     detected_tiles: List[DetectedTile] = []
     hand_bboxes_all: List[Tuple[int, int, int, int]] = []
@@ -3668,6 +3730,7 @@ def analyze_mahjong_image(
                 stage_bgr,
                 compass_quad=compass_quad,
                 hand_bboxes=(hand_bboxes_all if recognize_hand else None),
+                tile_face_mask=stage_face_mask,
             )
             if (has_compass and (not from_screen or has_compass))
             else {s: [] for s in RIVER_SEAT_ORDER}
