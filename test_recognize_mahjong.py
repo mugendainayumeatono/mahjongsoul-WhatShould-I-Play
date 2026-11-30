@@ -2,20 +2,23 @@
 # -*- coding: utf-8 -*-
 """
 Automated unit and integration tests for Mahjong Soul hand, drawn tile,
-four-river, window-handle capture, and screen-buffer capture recognition.
+four-river, WGC window capture, and screen-buffer capture recognition.
 """
 
+import ast
+import ctypes
 import io
 import itertools
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from unittest import mock
 
 import cv2
@@ -2402,6 +2405,454 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertTrue(res_rivers_only.mahjong_detected)
         self.assertEqual(len(warp_calls), 2)
         self.assertEqual(warp_calls[0][0], (1800, 1800))
+
+    def test_no_intrusive_window_apis_in_codebase(self) -> None:
+        src_path = REPO_DIR / "recognize_mahjong.py"
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(src_path))
+
+        forbidden_tokens = (
+            "PrintWindow",
+            "PW_RENDERFULLCONTENT",
+            "ShowWindow",
+            "SW_RESTORE",
+            "SetForegroundWindow",
+            "SetWindowPos",
+            "SwitchToThisWindow",
+            "BringWindowToTop",
+            "SetActiveWindow",
+            "SendMessage",
+            "SendMessageW",
+            "SendMessageA",
+            "SendMessageTimeout",
+            "PostMessage",
+            "PostMessageW",
+            "PostMessageA",
+            "GetWindowDC",
+            "OpenProcess",
+            "QueryFullProcessImageNameW",
+        )
+        for token in forbidden_tokens:
+            self.assertNotRegex(
+                src,
+                rf"\b{re.escape(token)}\b",
+                f"Forbidden intrusive/legacy Win32 token found in recognize_mahjong.py: {token}",
+            )
+        self.assertNotRegex(
+            src,
+            r"\bWM_[A-Z0-9_]+\b",
+            "Forbidden WM_* window message constant found in recognize_mahjong.py",
+        )
+
+        # Also inspect AST identifiers & attributes across the entire module and within capture_window_client_bgr
+        forbidden_set = set(forbidden_tokens)
+        capture_fn_node: Optional[ast.FunctionDef] = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                self.assertNotIn(node.id, forbidden_set)
+                self.assertFalse(node.id.startswith("WM_"))
+            elif isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, forbidden_set)
+                self.assertFalse(node.attr.startswith("WM_"))
+            elif isinstance(node, ast.FunctionDef) and node.name == "capture_window_client_bgr":
+                capture_fn_node = node
+
+        self.assertIsNotNone(capture_fn_node)
+        assert capture_fn_node is not None
+        window_capture_refs = set()
+        for node in ast.walk(capture_fn_node):
+            if isinstance(node, ast.Name):
+                window_capture_refs.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                window_capture_refs.add(node.attr)
+        self.assertNotIn("ImageGrab", window_capture_refs)
+        self.assertNotIn("GetDC", window_capture_refs)
+        self.assertNotIn("BitBlt", window_capture_refs)
+
+    def test_wgc_client_area_cropping_geometry(self) -> None:
+        # 1) Typical Win10/11 titled window: DWM extended bounds = (100, 100, 900, 732) [800x632],
+        #    Client screen rect = (101, 131, 899, 731) [798x600] (31px titlebar, 1px borders).
+        full_frame = np.full((632, 800, 3), 20, dtype=np.uint8)
+        rng = np.random.default_rng(123)
+        expected_client = rng.integers(0, 256, size=(600, 798, 3), dtype=np.uint8)
+        full_frame[31:631, 1:799] = expected_client
+        cropped = rm._crop_wgc_frame_to_client_area(
+            full_frame,
+            frame_bounds=(100, 100, 900, 732),
+            client_screen_rect=(101, 131, 899, 731),
+        )
+        self.assertTrue(cropped.flags["C_CONTIGUOUS"])
+        np.testing.assert_array_equal(cropped, expected_client)
+
+        # 2) Borderless / fullscreen window where extended frame == client area
+        full_borderless = rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8)
+        cropped_borderless = rm._crop_wgc_frame_to_client_area(
+            full_borderless,
+            frame_bounds=(0, 0, 1920, 1080),
+            client_screen_rect=(0, 0, 1920, 1080),
+        )
+        np.testing.assert_array_equal(cropped_borderless, full_borderless)
+
+        # 3) Secondary monitor to the left of primary (negative screen X coordinates)
+        cropped_neg = rm._crop_wgc_frame_to_client_area(
+            full_frame,
+            frame_bounds=(-1200, 50, -400, 682),
+            client_screen_rect=(-1199, 81, -401, 681),
+        )
+        np.testing.assert_array_equal(cropped_neg, expected_client)
+
+        # 4) DPI / resize mismatch scaling (frame is 1.5x logical bounds)
+        scaled_frame = np.full((600, 900, 3), 15, dtype=np.uint8)
+        scaled_frame[60:570, 30:870] = (10, 180, 240)
+        cropped_scaled = rm._crop_wgc_frame_to_client_area(
+            scaled_frame,
+            frame_bounds=(0, 0, 600, 400),
+            client_screen_rect=(20, 40, 580, 380),
+        )
+        self.assertEqual(cropped_scaled.shape, (510, 840, 3))
+        self.assertTrue(np.all(cropped_scaled == np.array([10, 180, 240], dtype=np.uint8)))
+
+        # 5) Clamping when client rect slightly overflows bounds & invalid input errors
+        clamped = rm._crop_wgc_frame_to_client_area(
+            full_frame,
+            frame_bounds=(100, 100, 900, 732),
+            client_screen_rect=(95, 95, 910, 740),
+        )
+        self.assertEqual(clamped.shape, full_frame.shape)
+        with self.assertRaises(RuntimeError):
+            rm._crop_wgc_frame_to_client_area(
+                np.zeros((100, 100), dtype=np.uint8),
+                frame_bounds=(0, 0, 100, 100),
+                client_screen_rect=(0, 0, 100, 100),
+            )
+        with self.assertRaises(RuntimeError):
+            rm._crop_wgc_frame_to_client_area(
+                full_frame,
+                frame_bounds=(0, 0, 800, 632),
+                client_screen_rect=(10, 10, 10, 200),
+            )
+
+    def test_wgc_window_prechecks_cropping_and_non_intrusive_behavior(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows-only WGC tests")
+
+        # 1) Invalid/closed HWND fails fast without invoking WGC
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=False),
+            mock.patch.object(rm, "_capture_window_frame_wgc") as mock_wgc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "窗口句柄无效或窗口已关闭"):
+                rm.capture_window_client_bgr(999999)
+            mock_wgc.assert_not_called()
+
+        # 2) Minimized (iconic) HWND raises clear Chinese error without restoring/focusing
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=True),
+            mock.patch.object(rm, "_capture_window_frame_wgc") as mock_wgc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "目标窗口已最小化.*手动还原"):
+                rm.capture_window_client_bgr(12345)
+            mock_wgc.assert_not_called()
+
+        # 3) Cloaked HWND (e.g. hidden on another virtual desktop) raises clear error
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=False),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=True),
+            mock.patch.object(rm, "_capture_window_frame_wgc") as mock_wgc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "虚拟桌面|隐藏"):
+                rm.capture_window_client_bgr(12345)
+            mock_wgc.assert_not_called()
+
+        # 4) Zero-size client area raises clear error
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=False),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=False),
+            mock.patch.object(rm.win32gui, "GetClientRect", return_value=(0, 0, 0, 0)),
+            mock.patch.object(rm, "_capture_window_frame_wgc") as mock_wgc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "窗口客户区尺寸异常"):
+                rm.capture_window_client_bgr(12345)
+            mock_wgc.assert_not_called()
+
+        # 5) End-to-end capture_window_client_bgr crops mocked WGC frame (with titlebar + border)
+        #    using DWMWA_EXTENDED_FRAME_BOUNDS and feeds clean client area to recognition
+        sh, sw = self.chipeng_stage.shape[:2]
+        title_h, border_w = 31, 2
+        wgc_full = np.full((sh + title_h + border_w, sw + 2 * border_w, 3), 24, dtype=np.uint8)
+        wgc_full[title_h : title_h + sh, border_w : border_w + sw] = self.chipeng_stage
+
+        bx1, by1 = 200, 120
+        bx2, by2 = bx1 + wgc_full.shape[1], by1 + wgc_full.shape[0]
+        cx1, cy1 = bx1 + border_w, by1 + title_h
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=False),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=False),
+            mock.patch.object(rm.win32gui, "GetClientRect", return_value=(0, 0, sw, sh)),
+            mock.patch.object(rm.win32gui, "ClientToScreen", return_value=(cx1, cy1)),
+            mock.patch.object(rm, "_get_window_frame_bounds", return_value=(bx1, by1, bx2, by2)),
+            mock.patch.object(rm, "_capture_window_frame_wgc", return_value=wgc_full),
+        ):
+            captured_client = rm.capture_window_client_bgr(54321)
+
+        np.testing.assert_array_equal(captured_client, self.chipeng_stage)
+        res = rm.analyze_mahjong_image(captured_client, classifier=self.clf)
+        self.assertEqual(res.mpsz_compact, EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"])
+
+        # 6) _get_window_frame_bounds falls back to passive GetWindowRect when DwmGetWindowAttribute fails
+        fake_dwmapi = mock.MagicMock()
+        fake_dwmapi.DwmGetWindowAttribute.return_value = -2147467259  # E_FAIL
+        with (
+            mock.patch.object(rm, "_get_win_apis", return_value={"dwmapi": fake_dwmapi}),
+            mock.patch.object(rm.win32gui, "GetWindowRect", return_value=(10, 20, 810, 650)),
+        ):
+            self.assertEqual(rm._get_window_frame_bounds(54321), (10, 20, 810, 650))
+
+        # 7) Window closed mid-query (pywintypes.error / win32gui.error 1400) converts to RuntimeError
+        #    so --watch and CLI recover cleanly instead of crashing
+        invalid_hwnd_err = rm.win32gui.error(1400, "GetClientRect", "Invalid window handle.")
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=False),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=False),
+            mock.patch.object(rm.win32gui, "GetClientRect", side_effect=invalid_hwnd_err),
+            mock.patch.object(rm, "_capture_window_frame_wgc") as mock_wgc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "窗口句柄无效或窗口已关闭"):
+                rm.capture_window_client_bgr(54321)
+            mock_wgc.assert_not_called()
+
+        with (
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=False),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=False),
+            mock.patch.object(rm.win32gui, "GetClientRect", return_value=(0, 0, sw, sh)),
+            mock.patch.object(rm.win32gui, "ClientToScreen", side_effect=invalid_hwnd_err),
+            mock.patch.object(rm, "_capture_window_frame_wgc") as mock_wgc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "窗口句柄无效或窗口已关闭"):
+                rm.capture_window_client_bgr(54321)
+            mock_wgc.assert_not_called()
+
+        with (
+            mock.patch.object(rm, "_get_win_apis", return_value={"dwmapi": fake_dwmapi}),
+            mock.patch.object(rm.win32gui, "GetWindowRect", side_effect=invalid_hwnd_err),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "窗口句柄无效或窗口已关闭"):
+                rm._get_window_frame_bounds(54321)
+
+        buf_watch = io.StringIO()
+        rend_watch = rm.InPlaceTerminalRenderer(stream=buf_watch, columns=120, lines=40)
+        with (
+            mock.patch.object(
+                rm, "find_mahjong_window", return_value=(54321, "雀魂麻将", "Jantama_MahjongSoul.exe")
+            ),
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=False),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=False),
+            mock.patch.object(
+                rm.win32gui,
+                "GetClientRect",
+                side_effect=[invalid_hwnd_err, (0, 0, sw, sh)],
+            ),
+            mock.patch.object(rm.win32gui, "ClientToScreen", return_value=(cx1, cy1)),
+            mock.patch.object(rm, "_get_window_frame_bounds", return_value=(bx1, by1, bx2, by2)),
+            mock.patch.object(rm, "_capture_window_frame_wgc", return_value=wgc_full),
+        ):
+            rc_watch = rm.run_watch_loop(
+                from_screen=False,
+                window_keyword="雀魂麻将",
+                interval=0.1,
+                classifier=self.clf,
+                renderer=rend_watch,
+                sleep_fn=lambda _: None,
+                max_iterations=2,
+            )
+        self.assertEqual(rc_watch, 0)
+        watch_out = buf_watch.getvalue()
+        self.assertIn("窗口获取失败：窗口句柄无效或窗口已关闭", watch_out)
+        self.assertIn(EXPECTED_TEST_DATA["下家&对家副露.png"]["split_mpsz"], watch_out)
+
+    def test_wgc_retry_isolated_desktop_and_passive_window_enum(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows-only WGC tests")
+
+        # 1) Unsupported WGC raises clear Chinese error
+        with mock.patch.object(rm, "is_wgc_supported", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "不支持 Windows Graphics Capture"):
+                rm._capture_window_frame_wgc(12345)
+
+        # 2) CreateForWindow failure on isolated desktop raises Terminal Sandbox guidance
+        fake_interop = ctypes.c_void_p(0x1111)
+        with (
+            mock.patch.object(rm, "is_wgc_supported", return_value=True),
+            mock.patch.object(rm, "_get_winrt_activation_factory", return_value=fake_interop),
+            mock.patch.object(
+                rm,
+                "_com_vtable_fn",
+                return_value=lambda *args: -2147024809,  # E_INVALIDARG (0x80070057)
+            ),
+            mock.patch.object(rm, "_com_release") as mock_rel,
+            mock.patch.object(rm, "get_current_desktop_name", return_value="exebox-TEST"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"(?s)隔离桌面环境.*Terminal Sandbox"):
+                rm._capture_window_frame_wgc(12345)
+            self.assertGreaterEqual(mock_rel.call_count, 1)
+
+        # 3) Cached D3D11 device error triggers _reset_wgc_thread_device() and succeeds on retry
+        expected_frame = np.full((64, 96, 3), 77, dtype=np.uint8)
+        fake_dev1 = rm._WGCThreadDevice(ctypes.c_void_p(1), ctypes.c_void_p(2), ctypes.c_void_p(3))
+        fake_dev2 = rm._WGCThreadDevice(ctypes.c_void_p(4), ctypes.c_void_p(5), ctypes.c_void_p(6))
+
+        def _fake_create_for_window(interop, hwnd_p, iid_p, out_item_p):
+            out_item_p._obj.value = 0x2222
+            return 0
+
+        with (
+            mock.patch.object(rm, "is_wgc_supported", return_value=True),
+            mock.patch.object(rm, "_get_winrt_activation_factory", return_value=ctypes.c_void_p(0x1111)),
+            mock.patch.object(rm, "_com_vtable_fn", return_value=_fake_create_for_window),
+            mock.patch.object(
+                rm,
+                "_get_or_create_wgc_device",
+                side_effect=[(fake_dev1, True), (fake_dev2, False)],
+            ) as mock_get_dev,
+            mock.patch.object(
+                rm,
+                "_wgc_capture_item_frame_bgr",
+                side_effect=[rm._WGCDeviceError("device lost"), expected_frame],
+            ),
+            mock.patch.object(rm, "_reset_wgc_thread_device") as mock_reset,
+            mock.patch.object(rm, "_com_release"),
+        ):
+            got = rm._capture_window_frame_wgc(12345)
+            np.testing.assert_array_equal(got, expected_frame)
+            mock_reset.assert_called_once()
+            self.assertEqual(mock_get_dev.call_count, 2)
+
+        # 4) Timeout during WGC capture checks mid-capture minimize/close and surfaces clear message
+        with (
+            mock.patch.object(rm, "is_wgc_supported", return_value=True),
+            mock.patch.object(rm, "_get_winrt_activation_factory", return_value=ctypes.c_void_p(0x1111)),
+            mock.patch.object(rm, "_com_vtable_fn", return_value=_fake_create_for_window),
+            mock.patch.object(rm, "_get_or_create_wgc_device", return_value=(fake_dev2, False)),
+            mock.patch.object(rm, "_wgc_capture_item_frame_bgr", side_effect=TimeoutError("timeout")),
+            mock.patch.object(rm, "get_current_desktop_name", return_value="Default"),
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
+            mock.patch.object(rm.win32gui, "IsIconic", return_value=True),
+            mock.patch.object(rm, "_com_release"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "捕获过程中目标窗口被最小化"):
+                rm._capture_window_frame_wgc(12345)
+
+        # 5) find_mahjong_window uses passive Toolhelp32 snapshot, skips current PID before GetWindowText,
+        #    and prefers non-iconic candidate when scores tie
+        cur_pid = os.getpid()
+        fake_windows = {
+            1001: (cur_pid, "雀魂麻将", False, (0, 0, 800, 600)),
+            1002: (2002, "雀魂麻将", True, (0, 0, 0, 0)),
+            1003: (2003, "雀魂麻将", False, (0, 0, 1280, 720)),
+        }
+        text_queried: List[int] = []
+
+        def _fake_enum(cb, lparam):
+            for h in fake_windows:
+                cb(h, lparam)
+            return True
+
+        def _fake_get_text(h):
+            text_queried.append(h)
+            return fake_windows[h][1]
+
+        with (
+            mock.patch.object(
+                rm,
+                "_snapshot_process_names",
+                return_value={
+                    cur_pid: "python.exe",
+                    2002: "Jantama_MahjongSoul.exe",
+                    2003: "Jantama_MahjongSoul.exe",
+                },
+            ),
+            mock.patch.object(rm.ctypes.windll.user32, "EnumWindows", side_effect=_fake_enum),
+            mock.patch.object(rm.win32gui, "IsWindowVisible", return_value=True),
+            mock.patch.object(
+                rm.win32process,
+                "GetWindowThreadProcessId",
+                side_effect=lambda h: (1, fake_windows[h][0]),
+            ),
+            mock.patch.object(rm.win32gui, "GetWindowText", side_effect=_fake_get_text),
+            mock.patch.object(
+                rm.win32gui,
+                "IsIconic",
+                side_effect=lambda h: fake_windows[h][2],
+            ),
+            mock.patch.object(
+                rm.win32gui,
+                "GetClientRect",
+                side_effect=lambda h: fake_windows[h][3],
+            ),
+            mock.patch.object(rm, "_is_window_cloaked", return_value=False),
+        ):
+            best_hwnd, best_title, best_proc = rm.find_mahjong_window("雀魂麻将")
+
+        self.assertEqual(best_hwnd, 1003)
+        self.assertEqual(best_title, "雀魂麻将")
+        self.assertEqual(best_proc, "Jantama_MahjongSoul.exe")
+        self.assertNotIn(1001, text_queried)
+
+    def test_wgc_live_d3d11_pipeline_repeated_captures(self) -> None:
+        if sys.platform != "win32" or not rm.is_wgc_supported():
+            self.skipTest("WGC not supported in this environment")
+
+        monitors = rm.win32api.EnumDisplayMonitors()
+        if not monitors:
+            self.skipTest("No display monitors enumerated")
+        hmon = monitors[0][0].handle
+        interop = rm._get_winrt_activation_factory(
+            "Windows.Graphics.Capture.GraphicsCaptureItem",
+            rm._IID_IGraphicsCaptureItemInterop,
+        )
+        item = ctypes.c_void_p()
+        try:
+            create_for_mon = rm._com_vtable_fn(
+                interop,
+                4,
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.POINTER(rm._GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            hr = int(
+                create_for_mon(
+                    interop,
+                    ctypes.c_void_p(int(hmon)),
+                    ctypes.byref(rm._IID_IGraphicsCaptureItem),
+                    ctypes.byref(item),
+                )
+            )
+            self.assertGreaterEqual(hr, 0, f"CreateForMonitor failed: {rm._hr_hex(hr)}")
+            self.assertTrue(bool(item.value))
+
+            rm._reset_wgc_thread_device()
+            for idx in range(3):
+                dev, was_cached = rm._get_or_create_wgc_device()
+                self.assertEqual(was_cached, idx > 0)
+                frame_bgr = rm._wgc_capture_item_frame_bgr(item, dev, timeout_sec=1.5)
+                self.assertEqual(frame_bgr.ndim, 3)
+                self.assertEqual(frame_bgr.shape[2], 3)
+                self.assertEqual(frame_bgr.dtype, np.uint8)
+                self.assertTrue(frame_bgr.flags["C_CONTIGUOUS"])
+                self.assertGreater(frame_bgr.shape[0], 100)
+                self.assertGreater(frame_bgr.shape[1], 100)
+        finally:
+            rm._com_release(item)
+            rm._com_release(interop)
+            rm._reset_wgc_thread_device()
 
 
 if __name__ == "__main__":
