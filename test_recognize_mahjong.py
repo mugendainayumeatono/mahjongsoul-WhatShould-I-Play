@@ -2348,6 +2348,61 @@ class TestMahjongRecognition(unittest.TestCase):
         for seat in rm.RIVER_SEAT_ORDER:
             self.assertEqual(len(standalone_rivers.get(seat, [])), len(res_full.rivers[seat].tiles))
 
+    def test_single_frame_shared_warp_and_slice_rotated_roi(self) -> None:
+        # 1) _slice_rotated_roi exact equivalence with cv2.rotate(...)[y1:y2, x1:x2] on non-square arrays
+        rng = np.random.default_rng(42)
+        arr_2d = rng.integers(0, 256, size=(37, 53), dtype=np.uint8)
+        arr_3d = rng.integers(0, 256, size=(37, 53, 3), dtype=np.uint8)
+        for rot_code in (
+            None,
+            cv2.ROTATE_90_CLOCKWISE,
+            cv2.ROTATE_180,
+            cv2.ROTATE_90_COUNTERCLOCKWISE,
+        ):
+            for arr in (arr_2d, arr_3d):
+                full_rot = arr if rot_code is None else cv2.rotate(arr, rot_code)
+                rh, rw = full_rot.shape[:2]
+                y1, y2 = 5, rh - 7
+                x1, x2 = 4, rw - 6
+                np.testing.assert_array_equal(
+                    rm._slice_rotated_roi(arr, rot_code, y1, y2, x1, x2),
+                    full_rot[y1:y2, x1:x2],
+                )
+
+        # 2) Full pipeline shares a single BGR INTER_CUBIC warp & single face-mask warp across rivers + melds
+        warp_calls: List[Tuple[Tuple[int, int], int, int]] = []
+        real_warp = rm.cv2.warpPerspective
+
+        def _spy_warp(src, M, dsize, flags=cv2.INTER_LINEAR, *args, **kwargs):
+            warp_calls.append((tuple(dsize), int(flags), int(src.ndim)))
+            return real_warp(src, M, dsize, flags=flags, *args, **kwargs)
+
+        with (
+            mock.patch.object(rm.cv2, "warpPerspective", side_effect=_spy_warp),
+            mock.patch.object(rm, "segment_discard_rivers", wraps=rm.segment_discard_rivers) as m_rivers,
+            mock.patch.object(rm, "segment_player_melds", wraps=rm.segment_player_melds) as m_melds,
+        ):
+            res = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+
+        self.assertTrue(res.mahjong_detected)
+        self.assertEqual(res.mpsz_compact, EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"])
+        self.assertIsNotNone(m_rivers.call_args.kwargs.get("warp_ctx"))
+        self.assertIs(m_rivers.call_args.kwargs.get("warp_ctx"), m_melds.call_args.kwargs.get("warp_ctx"))
+        cubic_warps = [c for c in warp_calls if (c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC]
+        self.assertEqual(len(cubic_warps), 1)
+        self.assertEqual(cubic_warps[0][0], (2400, 2400))
+        self.assertEqual(len(warp_calls), 3)  # 1x BGR(INTER_CUBIC) + 1x face_mask + 1x back_mask
+
+        # 3) recognize_melds=False uses compact 1800x1800 warp (1x BGR + 1x face_mask)
+        warp_calls.clear()
+        with mock.patch.object(rm.cv2, "warpPerspective", side_effect=_spy_warp):
+            res_rivers_only = rm.analyze_mahjong_image(
+                self.chipeng_stage, classifier=self.clf, recognize_melds=False
+            )
+        self.assertTrue(res_rivers_only.mahjong_detected)
+        self.assertEqual(len(warp_calls), 2)
+        self.assertEqual(warp_calls[0][0], (1800, 1800))
+
 
 if __name__ == "__main__":
     unittest.main()
