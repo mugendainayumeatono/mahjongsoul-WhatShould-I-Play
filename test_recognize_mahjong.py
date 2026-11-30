@@ -325,7 +325,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 f"{img_path.name} table visible mpsz",
             )
 
-            # 校验与 test_data/<stem>_result.txt 人工核验真值逐行一致（第 1 行来源路径忽略盘符大小写，第 2~15 行逐字符精确一致）
+            # 校验与 test_data/<stem>_result.txt 人工核验真值逐行一致（忽略第 1 行本地路径，第 2~15 行逐字符精确一致）
             gt_txt_path = TEST_DATA_DIR / f"{img_path.stem}_result.txt"
             self.assertTrue(gt_txt_path.exists(), f"Missing ground-truth file {gt_txt_path.name}")
             gt_lines = gt_txt_path.read_text(encoding="utf-8").splitlines()
@@ -333,7 +333,6 @@ class TestMahjongRecognition(unittest.TestCase):
                 res, f"本地图像文件 ({img_path.resolve()})"
             ).splitlines()
             self.assertGreaterEqual(len(report_lines), len(gt_lines), img_path.name)
-            self.assertEqual(report_lines[0].lower(), gt_lines[0].lower(), f"{img_path.name} L1")
             self.assertEqual(
                 report_lines[1:len(gt_lines)],
                 gt_lines[1:],
