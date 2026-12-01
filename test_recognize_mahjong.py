@@ -1334,9 +1334,7 @@ class TestMahjongRecognition(unittest.TestCase):
         def _slow_clf_init(clf_self: rm.RiichiTileClassifier) -> None:
             init_calls[0] += 1
             clock[0] += 5.0
-            clf_self._man_templates = base_clf._man_templates
-            clf_self._wind_templates = base_clf._wind_templates
-            clf_self._hatsu_templates = base_clf._hatsu_templates
+            clf_self.__dict__.update(base_clf.__dict__)
 
         real_extract = rm.extract_active_stage
 
@@ -2853,6 +2851,282 @@ class TestMahjongRecognition(unittest.TestCase):
             rm._com_release(item)
             rm._com_release(interop)
             rm._reset_wgc_thread_device()
+
+    def test_glare_detection_and_debounce(self) -> None:
+        # 1) Clean stage has no glare and ratio in [0, 1]
+        clean_stage = self.chipeng_stage.copy()
+        chk_clean = rm.detect_tile_face_glare(clean_stage, from_screen=False)
+        self.assertFalse(chk_clean.has_glare)
+        self.assertEqual(chk_clean.glare_score, 0.0)
+        self.assertGreaterEqual(chk_clean.glare_ratio, 0.0)
+        self.assertLessEqual(chk_clean.glare_ratio, 1.0)
+
+        # 2) Synthesize mild & strong specular glare bands across bottom hand tiles
+        sh, sw = clean_stage.shape[:2]
+        mild_glare = clean_stage.copy()
+        mild_glare[int(sh * 0.82):int(sh * 0.94), int(sw * 0.22):int(sw * 0.34)] = (255, 255, 255)
+        strong_glare = clean_stage.copy()
+        strong_glare[int(sh * 0.80):int(sh * 0.96), int(sw * 0.15):int(sw * 0.60)] = (255, 255, 255)
+
+        chk_mild = rm.detect_tile_face_glare(mild_glare, from_screen=False)
+        chk_strong = rm.detect_tile_face_glare(strong_glare, from_screen=False)
+        self.assertTrue(chk_mild.has_glare)
+        self.assertTrue(chk_strong.has_glare)
+        self.assertGreater(chk_strong.glare_score, chk_mild.glare_score)
+        self.assertLessEqual(chk_strong.glare_ratio, 1.0)
+
+        # 3) Debounce returns immediately on clean frame (0 retries / 0 sleeps)
+        sleeps: List[float] = []
+        calls = [0]
+
+        def _cap_clean() -> np.ndarray:
+            calls[0] += 1
+            return clean_stage
+
+        got_clean = rm._capture_with_glare_debounce(
+            _cap_clean, from_screen=False, max_retries=3, retry_delay_sec=0.05, sleep_fn=sleeps.append
+        )
+        self.assertIs(got_clean, clean_stage)
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(sleeps, [])
+
+        # 4) Debounce retries glared frames and returns first clean frame
+        seq = iter([strong_glare, mild_glare, clean_stage])
+        sleeps.clear()
+        got_rec = rm._capture_with_glare_debounce(
+            lambda: next(seq), from_screen=False, max_retries=4, retry_delay_sec=0.05, sleep_fn=sleeps.append
+        )
+        self.assertIs(got_rec, clean_stage)
+        self.assertEqual(sleeps, [0.05, 0.05])
+
+        # 5) When all attempts still have glare, returns the lowest-glare-score frame
+        seq_all = iter([strong_glare, mild_glare, strong_glare])
+        sleeps.clear()
+        got_best = rm._capture_with_glare_debounce(
+            lambda: next(seq_all), from_screen=False, max_retries=2, retry_delay_sec=0.05, sleep_fn=sleeps.append
+        )
+        self.assertIs(got_best, mild_glare)
+        self.assertEqual(sleeps, [0.05, 0.05])
+
+        # 6) Screen mode pre-locates stage & compass once and reuses across retries + analyze_mahjong_image
+        desktop_glare = self.chipeng_full.copy()
+        sx1, sy1, sx2, sy2 = self.chipeng_rect
+        desktop_glare[sy1 + int(sh * 0.80):sy1 + int(sh * 0.96), sx1 + int(sw * 0.15):sx1 + int(sw * 0.60)] = (255, 255, 255)
+        desktop_seq = iter([desktop_glare, self.chipeng_full.copy()])
+        preloc = rm._PrelocatedStage()
+        with mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass:
+            got_scr = rm._capture_with_glare_debounce(
+                lambda: next(desktop_seq),
+                from_screen=True,
+                max_retries=2,
+                retry_delay_sec=0.0,
+                sleep_fn=lambda _: None,
+                prelocated_out=preloc,
+            )
+            calls_after_cap = m_compass.call_count
+            self.assertIsNotNone(preloc.stage_rect)
+            self.assertIsNotNone(preloc.compass_quad)
+            self.assertTrue(preloc.compass_checked)
+            res_reused = rm.analyze_mahjong_image(
+                got_scr,
+                classifier=self.clf,
+                from_screen=True,
+                prelocated_stage_rect=preloc.stage_rect,
+                prelocated_compass_quad=preloc.compass_quad,
+                prelocated_compass_checked=preloc.compass_checked,
+            )
+            self.assertEqual(m_compass.call_count, calls_after_cap)
+        self.assertTrue(res_reused.mahjong_detected)
+        self.assertEqual(res_reused.mpsz_compact, EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"])
+
+    def test_shanten_and_discard_advice(self) -> None:
+        # 1) parse_tiles handles aka-5 and rejects invalid notation
+        self.assertEqual(rm.parse_tiles("0m0p0s"), rm.parse_tiles("5m5p5s"))
+        for bad in ("0z", "8z", "m", "123", "1x"):
+            with self.assertRaises(ValueError):
+                rm.parse_tiles(bad)
+
+        # 2) Shanten calculations: standard (14 / 11 / 2 tiles), seven pairs, thirteen orphans
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("123m456p789s11122z")), -1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("123m456p789s11z")), -1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("55m")), -1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("123m456p78s11122z")), 0)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("11223344556677m")), -1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("111133557799m11z"), allow_four_as_two_pairs=False), 1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("111133557799m11z"), allow_four_as_two_pairs=True), -1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("19m19p19s12345677z")), -1)
+        self.assertEqual(rm.calculate_shanten(rm.parse_tiles("19m19p19s1234567z")), 0)
+
+        # 3) recommend_discard: win detection, visible deduction, karaten penalty, and >4 validation
+        is_win, opts_win = rm.recommend_discard("123m456p789s1112z", drawn="2z")
+        self.assertTrue(is_win)
+        self.assertEqual(opts_win, [])
+
+        # Holding 123m 456p 23s 55p 78s + 9z -> cutting 9z yields tenpai waiting on 14s or 69s? Wait:
+        # 123m 456p 55p 23s 789s + 1z -> cut 1z gives 0-shanten waiting on 14s (8 tiles);
+        # if all four 1s and 4s are visible, cutting 1z becomes karaten (0 ukeire) and is penalized.
+        is_win2, opts_open = rm.recommend_discard("123m456p55p23789s", drawn="1z")
+        self.assertFalse(is_win2)
+        self.assertEqual(rm.tile_to_str(opts_open[0].discard_idx, chinese=False), "1z")
+        self.assertEqual(opts_open[0].shanten, 0)
+        self.assertEqual(opts_open[0].ukeire_count, 8)
+
+        _, opts_dead = rm.recommend_discard("123m456p55p23789s", drawn="1z", visible="11114444s")
+        dead_1z = next(o for o in opts_dead if rm.tile_to_str(o.discard_idx, chinese=False) == "1z")
+        self.assertEqual(dead_1z.shanten, 0)
+        self.assertEqual(dead_1z.ukeire_count, 0)
+        self.assertNotEqual(rm.tile_to_str(opts_dead[0].discard_idx, chinese=False), "1z")
+
+        with self.assertRaises(ValueError):
+            rm.recommend_discard("1111222333444m", drawn="1m")
+
+        # 4) compute_discard_advice_from_recognition on 14-tile, 13-tile, and overflow-clamped visible tiles
+        res_14 = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+        self.assertIsNotNone(res_14.discard_advice)
+        assert res_14.discard_advice is not None
+        self.assertFalse(res_14.discard_advice.is_win)
+        self.assertGreater(len(res_14.discard_advice.options), 0)
+        rep_14 = rm.format_recognition_report(res_14, "unit-test", show_advice=True, advice_top_k=3)
+        self.assertIn("--- 切牌建议 ---", rep_14)
+        self.assertIn("推荐切牌:", rep_14)
+        rep_no_adv = rm.format_recognition_report(res_14, "unit-test", show_advice=False)
+        self.assertNotIn("--- 切牌建议 ---", rep_no_adv)
+
+        res_13 = rm.analyze_mahjong_image(self.chipeng_13_stage, classifier=self.clf, recognize_rivers=False)
+        self.assertIsNotNone(res_13.discard_advice)
+        assert res_13.discard_advice is not None
+        self.assertIsNotNone(res_13.discard_advice.current_shanten)
+        self.assertIn("等待摸牌回合", res_13.discard_advice.note or "")
+
+        quad = ((0, 0), (10, 0), (10, 10), (0, 10))
+        res_overflow = rm.HandRecognitionResult(
+            tiles=[
+                rm.DetectedTile(c, 0.99, (0, 0, 10, 10), is_drawn_tile=(i == 13))
+                for i, c in enumerate(["1m", "2m", "3m", "4p", "5p", "6p", "5p", "5p", "2s", "3s", "7s", "8s", "9s", "1z"])
+            ],
+            mpsz_compact="123m45556p23789s1z",
+            mpsz_plain="123m45556p23789s1z",
+            mpsz_split_drawn="123m45556p23789s + 1z",
+            stage_rect=(0, 0, 800, 600),
+            rivers={
+                "self": rm.PlayerRiverResult(
+                    "self", rm.RIVER_SEAT_CN["self"],
+                    [rm.DiscardTile("5p", 0.9, (0, 0, 10, 10), quad, "self", 0, 0),
+                     rm.DiscardTile("5p", 0.9, (0, 0, 10, 10), quad, "self", 0, 1)],
+                    "55p", "55p",
+                )
+            },
+            drawn_tile=rm.DetectedTile("1z", 0.99, (0, 0, 10, 10), is_drawn_tile=True),
+            mahjong_detected=True,
+        )
+        adv_ov = rm.compute_discard_advice_from_recognition(res_overflow)
+        self.assertIsNotNone(adv_ov)
+        assert adv_ov is not None
+        self.assertGreater(len(adv_ov.options), 0)
+        self.assertIn("自动截断计算", adv_ov.note or "")
+
+    def test_meld_fallback_single_tile_repair(self) -> None:
+        def _mt(code: str, conf: float = 0.95, called: bool = False, added: bool = False) -> rm.MeldTile:
+            return rm.MeldTile(
+                code=code, confidence=conf, bbox_stage=(0, 0, 10, 10),
+                quad_stage=((0, 0), (10, 0), (10, 10), (0, 10)),
+                is_called=called, is_kakan_added=added,
+            )
+
+        def _slot(kind: str, tiles: List[rm.MeldTile]) -> Dict[str, object]:
+            return {"kind": kind, "tiles_classified": tiles}
+
+        # 1) Pon with 1 misread tile repairs to majority while preserving aka-5
+        pon_grp = rm._classify_meld_window(
+            [
+                _slot("sideways", [_mt("0p", 0.95, called=True)]),
+                _slot("upright", [_mt("5p", 0.92)]),
+                _slot("upright", [_mt("8p", 0.70)]),
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(pon_grp)
+        assert pon_grp is not None
+        self.assertEqual((pon_grp.meld_type, pon_grp.mpsz, pon_grp.called_tile), ("pon", "055p", "0p"))
+
+        # 2) Chi with missing middle tile repairs middle tile (only when called_idx == 0)
+        chi_grp = rm._classify_meld_window(
+            [
+                _slot("sideways", [_mt("3m", 0.96, called=True)]),
+                _slot("upright", [_mt("9s", 0.60)]),
+                _slot("upright", [_mt("5m", 0.95)]),
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(chi_grp)
+        assert chi_grp is not None
+        self.assertEqual((chi_grp.meld_type, chi_grp.mpsz, chi_grp.called_tile), ("chi", "345m", "3m"))
+
+        # 3) Middle sideways tile (across call) cannot be chi -> forced to pon repair
+        across_grp = rm._classify_meld_window(
+            [
+                _slot("upright", [_mt("6m", 0.95)]),
+                _slot("sideways", [_mt("7m", 0.80, called=True)]),
+                _slot("upright", [_mt("8m", 0.85)]),
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(across_grp)
+        assert across_grp is not None
+        self.assertEqual(across_grp.meld_type, "pon")
+
+        # 4) Kakan & minkan single-tile repair
+        kakan_grp = rm._classify_meld_window(
+            [
+                _slot("upright", [_mt("3z", 0.95)]),
+                _slot("stacked", [_mt("3z", 0.94, called=True), _mt("4z", 0.65, called=True, added=True)]),
+                _slot("upright", [_mt("3z", 0.96)]),
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(kakan_grp)
+        assert kakan_grp is not None
+        self.assertEqual((kakan_grp.meld_type, kakan_grp.mpsz), ("kakan", "3333z"))
+
+        minkan_grp = rm._classify_meld_window(
+            [
+                _slot("sideways", [_mt("7m", 0.95, called=True)]),
+                _slot("upright", [_mt("7m", 0.95)]),
+                _slot("upright", [_mt("1m", 0.60)]),
+                _slot("upright", [_mt("7m", 0.95)]),
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(minkan_grp)
+        assert minkan_grp is not None
+        self.assertEqual((minkan_grp.meld_type, minkan_grp.mpsz), ("minkan", "7777m"))
+
+    def test_new_cli_advice_and_glare_flags(self) -> None:
+        script = str(REPO_DIR / "recognize_mahjong.py")
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
+
+        proc_no_adv = subprocess.run(
+            [sys.executable, script, "--image", str(chipeng_path), "--no-advice"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_no_adv.returncode, 0, proc_no_adv.stderr)
+        self.assertNotIn("--- 切牌建议 ---", proc_no_adv.stdout)
+
+        proc_top2 = subprocess.run(
+            [sys.executable, script, "--image", str(chipeng_path), "--top-k", "2"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_top2.returncode, 0, proc_top2.stderr)
+        self.assertIn("--- 切牌建议 ---", proc_top2.stdout)
+        self.assertIn("  2. 打 ", proc_top2.stdout)
+        self.assertNotIn("  3. 打 ", proc_top2.stdout)
+
+        for bad_args in (["--top-k", "0"], ["--glare-retries", "-1"], ["--glare-delay", "-0.1"]):
+            proc_bad = subprocess.run(
+                [sys.executable, script, *bad_args],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 2, f"Expected exit code 2 for {bad_args}")
 
 
 if __name__ == "__main__":
