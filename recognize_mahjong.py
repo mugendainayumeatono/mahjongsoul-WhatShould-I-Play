@@ -2394,8 +2394,9 @@ def _build_river_tile_face_mask(
     chroma = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
     neutral = (hsv[:, :, 2] >= 130) & (hsv[:, :, 1] <= 26) & (chroma <= 26)
     pink_dora = (
-        (r >= 155) & (g >= 120) & (b >= 118)
+        (r >= 182) & (g >= 125) & (b >= 118)
         & ((r - g) >= 18) & ((r - g) <= 68)
+        & ((r - b) >= 16)
         & (np.abs(g - b) <= 16)
         & (hsv[:, :, 1] <= 74)
     )
@@ -2645,7 +2646,10 @@ def _trim_discard_tile_face(crop_bgr: np.ndarray, south_edge: str) -> Tuple[np.n
     if white_vals.size < 8:
         return crop_bgr, float(np.percentile(v_ch, 85))
 
-    face_v = float(np.percentile(white_vals, 85))
+    # 排除宝牌流光/镜面高光像素 (V>=246) 对基准象牙白亮度的拉偏，防止 3D 侧壁剥离误吞正常牌面
+    non_glare_vals = white_vals[white_vals < 246]
+    ref_white_vals = non_glare_vals if non_glare_vals.size >= max(8, int(white_vals.size * 0.25)) else white_vals
+    face_v = float(np.percentile(ref_white_vals, 85))
 
     def _scan_trim(edge: str, max_frac: float, v_ratio: float) -> int:
         if edge in ("top", "bottom"):
@@ -3147,7 +3151,9 @@ def segment_discard_rivers(
                 if ref_b > ref_a:
                     ref_vals = v_row[:, ref_a:ref_b][s_row[:, ref_a:ref_b] < 74]
                     if ref_vals.size >= 12:
-                        fv0 = float(np.percentile(ref_vals, 85))
+                        ng_vals = ref_vals[ref_vals < 246]
+                        use_vals = ng_vals if ng_vals.size >= max(8, int(ref_vals.size * 0.25)) else ref_vals
+                        fv0 = float(np.percentile(use_vals, 85))
                         trim_lim = min(rel_end - int(round(0.45 * tw_nom)), rel_start + int(round(0.08 * S)))
                         while rel_start < trim_lim and float(np.percentile(v_row[:, rel_start], 80)) < fv0 * 0.90:
                             rel_start += 1
@@ -3160,7 +3166,9 @@ def segment_discard_rivers(
                 if ref_b > ref_a:
                     ref_vals = v_row[:, ref_a:ref_b][s_row[:, ref_a:ref_b] < 74]
                     if ref_vals.size >= 12:
-                        fvn = float(np.percentile(ref_vals, 85))
+                        ng_vals = ref_vals[ref_vals < 246]
+                        use_vals = ng_vals if ng_vals.size >= max(8, int(ref_vals.size * 0.25)) else ref_vals
+                        fvn = float(np.percentile(use_vals, 85))
                         trim_lim = max(rel_start + int(round(0.45 * tw_nom)), rel_end - int(round(0.08 * S)))
                         while rel_end > trim_lim and float(np.percentile(v_row[:, rel_end - 1], 80)) < fvn * 0.90:
                             rel_end -= 1
@@ -3484,7 +3492,8 @@ def segment_player_melds(
             bbx, bby, bbw, bbh, barea = b_stats[blbl]
             if bbw >= min_back_w and bbh >= min_back_h and barea >= min_back_w * min_back_h * 0.55:
                 sub_f = float((face_roi[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
-                if sub_f < 0.25 and bool(face_horiz[bbx:bbx + bbw].any()):
+                sub_raw_b = float((back_raw[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
+                if (sub_f < 0.25 or (sub_f < 0.48 and sub_raw_b >= 0.30)) and bool(face_horiz[bbx:bbx + bbw].any()):
                     sub_b = (b_lbls[bby:bby + bbh, bbx:bbx + bbw] == blbl)
                     back_roi_base[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw][sub_b] = 255
 
@@ -3583,7 +3592,8 @@ def segment_player_melds(
         h_ref_pool = h_local[non_stacked] if non_stacked.any() else h_local[valid_cols]
         h_up_ref = float(np.percentile(h_ref_pool, 80))
 
-        # 逐列标注：'S' 加杠上下叠牌、'H' 横置吃碰杠、'U' 直立牌、'.' 空隙
+        # 逐列标注：'S' 加杠上下叠牌、'H' 横置吃碰杠、'B' 暗杠牌背、'U' 直立牌面、'.' 空隙
+        seg_back_col = (back_roi_base[:, rel_start:rel_end] > 0).mean(axis=0) > 0.20
         labels: List[str] = []
         for i in range(rw_seg):
             if not valid_cols[i]:
@@ -3594,6 +3604,8 @@ def segment_player_melds(
                 labels.append("S")
             elif hl <= h_up_ref - 0.032 * S:
                 labels.append("H")
+            elif seg_back_col[i]:
+                labels.append("B")
             else:
                 labels.append("U")
 
@@ -3673,7 +3685,7 @@ def segment_player_melds(
         for lbl, ra, rb in merged_runs:
             run_x1 = x_origin_abs + ra
             run_x2 = x_origin_abs + rb
-            tw_nom = tw_up if lbl == "U" else tw_side
+            tw_nom = tw_up if lbl in ("U", "B") else tw_side
             sub_ivs = _split_river_upright_span(run_x1, run_x2, tw_nom, seam_sig, x_origin_abs)
             for tx1, tx2, _ in sub_ivs:
                 if tx2 - tx1 < 10:
@@ -3733,10 +3745,13 @@ def segment_player_melds(
                 if ty2 - ty1 < 12:
                     continue
                 quad_s, bbox_s = _project_rect(tx1, ty1, tx2, ty2, rot_code)
-                if lbl == "U":
+                if lbl == "B":
+                    kind, tile_info = "back", _make_meld_tile_info(None, quad_s, bbox_s, is_face_down=True)
+                elif lbl == "U":
                     sub_back = float((w_back_roi[ty1 - ya:ty2 - ya, tx1 - xa:tx2 - xa] > 0).mean())
+                    sub_back_filled = float((back_roi_base[ty1 - ya:ty2 - ya, tx1 - xa:tx2 - xa] > 0).mean())
                     sub_face = float((w_face_roi[ty1 - ya:ty2 - ya, tx1 - xa:tx2 - xa] > 0).mean())
-                    if sub_back > 0.36 and sub_face < 0.28:
+                    if (sub_back > 0.36 and sub_face < 0.28) or (sub_back_filled > 0.55 and sub_back > 0.26 and sub_face < 0.45):
                         kind, tile_info = "back", _make_meld_tile_info(None, quad_s, bbox_s, is_face_down=True)
                     else:
                         clean_crop, _ = _trim_discard_tile_face(
@@ -4178,7 +4193,7 @@ class RiichiTileClassifier:
             bonuses["五"] += 0.12
         if bot_half_center < 0.05 and len(bands) >= 1 and top_w_ratio > 0.58:
             bonuses["六"] += 0.14
-        if (bot_tip_center < 0.06 and top_w_ratio < 0.42 and ar < 0.72) or (bot_tip_center < 0.08 and row_max > 0.65 and ar < 0.85):
+        if (bot_tip_center < 0.06 and top_w_ratio < 0.42 and row_max > 0.55 and ar < 0.72) or (bot_tip_center < 0.08 and row_max > 0.65 and ar < 0.85):
             bonuses["六"] += 0.24
         if bot_half_center < 0.04 and top_w_ratio < 0.58 and holes == 0:
             bonuses["八"] += 0.22
@@ -4523,7 +4538,7 @@ class RiichiTileClassifier:
             return self._classify_cool_tile(cool, W, H, g_frac, d_frac, r_frac)
 
         # 分支 D：红+冷混合色牌面 -> 万子(1m~9m) / 筒子(1p,3p,5p,6p,7p,9p) / 索子(1s,5s,7s,9s)
-        return self._classify_mixed_red_cool_tile(is_ink, red, green, pure_dark, cool, W, H, g_frac, d_frac)
+        return self._classify_mixed_red_cool_tile(is_ink, red, green, pure_dark, cool, absorb, W, H, g_frac, d_frac)
 
     def _classify_all_red_tile(self, red: np.ndarray, W: int, H: int) -> Tuple[str, float]:
         """分支 A：识别全红牌面 -> 红中 (7z) 或 赤五 (0m / 0p / 0s)。"""
@@ -4555,12 +4570,21 @@ class RiichiTileClassifier:
                 bot_rel_span = float(bot_xs_b.max() - bot_xs_b.min() + 1) / float(rw_a)
                 if top_rel_span < 0.48 and bot_rel_span < 0.36:
                     return "7z", 0.97
+                # 兼容上部带装饰笔触的艺术字体“中”：底部1/3仍唯一表现为居中窄竖杆（0m/0p/0s底部皆满宽）
+                bot_r_density = float(red[int(0.66 * H):, :].mean())
+                mid_r_density = float(red[int(0.30 * H):int(0.65 * H), :].mean())
+                if bot_r_span < 0.28 and bot_rel_span < 0.30 and bot_r_density < 0.22 and mid_r_density > 0.15:
+                    return "7z", 0.96
 
         # 赤五万 vs 赤五筒 / 赤五索
         sym_ud_r = self._sym_iou(red, axis=0)
         mid_y_r = self._center_valley_y(red, half_win=10)
         center_r = float(red[int(0.38 * H):int(0.62 * H), int(0.34 * W):int(0.66 * W)].mean())
-        is_five_pattern = (sym_ud_r >= 0.60 and mid_y_r >= 0.10 and center_r >= 0.40)
+        is_five_pattern = (
+            mid_y_r >= 0.10
+            and center_r >= 0.40
+            and (sym_ud_r >= 0.60 or (mid_y_r >= 0.22 and center_r >= 0.55))
+        )
 
         top_center_red = float(red[int(0.10 * H):int(0.34 * H), int(0.43 * W):int(0.57 * W)].mean())
         bot_center_red = float(red[int(0.64 * H):int(0.90 * H), int(0.43 * W):int(0.57 * W)].mean())
@@ -4634,6 +4658,7 @@ class RiichiTileClassifier:
 
         tight_mid_y = 1.0
         top_wh = 1.0
+        bot_wh = 1.0
         if len(ys) >= 6:
             ty1_c, ty2_c = int(ys.min()), int(ys.max()) + 1
             tx1_c, tx2_c = int(xs.min()), int(xs.max()) + 1
@@ -4644,13 +4669,18 @@ class RiichiTileClassifier:
             thy, thx = np.where(top_half)
             if len(thy) >= 4:
                 top_wh = float(thx.max() - thx.min() + 1) / float(max(1, thy.max() - thy.min() + 1))
+            bot_half = tight_c[min(th_t - 2, th_t // 2):, :]
+            bhy, bhx = np.where(bot_half)
+            if len(bhy) >= 4:
+                bot_wh = float(bhx.max() - bhx.min() + 1) / float(max(1, bhy.max() - bhy.min() + 1))
 
+        max_half_wh = max(top_wh, bot_wh)
         if mid_y < 0.035 and tight_mid_y < 0.08 and (
             (mid_x < 0.06 and x_span > 0.45)
-            or (x_span >= 0.80 and top_wh >= 1.50)
+            or (x_span >= 0.80 and max_half_wh >= 1.50)
         ):
             return "4p", 0.97
-        if mid_y < 0.035 and mid_x >= 0.06 and top_wh < 1.50:
+        if mid_y < 0.035 and mid_x >= 0.06 and max_half_wh < 1.50:
             return "2p", 0.97
 
         side_col_max = max(
@@ -4672,7 +4702,8 @@ class RiichiTileClassifier:
 
     def _classify_mixed_red_cool_tile(
         self, is_ink: np.ndarray, red: np.ndarray, green: np.ndarray,
-        pure_dark: np.ndarray, cool: np.ndarray, W: int, H: int, g_frac: float, d_frac: float,
+        pure_dark: np.ndarray, cool: np.ndarray, absorb: np.ndarray,
+        W: int, H: int, g_frac: float, d_frac: float,
     ) -> Tuple[str, float]:
         """分支 D：识别红+冷混合色牌面 -> 万子(1m~9m) / 筒子(1p,3p,5p,6p,7p,9p) / 索子(1s,5s,7s,9s)。"""
         red_tot = float(max(int(red.sum()), 1))
@@ -4686,11 +4717,37 @@ class RiichiTileClassifier:
         # D1. 上冷下红：万子 (1m~9m) 或 6p / 7p
         if red_top_share < 0.14 and red_bot_share > 0.82 and (cool_top_share > 0.62 or cool_top_60 > 0.78):
             bot_red_roi = red[int(0.48 * H):int(0.94 * H), :]
-            bot_red_valley = self._center_valley_x(bot_red_roi, half_win=3)
-            if bot_red_valley < 0.045 and g_frac < 0.45 and self._sym_iou(bot_red_roi, axis=1) > 0.52:
+            bot_red_xs = np.where(bot_red_roi)[1]
+            bot_red_bbox = (
+                bot_red_roi[:, int(bot_red_xs.min()):int(bot_red_xs.max()) + 1]
+                if len(bot_red_xs) >= 8 and (int(bot_red_xs.max()) - int(bot_red_xs.min()) + 1) >= 24
+                else bot_red_roi
+            )
+            bot_red_valley = min(
+                self._center_valley_x(bot_red_roi, half_win=3),
+                self._center_valley_x(bot_red_bbox, half_win=3),
+            )
+            bot_red_sym = max(self._sym_iou(bot_red_roi, axis=1), self._sym_iou(bot_red_bbox, axis=1))
+            bb_mid_r = bot_red_bbox.shape[1] // 2
+            bot_red_col_min = float(
+                bot_red_bbox.mean(axis=0)[max(0, bb_mid_r - 6):min(bot_red_bbox.shape[1], bb_mid_r + 7)].min()
+            ) if bot_red_bbox.shape[1] >= 12 else 1.0
+            if g_frac < 0.45 and (
+                (bot_red_valley < 0.045 and bot_red_sym > 0.52)
+                or (bot_red_col_min < 0.07 and bot_red_sym > 0.68)
+            ):
                 top_cool_roi = cool[int(0.05 * H):int(0.47 * H), :]
-                top_cool_valley = self._center_valley_x(top_cool_roi, half_win=4)
-                top_cool_sym = self._sym_iou(top_cool_roi, axis=1)
+                top_cool_xs = np.where(top_cool_roi)[1]
+                top_cool_bbox = (
+                    top_cool_roi[:, int(top_cool_xs.min()):int(top_cool_xs.max()) + 1]
+                    if len(top_cool_xs) >= 8 and (int(top_cool_xs.max()) - int(top_cool_xs.min()) + 1) >= 24
+                    else top_cool_roi
+                )
+                top_cool_valley = min(
+                    self._center_valley_x(top_cool_roi, half_win=4),
+                    self._center_valley_x(top_cool_bbox, half_win=4),
+                )
+                top_cool_sym = max(self._sym_iou(top_cool_roi, axis=1), self._sym_iou(top_cool_bbox, axis=1))
                 if top_cool_valley < 0.035 or top_cool_sym > 0.65:
                     return "6p", 0.96
                 return "7p", 0.96
@@ -4700,6 +4757,13 @@ class RiichiTileClassifier:
             top_numeral_mask = pure_dark[:top_cut, :].copy()
             if int(top_numeral_mask.sum()) < 12:
                 top_numeral_mask = cool[:top_cut, :].copy()
+            # 强黑字迹下按峰值暗度自适应收紧阈值，剥离紧贴数字外围的柔和倒角/宝牌暗影晕边
+            if top_numeral_mask.any():
+                p90_abs = float(np.percentile(absorb[:top_cut, :][top_numeral_mask], 90))
+                if p90_abs >= 165.0:
+                    tightened = top_numeral_mask & (absorb[:top_cut, :] >= max(48.0, 0.42 * p90_abs))
+                    if int(tightened.sum()) >= 12:
+                        top_numeral_mask = tightened
             n_tn, lbl_tn, st_tn, _ = cv2.connectedComponentsWithStats(top_numeral_mask.astype(np.uint8), connectivity=8)
             for tl in range(1, n_tn):
                 tx_n, ty_n, tw_n, th_n, _ = st_tn[tl]
@@ -4772,8 +4836,14 @@ class RiichiTileClassifier:
                 return "5s", 0.96
             return "5p", 0.96
 
-        diag1_ok = (min(tl, br) > 0.065) and (max(tr, bl) < 0.025)
-        diag2_ok = (min(tr, bl) > 0.065) and (max(tl, br) < 0.025)
+        diag1_ok = (
+            (min(tl, br) > 0.065 and max(tr, bl) < 0.025)
+            or (min(tl, br) > 0.25 and max(tr, bl) < 0.08 and min(tr, bl) < 0.015)
+        )
+        diag2_ok = (
+            (min(tr, bl) > 0.065 and max(tl, br) < 0.025)
+            or (min(tr, bl) > 0.25 and max(tl, br) < 0.08 and min(tl, br) < 0.015)
+        )
         if (diag1_ok or diag2_ok) and red_mid_row_share > 0.60:
             return "3p", 0.97
 
