@@ -2051,16 +2051,15 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
     ]
     standing_blocks.sort(key=lambda b: b[0])
 
-    # 若存在宽度接近单张牌的独立块（如右侧自摸牌），优先用其宽度校准单牌节距；否则融合牌高比例与16:9画布标准牌宽比例
+    # 若存在宽度接近单张牌的独立块（如右侧自摸牌），优先用其宽度校准单牌节距；
+    # 同时以先验节距护栏防止悬停光晕/3D缩放偏宽的独立块污染主手牌节距估算
+    prior_pitch = 0.5 * (0.722 * ref_face_h) + 0.5 * (0.0458 * sw)
     single_widths = [
         (b[2] - b[0]) for b in standing_blocks
         if 0.60 * ref_face_h <= (b[2] - b[0]) <= 0.86 * ref_face_h
+        and 0.82 * prior_pitch <= (b[2] - b[0]) <= 1.12 * prior_pitch
     ]
-    est_pitch = (
-        float(np.median(single_widths))
-        if single_widths
-        else (0.5 * (0.722 * ref_face_h) + 0.5 * (0.0458 * sw))
-    )
+    est_pitch = float(np.median(single_widths)) if single_widths else prior_pitch
 
     # 以最宽主手牌块为锚点，过滤左侧离散杂块及右侧过远/非单张摸牌的副露或UI块
     main_idx = max(range(len(standing_blocks)), key=lambda idx: standing_blocks[idx][2] - standing_blocks[idx][0])
@@ -2205,8 +2204,10 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
             else:
                 ty1_rel, ty2_rel = 0, by2 - by1
 
-            if (ty2_rel - ty1_rel) > med_h * 1.12:
-                ty1_rel = ty2_rel - int(round(med_h))
+            if n_tiles == 1 and (ty2_rel - ty1_rel) > ref_face_h * 1.06:
+                ty1_rel = max(0, ty2_rel - int(round(ref_face_h)))
+            elif (ty2_rel - ty1_rel) > med_h * 1.12:
+                ty1_rel = max(0, ty2_rel - int(round(med_h)))
             block_ys_rel.append((tx1_rel, ty1_rel, tx2_rel, ty2_rel))
 
         # 恢复被宝牌斜向暗影截断底边或顶边的单牌高度（不影响正常高度的悬停弹起牌）
@@ -2247,7 +2248,21 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
                 is_drawn = True
         results.append(((x1, y1, x2, y2), is_drawn))
 
-    if 1 <= len(results) <= 13 and not results[-1][1]:
+    if len(results) >= 2 and results[-1][1]:
+        # 若悬停/选中抬起的摸牌顶部触及主 ROI 上沿 ry1 或高度因截断/顶棱并入发生畸变，改用无上沿截断的探测框精确还原
+        _, dy1, _, dy2 = results[-1][0]
+        dh = dy2 - dy1
+        top_clipped = dy1 <= ry1 + 2
+        if top_clipped or dh < ref_face_h * 0.94 or dh > ref_face_h * 1.06:
+            probed_drawn = _probe_drawn_tile_right_of_hand(stage_bgr, results[:-1])
+            if probed_drawn is not None:
+                _, py1_d, _, py2_d = probed_drawn[0]
+                ph_d = py2_d - py1_d
+                if (ref_face_h * 0.88 <= ph_d <= ref_face_h * 1.14) and (
+                    top_clipped or abs(ph_d - ref_face_h) < abs(dh - ref_face_h)
+                ):
+                    results[-1] = probed_drawn
+    elif 1 <= len(results) <= 13 and not results[-1][1]:
         probed_drawn = _probe_drawn_tile_right_of_hand(stage_bgr, results)
         if probed_drawn is not None:
             results.append(probed_drawn)
@@ -2260,7 +2275,7 @@ def _probe_drawn_tile_right_of_hand(
     hand_results: Sequence[Tuple[Tuple[int, int, int, int], bool]],
 ) -> Optional[Tuple[Tuple[int, int, int, int], bool]]:
     """
-    当主连通域流程未检出右侧独立摸牌时（例如 1s 等深色图案贴边导致 floodFill 泄入牌内），
+    当主连通域流程未检出右侧独立摸牌或悬停抬起摸牌触及主 ROI 上沿被截断时（含深色图案贴边、选中抬高、粉色宝牌），
     基于已有手牌几何尺度和白底亮度，在最后一手牌右侧窄带内精确探测第 14 张（或副露后第 11/8/5/2 张）摸牌。
     若右侧为空白桌面、远端副露或高度不符的 UI 元素，严格返回 None。
     """
@@ -2285,34 +2300,52 @@ def _probe_drawn_tile_right_of_hand(
 
     px1 = last_x2 + max(2, int(round(0.10 * tile_w)))
     px2 = min(sw - 1, last_x2 + int(round(1.90 * tile_w)))
-    py1 = max(0, y_top_med - int(round(0.42 * tile_h)))
-    py2 = min(sh, y_bot_med + int(round(0.12 * tile_h)))
+    # 向上预留至多 0.85 * tile_h 的空间，完整覆盖选中/悬停/摸牌下落动画中的抬高摸牌
+    py1 = max(0, y_top_med - int(round(0.85 * tile_h)))
+    py2 = min(sh, y_bot_med + int(round(0.15 * tile_h)))
     if (px2 - px1) < 0.85 * tile_w or (py2 - py1) < 0.85 * tile_h:
         return None
 
     probe_bgr = stage_bgr[py1:py2, px1:px2]
     p_hsv = cv2.cvtColor(probe_bgr, cv2.COLOR_BGR2HSV)
     p_bgr_i16 = probe_bgr.astype(np.int16)
-    p_chroma = p_bgr_i16.max(axis=2) - p_bgr_i16.min(axis=2)
+    p_b = p_bgr_i16[:, :, 0]
+    p_g = p_bgr_i16[:, :, 1]
+    p_r = p_bgr_i16[:, :, 2]
+    p_chroma = np.maximum(np.maximum(p_b, p_g), p_r) - np.minimum(np.minimum(p_b, p_g), p_r)
 
     v_min = max(122, min(168, int(round(hand_face_v * 0.62))))
-    p_ivory = (p_hsv[:, :, 2] >= v_min) & (p_hsv[:, :, 1] <= 38) & (p_chroma <= 38)
+    p_neutral = (p_hsv[:, :, 2] >= v_min) & (p_hsv[:, :, 1] <= 46) & (p_chroma <= 46)
+    # 兼容粉红/暖色宝牌光效底色（与牌河白底掩码的宝牌色域保持一致）
+    p_pink_dora = (
+        (p_hsv[:, :, 2] >= v_min)
+        & (p_r >= max(160, v_min + 20))
+        & (p_g >= max(110, v_min - 20))
+        & (p_b >= max(105, v_min - 25))
+        & ((p_r - p_g) >= 14) & ((p_r - p_g) <= 72)
+        & ((p_r - p_b) >= 12)
+        & (np.abs(p_g - p_b) <= 20)
+        & (p_hsv[:, :, 1] <= 76)
+    )
+    p_ivory = p_neutral | p_pink_dora
     p_clean = cv2.morphologyEx(p_ivory.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
 
-    # 先过滤掉牌间高亮竖条/小噪点，再轻微闭运算将因深色图案分割成多段的同一张单牌重新连成整块
+    # 先过滤掉牌间高亮竖条/小噪点，同时保留 9p/8m 等宽横纹牌面切分出的整宽水平白带，再闭运算还原完整单牌
     n_pre, lbl_pre, st_pre, _ = cv2.connectedComponentsWithStats(p_clean, connectivity=8)
     filtered_fg = np.zeros_like(p_clean)
     min_pre_area = tile_w * tile_h * 0.14
     min_pre_h = tile_h * 0.52
+    min_band_w = tile_w * 0.55
+    min_band_area = tile_w * tile_h * 0.06
     for lbl in range(1, n_pre):
-        _, _, _, ch_i, area_i = st_pre[lbl]
-        if area_i >= min_pre_area or ch_i >= min_pre_h:
+        _, _, cw_i, ch_i, area_i = st_pre[lbl]
+        if area_i >= min_pre_area or ch_i >= min_pre_h or (cw_i >= min_band_w and area_i >= min_band_area):
             filtered_fg[lbl_pre == lbl] = 255
 
     if int((filtered_fg > 0).sum()) < int(tile_w * tile_h * 0.25):
         return None
 
-    close_h = max(5, int(round(0.14 * tile_h)))
+    close_h = max(5, int(round(0.24 * tile_h)))
     close_w = max(5, int(round(0.14 * tile_w)))
     merged = cv2.morphologyEx(filtered_fg, cv2.MORPH_CLOSE, np.ones((close_h, close_w), dtype=np.uint8))
 
@@ -2329,15 +2362,32 @@ def _probe_drawn_tile_right_of_hand(
             cw_adj = int(full_cols[-1]) - int(full_cols[0]) + 1
             cx, cw = cx_adj, cw_adj
 
+        # 剥离顶部/底部贴附的 3D 顶棱或悬停高亮边缘，防止抬起摸牌的牌面纵向上下偏移
+        sub_iv_v = p_ivory[cy:cy + ch, cx:cx + cw]
+        full_rows = np.where(sub_iv_v.sum(axis=1) >= tile_w * 0.45)[0]
+        if len(full_rows) >= 4 and (int(full_rows[-1]) - int(full_rows[0]) + 1) >= tile_h * 0.85:
+            cy_adj = int(cy) + int(full_rows[0])
+            ch_adj = int(full_rows[-1]) - int(full_rows[0]) + 1
+            cy, ch = cy_adj, ch_adj
+        if tile_h * 1.06 < ch <= tile_h * 1.32:
+            trim_h = int(round(tile_h))
+            cy = int(cy) + int(ch) - trim_h
+            ch = trim_h
+
         gx1, gy1, gx2, gy2 = px1 + int(cx), py1 + int(cy), px1 + int(cx + cw), py1 + int(cy + ch)
         gap = gx1 - last_x2
-        if not (0.12 * tile_w <= gap <= 0.78 * tile_w):
+        if not (0.10 * tile_w <= gap <= 0.78 * tile_w):
             continue
-        if not (0.78 * tile_w <= cw <= 1.22 * tile_w):
+        if not (0.78 * tile_w <= cw <= 1.28 * tile_w):
             continue
         if not (0.85 * tile_h <= ch <= 1.18 * tile_h):
             continue
-        if abs(gy2 - y_bot_med) > 0.40 * tile_h or gy1 < (y_top_med - 0.42 * tile_h):
+        # 非对称纵向范围：允许向上抬起至多 ~0.80 * tile_h，同时拒绝向下错位或脱离手牌带过远的上方 UI
+        if (
+            gy1 < (y_top_med - 0.82 * tile_h)
+            or gy2 < (y_top_med + 0.15 * tile_h)
+            or gy2 > (y_bot_med + 0.18 * tile_h)
+        ):
             continue
 
         box_iv = p_ivory[cy:cy + ch, cx:cx + cw]
@@ -4874,6 +4924,17 @@ class RiichiTileClassifier:
 SUIT_OFFSETS = {"m": 0, "p": 9, "s": 18, "z": 27}
 ORPHAN_INDICES = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
 HONOR_NAMES = ("东", "南", "西", "北", "白", "发", "中")
+_POW5: Tuple[int, ...] = (1, 5, 25, 125, 625, 3125, 15625, 78125, 390625)
+_IS_ORPHAN: Tuple[bool, ...] = tuple(i in ORPHAN_INDICES for i in range(34))
+_CODE_TO_IDX: Dict[str, int] = {
+    **{f"{d}m": d - 1 for d in range(1, 10)},
+    **{f"{d}p": 9 + d - 1 for d in range(1, 10)},
+    **{f"{d}s": 18 + d - 1 for d in range(1, 10)},
+    **{f"{d}z": 27 + d - 1 for d in range(1, 8)},
+    "0m": 4,
+    "0p": 13,
+    "0s": 22,
+}
 
 # 用于识别并清理上一次运行自动追加在注释末尾的统计标签，保证重复运行不叠加
 AUTO_INFO_RE = re.compile(
@@ -4923,12 +4984,288 @@ def parse_tiles(notation: str) -> List[int]:
     return counts
 
 
+def _norm_suit_code(code: int) -> int:
+    """将单一数牌花色的 base-5 编码右移去除低位 0，利用平移不变性大幅压缩 DP 状态空间。"""
+    if code <= 0:
+        return 0
+    while code % 5 == 0:
+        code //= 5
+    return code
+
+
+def _encode_suit_counts(counts: Sequence[int], offset: int) -> int:
+    """将 counts[offset : offset + 9]（每项 0..4）编码为 base-5 整数。"""
+    return (
+        counts[offset]
+        + counts[offset + 1] * 5
+        + counts[offset + 2] * 25
+        + counts[offset + 3] * 125
+        + counts[offset + 4] * 625
+        + counts[offset + 5] * 3125
+        + counts[offset + 6] * 15625
+        + counts[offset + 7] * 78125
+        + counts[offset + 8] * 390625
+    )
+
+
+@lru_cache(maxsize=None)
+def _suit_dp_code(code: int) -> Tuple[Tuple[int, int], ...]:
+    """
+    计算已归一化（code == 0 或 code % 5 != 0）单花色 base-5 编码的帕累托最优 (面子数, 搭子数) 列表。
+    利用 2*m + min(t, M - m) = m + min(m + t, M) 对 (m, m+t) 的单调性过滤被严格支配的状态。
+    """
+    if code == 0:
+        return ((0, 0),)
+
+    c0 = code % 5
+    r1 = code // 5
+    c1 = r1 % 5
+    c2 = (r1 // 5) % 5
+
+    # 快速通道：当前最低位牌与后续牌距离 >= 3（c1 == c2 == 0），无法组成顺子/两面/嵌张
+    if c1 == 0 and c2 == 0:
+        rest = _norm_suit_code(r1 // 25)
+        sub = _suit_dp_code(rest)
+        if c0 == 1:
+            return sub
+        if c0 == 2:
+            return tuple((m, t + 1) for m, t in sub)
+        if c0 == 3:
+            return tuple((m + 1, t) for m, t in sub if m < 4)
+        # c0 == 4: 可拆为 1 刻子 (1, 0) 或 2 对子搭子 (0, 2)
+        best4 = [-1, -1, -1, -1, -1]
+        for m, t in sub:
+            if m < 4 and t > best4[m + 1]:
+                best4[m + 1] = t
+            nt = t + 2
+            if nt > best4[m]:
+                best4[m] = nt
+        res4: List[Tuple[int, int]] = []
+        max_mt4 = -1
+        for m in range(4, -1, -1):
+            t = best4[m]
+            if t >= 0 and (m + t) > max_mt4:
+                res4.append((m, t))
+                max_mt4 = m + t
+        return tuple(res4)
+
+    best = [-1, -1, -1, -1, -1]
+
+    def _merge(nc: int, dm: int, dt: int) -> None:
+        while nc and (nc % 5 == 0):
+            nc //= 5
+        for m, t in _suit_dp_code(nc):
+            nm = m + dm
+            if nm <= 4:
+                nt = t + dt
+                if nt > best[nm]:
+                    best[nm] = nt
+
+    # 1. 刻子 (0, 0, 0)
+    if c0 >= 3:
+        _merge(code - 3, 1, 0)
+    # 2. 顺子 (0, 1, 2)
+    if c1 >= 1 and c2 >= 1:
+        _merge(code - 31, 1, 0)
+    # 3. 对子搭子 (0, 0)
+    if c0 >= 2:
+        _merge(code - 2, 0, 1)
+    # 4. 两面/边张搭子 (0, 1)
+    if c1 >= 1:
+        _merge(code - 6, 0, 1)
+    # 5. 嵌张搭子 (0, 2)
+    if c2 >= 1:
+        _merge(code - 26, 0, 1)
+    # 6. 将当前牌作为孤张跳过
+    _merge(code - 1, 0, 0)
+
+    res: List[Tuple[int, int]] = []
+    max_mt = -1
+    for m in range(4, -1, -1):
+        t = best[m]
+        if t >= 0 and (m + t) > max_mt:
+            res.append((m, t))
+            max_mt = m + t
+    return tuple(res)
+
+
+@lru_cache(maxsize=None)
+def _suit_pair_dp(
+    code: int,
+) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int], ...]]:
+    """
+    返回已归一化单花色 base-5 编码的 (不取雀头的帕累托 (m, t), 取 1 对雀头的帕累托 (m, t))。
+    """
+    if code == 0:
+        return (((0, 0),), ())
+
+    np_res = _suit_dp_code(code)
+
+    best_wp = [-1, -1, -1, -1, -1]
+    has_wp = False
+    tmp = code
+    p5 = 1
+    while tmp:
+        d = tmp % 5
+        if d >= 2:
+            has_wp = True
+            nc = code - 2 * p5
+            while nc and (nc % 5 == 0):
+                nc //= 5
+            for m, t in _suit_dp_code(nc):
+                if t > best_wp[m]:
+                    best_wp[m] = t
+        tmp //= 5
+        p5 *= 5
+
+    if not has_wp:
+        return (np_res, ())
+
+    wp_list: List[Tuple[int, int]] = []
+    max_mt = -1
+    for m in range(4, -1, -1):
+        t = best_wp[m]
+        if t >= 0 and (m + t) > max_mt:
+            wp_list.append((m, t))
+            max_mt = m + t
+    return (np_res, tuple(wp_list))
+
+
+def _honor_pair_dp(
+    counts: Sequence[int],
+) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int], ...]]:
+    """O(1) 计算字牌（索引 27..33）在不取雀头与取 1 对雀头下的帕累托 (m, t) 组合。"""
+    h_m = 0
+    h_t = 0
+    has2 = False
+    has3 = False
+    has4 = False
+    for i in range(27, 34):
+        x = counts[i]
+        if x == 2:
+            h_t += 1
+            has2 = True
+        elif x == 3:
+            h_m += 1
+            has3 = True
+        elif x == 4:
+            h_m += 1
+            has4 = True
+    np_z = ((h_m, h_t),)
+    if has2 and has4:
+        return (np_z, ((h_m, h_t - 1), (h_m - 1, h_t + 1)))
+    if has2:
+        return (np_z, ((h_m, h_t - 1),))
+    if has4:
+        return (np_z, ((h_m - 1, h_t + 1),))
+    if has3:
+        return (np_z, ((h_m - 1, h_t),))
+    return (np_z, ())
+
+
+def _combine_pair_groups(
+    a: Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int], ...]],
+    b: Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int], ...]],
+) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int], ...]]:
+    """合并两组花色的 (无雀头, 含雀头) 帕累托前沿。"""
+    a_np, a_wp = a
+    b_np, b_wp = b
+
+    best_np = [-1, -1, -1, -1, -1]
+    for m1, t1 in a_np:
+        for m2, t2 in b_np:
+            m = m1 + m2
+            if m <= 4:
+                t = t1 + t2
+                if t > best_np[m]:
+                    best_np[m] = t
+    np_list: List[Tuple[int, int]] = []
+    max_mt = -1
+    for m in range(4, -1, -1):
+        t = best_np[m]
+        if t >= 0 and (m + t) > max_mt:
+            np_list.append((m, t))
+            max_mt = m + t
+
+    if not a_wp and not b_wp:
+        return (tuple(np_list), ())
+
+    best_wp = [-1, -1, -1, -1, -1]
+    for m1, t1 in a_wp:
+        for m2, t2 in b_np:
+            m = m1 + m2
+            if m <= 4:
+                t = t1 + t2
+                if t > best_wp[m]:
+                    best_wp[m] = t
+    for m1, t1 in a_np:
+        for m2, t2 in b_wp:
+            m = m1 + m2
+            if m <= 4:
+                t = t1 + t2
+                if t > best_wp[m]:
+                    best_wp[m] = t
+    wp_list: List[Tuple[int, int]] = []
+    max_mt = -1
+    for m in range(4, -1, -1):
+        t = best_wp[m]
+        if t >= 0 and (m + t) > max_mt:
+            wp_list.append((m, t))
+            max_mt = m + t
+
+    return (tuple(np_list), tuple(wp_list))
+
+
+def _min_shanten_from_two(
+    a_np: Tuple[Tuple[int, int], ...],
+    a_wp: Tuple[Tuple[int, int], ...],
+    b_np: Tuple[Tuple[int, int], ...],
+    b_wp: Tuple[Tuple[int, int], ...],
+    max_melds: int,
+) -> int:
+    """由两组互补花色前沿直接求标准胡牌型最小向听数（零字典分配）。"""
+    two_m = 2 * max_melds
+    best = two_m
+    for m1, t1 in a_np:
+        for m2, t2 in b_np:
+            m = m1 + m2
+            t = t1 + t2
+            rem = max_melds - m
+            eff_t = t if t < rem else rem
+            s = two_m - 2 * m - eff_t
+            if s < best:
+                best = s
+    two_m_p = two_m - 1
+    for m1, t1 in a_wp:
+        for m2, t2 in b_np:
+            m = m1 + m2
+            t = t1 + t2
+            rem = max_melds - m
+            eff_t = t if t < rem else rem
+            s = two_m_p - 2 * m - eff_t
+            if s < best:
+                best = s
+    for m1, t1 in a_np:
+        for m2, t2 in b_wp:
+            m = m1 + m2
+            t = t1 + t2
+            rem = max_melds - m
+            eff_t = t if t < rem else rem
+            s = two_m_p - 2 * m - eff_t
+            if s < best:
+                best = s
+    return best
+
+
 @lru_cache(maxsize=None)
 def _suit_dp(counts: Tuple[int, ...]) -> Tuple[Tuple[int, int], ...]:
     """
     计算单一数牌花色(9张牌)所有帕累托最优的 (面子数, 搭子数) 组合。
-    使用记忆化搜索保证速度和精确性。
+    兼容外部直接调用；常规合法牌数（每张 0..4 且总张数 <= 14）直接委托至 base-5 极速 DP。
     """
+    if len(counts) == 9 and max(counts) <= 4 and min(counts) >= 0 and sum(counts) <= 14:
+        return _suit_dp_code(_norm_suit_code(_encode_suit_counts(counts, 0)))
+
     idx = -1
     for i, c in enumerate(counts):
         if c > 0:
@@ -4946,14 +5283,10 @@ def _suit_dp(counts: Tuple[int, ...]) -> Tuple[Tuple[int, int], ...]:
                 best[nm] = nt
 
     arr = list(counts)
-
-    # 1. 刻子 (i, i, i)
     if arr[idx] >= 3:
         arr[idx] -= 3
         merge(_suit_dp(tuple(arr)), 1, 0)
         arr[idx] += 3
-
-    # 2. 顺子 (i, i+1, i+2)
     if idx <= 6 and arr[idx + 1] >= 1 and arr[idx + 2] >= 1:
         arr[idx] -= 1
         arr[idx + 1] -= 1
@@ -4962,73 +5295,66 @@ def _suit_dp(counts: Tuple[int, ...]) -> Tuple[Tuple[int, int], ...]:
         arr[idx] += 1
         arr[idx + 1] += 1
         arr[idx + 2] += 1
-
-    # 3. 对子搭子 (i, i)
     if arr[idx] >= 2:
         arr[idx] -= 2
         merge(_suit_dp(tuple(arr)), 0, 1)
         arr[idx] += 2
-
-    # 4. 两面/边张搭子 (i, i+1)
     if idx <= 7 and arr[idx + 1] >= 1:
         arr[idx] -= 1
         arr[idx + 1] -= 1
         merge(_suit_dp(tuple(arr)), 0, 1)
         arr[idx] += 1
         arr[idx + 1] += 1
-
-    # 5. 嵌张搭子 (i, i+2)
     if idx <= 6 and arr[idx + 2] >= 1:
         arr[idx] -= 1
         arr[idx + 2] -= 1
         merge(_suit_dp(tuple(arr)), 0, 1)
         arr[idx] += 1
         arr[idx + 2] += 1
-
-    # 6. 将当前牌作为孤张跳过
     arr[idx] -= 1
     merge(_suit_dp(tuple(arr)), 0, 0)
     arr[idx] += 1
-
     return tuple(best.items())
 
 
 def standard_shanten(counts: List[int]) -> int:
     """计算标准胡牌型 (max_melds 组面子 + 1 对雀头) 的向听数。"""
-    max_melds = sum(counts) // 3
+    total = sum(counts)
+    max_melds = total // 3
+
+    if total <= 14 and max(counts) <= 4 and min(counts) >= 0:
+        gm = _suit_pair_dp(_norm_suit_code(_encode_suit_counts(counts, 0)))
+        gp = _suit_pair_dp(_norm_suit_code(_encode_suit_counts(counts, 9)))
+        gs = _suit_pair_dp(_norm_suit_code(_encode_suit_counts(counts, 18)))
+        gz = _honor_pair_dp(counts)
+        gmp = _combine_pair_groups(gm, gp)
+        gsz = _combine_pair_groups(gs, gz)
+        return _min_shanten_from_two(gmp[0], gmp[1], gsz[0], gsz[1], max_melds)
 
     def evaluate(c: List[int], has_pair: int) -> int:
         res_m = _suit_dp(tuple(c[0:9]))
         res_p = _suit_dp(tuple(c[9:18]))
         res_s = _suit_dp(tuple(c[18:27]))
-
-        # 字牌不能组成顺子或相邻搭子，直接线性统计
         h_m = sum(x // 3 for x in c[27:34])
         h_t = sum(1 for x in c[27:34] if x == 2)
-
         mp: Dict[int, int] = {}
         for m1, t1 in res_m:
             for m2, t2 in res_p:
                 m, t = m1 + m2, t1 + t2
                 if m not in mp or t > mp[m]:
                     mp[m] = t
-
         best = 2 * max_melds
         for m1, t1 in mp.items():
             for m2, t2 in res_s:
                 m = m1 + m2 + h_m
                 t = t1 + t2 + h_t
-                # 面子与搭子总数不能超过所需面子数
                 eff_t = min(t, max_melds - m)
                 shanten = 2 * max_melds - 2 * m - eff_t - has_pair
                 if shanten < best:
                     best = shanten
         return best
 
-    # 情况1：暂不指定雀头
     min_shanten = evaluate(counts, has_pair=0)
-
-    # 情况2：枚举每一种对子作为雀头
     for i in range(34):
         if counts[i] >= 2:
             counts[i] -= 2
@@ -5036,7 +5362,6 @@ def standard_shanten(counts: List[int]) -> int:
             if s < min_shanten:
                 min_shanten = s
             counts[i] += 2
-
     return min_shanten
 
 
@@ -5104,6 +5429,287 @@ class DiscardAdviceResult:
     note: Optional[str] = None              # 提示或异常原因（如非摸牌回合、牌数异常或可见牌截断提示）
 
 
+@lru_cache(maxsize=256)
+def _recommend_discard_counts_cached(
+    full_counts_t: Tuple[int, ...],
+    seen_counts_t: Tuple[int, ...],
+    allow_seven_pairs: bool,
+    allow_thirteen_orphans: bool,
+    allow_four_as_two_pairs: bool,
+) -> Tuple[bool, Tuple[Tuple[int, int, int, Tuple[Tuple[int, int], ...]], ...]]:
+    """
+    核心切牌建议精确引擎（按计数元组缓存，供 recommend_discard 与识别流水线直接复用）：
+    - 仅更新发生变化的单花色并复用其余 3 门预合并前沿，彻底消除 14x34 次全手重算；
+    - 七对与国士无双使用 O(1) 增量计数更新；
+    - 返回不可变元组，外部包装为独立 DiscardOption 列表防止调用方污染缓存。
+    """
+    full = list(full_counts_t)
+    total = sum(full)
+    max_melds = total // 3
+    use_special = total == 14
+
+    codes = [
+        _encode_suit_counts(full, 0),
+        _encode_suit_counts(full, 9),
+        _encode_suit_counts(full, 18),
+    ]
+    base_g = (
+        _suit_pair_dp(_norm_suit_code(codes[0])),
+        _suit_pair_dp(_norm_suit_code(codes[1])),
+        _suit_pair_dp(_norm_suit_code(codes[2])),
+        _honor_pair_dp(full),
+    )
+
+    base_c_ge2 = 0
+    base_c_div2 = 0
+    base_c_uniq = 0
+    base_k_uniq = 0
+    base_k_pairs = 0
+    if use_special:
+        for i, c in enumerate(full):
+            if c >= 1:
+                base_c_uniq += 1
+                if c >= 2:
+                    base_c_ge2 += 1
+                    base_c_div2 += c // 2
+                if _IS_ORPHAN[i]:
+                    base_k_uniq += 1
+                    if c >= 2:
+                        base_k_pairs += 1
+
+    g01_base = _combine_pair_groups(base_g[0], base_g[1])
+    g23_base = _combine_pair_groups(base_g[2], base_g[3])
+    current_shanten = _min_shanten_from_two(
+        g01_base[0], g01_base[1], g23_base[0], g23_base[1], max_melds
+    )
+    if use_special:
+        if allow_seven_pairs:
+            s7 = (
+                (6 - base_c_div2)
+                if allow_four_as_two_pairs
+                else (6 - base_c_ge2 + (7 - base_c_uniq if base_c_uniq < 7 else 0))
+            )
+            if s7 < current_shanten:
+                current_shanten = s7
+        if allow_thirteen_orphans:
+            s13 = 13 - base_k_uniq - (1 if base_k_pairs > 0 else 0)
+            if s13 < current_shanten:
+                current_shanten = s13
+
+    if current_shanten == -1:
+        return (True, ())
+
+    avail_draws: List[Tuple[int, int]] = [
+        (t, 4 - seen_counts_t[t]) for t in range(34) if seen_counts_t[t] < 4
+    ]
+
+    # 预计算每张潜在进张对未变动花色产生的 (np, wp)，跨 14 种切牌直接 O(1) 复用
+    base_plus_t: List[Optional[Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int], ...]]]] = [None] * 27
+    for t, _ in avail_draws:
+        if t < 27:
+            st = t // 9
+            r = t - st * 9
+            base_off = st * 9
+            lo = base_off if r < 2 else t - 2
+            hi = base_off + 8 if r > 6 else t + 2
+            has_near = False
+            for k in range(lo, hi + 1):
+                if full[k] > 0:
+                    has_near = True
+                    break
+            if has_near:
+                base_plus_t[t] = _suit_pair_dp(_norm_suit_code(codes[st] + _POW5[r]))
+
+    raw_options: List[Tuple[int, int, int, Tuple[Tuple[int, int], ...]]] = []
+
+    for d in range(34):
+        cd_before = full[d]
+        if cd_before == 0:
+            continue
+
+        full[d] = cd_before - 1
+        sd = d // 9
+        old_code_d = 0
+        if sd < 3:
+            old_code_d = codes[sd]
+            codes[sd] = old_code_d - _POW5[d - sd * 9]
+            g_d = _suit_pair_dp(_norm_suit_code(codes[sd]))
+        else:
+            g_d = _honor_pair_dp(full)
+
+        cur_g0 = g_d if sd == 0 else base_g[0]
+        cur_g1 = g_d if sd == 1 else base_g[1]
+        cur_g2 = g_d if sd == 2 else base_g[2]
+        cur_g3 = g_d if sd == 3 else base_g[3]
+
+        g01 = _combine_pair_groups(cur_g0, cur_g1)
+        g23 = _combine_pair_groups(cur_g2, cur_g3)
+        after_std = _min_shanten_from_two(g01[0], g01[1], g23[0], g23[1], max_melds)
+        after_shanten = after_std
+
+        a_c_ge2 = 0
+        a_c_div2 = 0
+        a_c_uniq = 0
+        a_k_uniq = 0
+        a_k_pairs = 0
+        if use_special:
+            a_c_ge2 = base_c_ge2 - (1 if cd_before == 2 else 0)
+            a_c_div2 = base_c_div2 - (1 if (cd_before == 2 or cd_before == 4) else 0)
+            a_c_uniq = base_c_uniq - (1 if cd_before == 1 else 0)
+            if _IS_ORPHAN[d]:
+                a_k_uniq = base_k_uniq - (1 if cd_before == 1 else 0)
+                a_k_pairs = base_k_pairs - (1 if cd_before == 2 else 0)
+            else:
+                a_k_uniq = base_k_uniq
+                a_k_pairs = base_k_pairs
+            if allow_seven_pairs:
+                a_s7 = (
+                    (6 - a_c_div2)
+                    if allow_four_as_two_pairs
+                    else (6 - a_c_ge2 + (7 - a_c_uniq if a_c_uniq < 7 else 0))
+                )
+                if a_s7 < after_shanten:
+                    after_shanten = a_s7
+            if allow_thirteen_orphans:
+                a_s13 = 13 - a_k_uniq - (1 if a_k_pairs > 0 else 0)
+                if a_s13 < after_shanten:
+                    after_shanten = a_s13
+
+        others = (
+            _combine_pair_groups(cur_g1, g23),
+            _combine_pair_groups(cur_g0, g23),
+            _combine_pair_groups(g01, cur_g3),
+            _combine_pair_groups(g01, cur_g2),
+        )
+
+        ukeire_tiles: List[Tuple[int, int]] = []
+        ukeire_total = 0
+
+        for t, remaining in avail_draws:
+            if t == d:
+                next_shanten = current_shanten
+            else:
+                st = t // 9
+                if st == 3:
+                    if full[t] == 0:
+                        next_std = after_std
+                    else:
+                        full[t] += 1
+                        gt = _honor_pair_dp(full)
+                        full[t] -= 1
+                        o_np, o_wp = others[3]
+                        next_std = _min_shanten_from_two(gt[0], gt[1], o_np, o_wp, max_melds)
+                else:
+                    if codes[st] == 0:
+                        next_std = after_std
+                    else:
+                        r = t - st * 9
+                        base_off = st * 9
+                        lo = base_off if r < 2 else t - 2
+                        hi = base_off + 8 if r > 6 else t + 2
+                        has_near = False
+                        for k in range(lo, hi + 1):
+                            if full[k] > 0:
+                                has_near = True
+                                break
+                        if not has_near:
+                            next_std = after_std
+                        else:
+                            if st != sd:
+                                gt_cached = base_plus_t[t]
+                                gt = (
+                                    gt_cached
+                                    if gt_cached is not None
+                                    else _suit_pair_dp(_norm_suit_code(codes[st] + _POW5[r]))
+                                )
+                            else:
+                                gt = _suit_pair_dp(_norm_suit_code(codes[st] + _POW5[r]))
+                            o_np, o_wp = others[st]
+                            next_std = _min_shanten_from_two(gt[0], gt[1], o_np, o_wp, max_melds)
+
+                next_shanten = next_std
+                if use_special and next_shanten >= after_shanten:
+                    ct = full[t]
+                    if allow_seven_pairs:
+                        if allow_four_as_two_pairs:
+                            n_s7 = 6 - (a_c_div2 + (1 if (ct == 1 or ct == 3) else 0))
+                        else:
+                            n_pairs = a_c_ge2 + (1 if ct == 1 else 0)
+                            n_uniq = a_c_uniq + (1 if ct == 0 else 0)
+                            n_s7 = 6 - n_pairs + (7 - n_uniq if n_uniq < 7 else 0)
+                        if n_s7 < next_shanten:
+                            next_shanten = n_s7
+                    if allow_thirteen_orphans and next_shanten >= after_shanten:
+                        if _IS_ORPHAN[t]:
+                            n_ku = a_k_uniq + (1 if ct == 0 else 0)
+                            n_kp = 1 if (a_k_pairs > 0 or ct == 1) else 0
+                            n_s13 = 13 - n_ku - n_kp
+                        else:
+                            n_s13 = 13 - a_k_uniq - (1 if a_k_pairs > 0 else 0)
+                        if n_s13 < next_shanten:
+                            next_shanten = n_s13
+
+            if next_shanten < after_shanten:
+                ukeire_tiles.append((t, remaining))
+                ukeire_total += remaining
+
+        full[d] = cd_before
+        if sd < 3:
+            codes[sd] = old_code_d
+
+        raw_options.append((d, after_shanten, ukeire_total, tuple(ukeire_tiles)))
+
+    # 排序规则：
+    # 1. 有效向听数越小越好（若进张数为 0 属于“空听/死向听”，惩罚 +1）
+    # 2. 有效进张总张数越多越好
+    # 3. 进张种类数越多越好
+    raw_options.sort(
+        key=lambda o: (
+            o[1] + (1 if o[2] == 0 else 0),
+            -o[2],
+            -len(o[3]),
+        )
+    )
+    return (False, tuple(raw_options))
+
+
+def _recommend_discard_counts(
+    full_counts: Sequence[int],
+    visible_counts: Sequence[int],
+    allow_seven_pairs: bool = True,
+    allow_thirteen_orphans: bool = True,
+    allow_four_as_two_pairs: bool = False,
+) -> Tuple[bool, List[DiscardOption]]:
+    """基于 34 维计数数组校验并计算最优切牌建议（返回独立可变 DiscardOption 列表）。"""
+    total = sum(full_counts)
+    if total % 3 != 2 or not (2 <= total <= 14):
+        raise ValueError(f"摸牌后的手牌总数应为 3n+2（通常为14张），当前为 {total} 张")
+
+    seen_counts = tuple(full_counts[i] + visible_counts[i] for i in range(34))
+    for i, c in enumerate(seen_counts):
+        if c > 4:
+            raise ValueError(f"牌 {tile_to_str(i)} 总数超过 4 张（当前 {c} 张）")
+
+    is_win, raw_options = _recommend_discard_counts_cached(
+        tuple(full_counts),
+        seen_counts,
+        allow_seven_pairs,
+        allow_thirteen_orphans,
+        allow_four_as_two_pairs,
+    )
+    if is_win:
+        return True, []
+    return False, [
+        DiscardOption(
+            discard_idx=d,
+            shanten=sh,
+            ukeire_count=uk_cnt,
+            ukeire_tiles=list(uk_tiles),
+        )
+        for d, sh, uk_cnt, uk_tiles in raw_options
+    ]
+
+
 def recommend_discard(
     hand: str,
     drawn: str = "",
@@ -5129,78 +5735,13 @@ def recommend_discard(
             full_counts[i] += drawn_counts[i]
 
     visible_counts = parse_tiles(visible) if visible else [0] * 34
-
-    total = sum(full_counts)
-    if total % 3 != 2 or not (2 <= total <= 14):
-        raise ValueError(f"摸牌后的手牌总数应为 3n+2（通常为14张），当前为 {total} 张")
-
-    # 校验每种牌总数不超过 4 张（包含手牌与场上已现牌）
-    seen_counts = [full_counts[i] + visible_counts[i] for i in range(34)]
-    for i, c in enumerate(seen_counts):
-        if c > 4:
-            raise ValueError(f"牌 {tile_to_str(i)} 总数超过 4 张（当前 {c} 张）")
-
-    # 检查是否已经自摸和牌
-    current_shanten = calculate_shanten(
-        full_counts, allow_seven_pairs, allow_thirteen_orphans, allow_four_as_two_pairs
+    return _recommend_discard_counts(
+        full_counts,
+        visible_counts,
+        allow_seven_pairs=allow_seven_pairs,
+        allow_thirteen_orphans=allow_thirteen_orphans,
+        allow_four_as_two_pairs=allow_four_as_two_pairs,
     )
-    if current_shanten == -1:
-        return True, []
-
-    options: List[DiscardOption] = []
-
-    for d in range(34):
-        if full_counts[d] == 0:
-            continue
-
-        # 模拟打出牌 d
-        full_counts[d] -= 1
-        after_shanten = calculate_shanten(
-            full_counts, allow_seven_pairs, allow_thirteen_orphans, allow_four_as_two_pairs
-        )
-
-        # 枚举牌山中所有可能的下一张进张 t
-        ukeire_tiles: List[Tuple[int, int]] = []
-        ukeire_total = 0
-        for t in range(34):
-            # 注意：使用 seen_counts[t] 扣减（打出的牌 d 进入牌河，不会回到牌山）
-            remaining = 4 - seen_counts[t]
-            if remaining <= 0:
-                continue
-
-            full_counts[t] += 1
-            next_shanten = calculate_shanten(
-                full_counts, allow_seven_pairs, allow_thirteen_orphans, allow_four_as_two_pairs
-            )
-            full_counts[t] -= 1
-
-            if next_shanten < after_shanten:
-                ukeire_tiles.append((t, remaining))
-                ukeire_total += remaining
-
-        full_counts[d] += 1
-
-        options.append(
-            DiscardOption(
-                discard_idx=d,
-                shanten=after_shanten,
-                ukeire_count=ukeire_total,
-                ukeire_tiles=ukeire_tiles,
-            )
-        )
-
-    # 排序规则：
-    # 1. 有效向听数越小越好（若进张数为 0 属于“空听/死向听”，惩罚 +1）
-    # 2. 有效进张总张数越多越好
-    # 3. 进张种类数越多越好
-    options.sort(
-        key=lambda o: (
-            o.shanten + (1 if o.ukeire_count == 0 else 0),
-            -o.ukeire_count,
-            -len(o.ukeire_tiles),
-        )
-    )
-    return False, options
 
 
 def print_analysis(hand: str, drawn: str = "", visible: str = "", top_k: int = 5) -> None:
@@ -5218,10 +5759,9 @@ def print_analysis(hand: str, drawn: str = "", visible: str = "", top_k: int = 5
         status = "听牌" if opt.shanten == 0 else f"{opt.shanten}向听"
         if opt.ukeire_count == 0:
             status += "（空听/无进张）"
-        waits = ", ".join(f"{tile_to_str(t)}({cnt}张)" for t, cnt in opt.ukeire_tiles)
         print(
             f"{rank}. 打 {tile_to_str(opt.discard_idx):<3} -> "
-            f"[{status}] 有效进张 {opt.ukeire_count:>2} 张 | {waits}"
+            f"[{status}] 有效进张 {opt.ukeire_count:>2} 张"
         )
 
 
@@ -5378,20 +5918,25 @@ def analyze_folder(
 
 
 def _counts_to_mpsz(counts: Sequence[int]) -> str:
-    """将 34 维计数数组还原为标准 MPSZ 字符串（用于可见牌溢出截断后传给 recommend_discard）。"""
-    codes: List[str] = []
-    for idx, cnt in enumerate(counts):
-        if cnt > 0:
-            code = tile_to_str(idx, chinese=False)
-            codes.extend([code] * cnt)
-    return format_mpsz(codes, use_zero_for_aka=False, sort_tiles=True)
+    """将 34 维计数数组直接格式化为标准排序的 MPSZ 字符串（O(34) 零排序开销）。"""
+    parts: List[str] = []
+    for suit_ch, offset, length in (("m", 0, 9), ("p", 9, 9), ("s", 18, 9), ("z", 27, 7)):
+        digits: List[str] = []
+        for i in range(length):
+            cnt = counts[offset + i]
+            if cnt > 0:
+                digits.append(str(i + 1) * cnt)
+        if digits:
+            parts.append("".join(digits) + suit_ch)
+    return "".join(parts)
 
 
 def compute_discard_advice_from_recognition(
     result: HandRecognitionResult,
 ) -> Optional[DiscardAdviceResult]:
     """
-    将识别出的手牌（含摸牌）以及全部四家牌河+副露可见牌传入牌理引擎，计算最优切牌建议。
+    将识别出的手牌（含摸牌）以及全部四家牌河+副露可见牌直接映射为 34 维计数数组，
+    传入缓存加速的牌理引擎计算最优切牌建议（避免多余字符串往返解析）。
     - 3n+2 张手牌（如 14/11/8/5/2 张）：计算自摸或完整切牌建议列表。
     - 3n+1 张手牌（如 13/10/7/4/1 张，非摸牌回合）：计算当前向听数并给出提示。
     - 若牌河/副露个别误识导致某张牌合计超过 4 张，自动将可见牌计数上限截断至 4-手牌数，避免中断建议输出。
@@ -5399,47 +5944,56 @@ def compute_discard_advice_from_recognition(
     if not result.tiles:
         return None
 
-    if result.drawn_tile is not None and len(result.tiles) >= 2:
-        closed_codes = [t.code for t in result.tiles[:-1]]
-        hand_mpsz = format_mpsz(closed_codes, use_zero_for_aka=False, sort_tiles=True)
-        drawn_mpsz = format_mpsz([result.drawn_tile.code], use_zero_for_aka=False, sort_tiles=False)
-    else:
-        hand_mpsz = result.mpsz_plain
-        drawn_mpsz = ""
+    full_counts = [0] * 34
+    closed_counts = [0] * 34
+    has_drawn_split = result.drawn_tile is not None and len(result.tiles) >= 2
+    last_idx = len(result.tiles) - 1
+    drawn_mpsz = ""
 
-    visible_raw = format_table_visible_mpsz(result)
-    visible_mpsz = format_mpsz(
-        [
-            t.code
-            for seat in RIVER_SEAT_ORDER
-            for t in (result.rivers[seat].tiles if (result.rivers and seat in result.rivers) else [])
-        ]
-        + [
-            t.code
-            for seat in RIVER_SEAT_ORDER
-            for grp in (result.melds[seat].melds if (result.melds and seat in result.melds) else [])
-            for t in grp.tiles
-        ],
-        use_zero_for_aka=False,
-        sort_tiles=True,
-    ) if visible_raw else ""
+    for pos, tile in enumerate(result.tiles):
+        idx = _CODE_TO_IDX.get(tile.code)
+        if idx is None:
+            hand_fb = result.mpsz_plain
+            drawn_fb = result.drawn_tile.code if has_drawn_split and result.drawn_tile is not None else ""
+            return DiscardAdviceResult(
+                hand_mpsz=hand_fb,
+                drawn_mpsz=drawn_fb,
+                visible_mpsz="",
+                note=f"手牌解析失败：无效的牌 '{tile.code}'",
+            )
+        full_counts[idx] += 1
+        if has_drawn_split and pos == last_idx:
+            drawn_mpsz = tile_to_str(idx, chinese=False)
+        else:
+            closed_counts[idx] += 1
 
-    try:
-        full_counts = parse_tiles(hand_mpsz)
-        if drawn_mpsz:
-            d_counts = parse_tiles(drawn_mpsz)
-            for i in range(34):
-                full_counts[i] += d_counts[i]
-    except ValueError as exc:
-        return DiscardAdviceResult(
-            hand_mpsz=hand_mpsz,
-            drawn_mpsz=drawn_mpsz,
-            visible_mpsz=visible_mpsz,
-            note=f"手牌解析失败：{exc}",
-        )
+    hand_mpsz = _counts_to_mpsz(closed_counts) if has_drawn_split else _counts_to_mpsz(full_counts)
 
-    total = sum(full_counts)
+    vis_counts = [0] * 34
+    has_vis = False
+    if result.rivers:
+        for seat in RIVER_SEAT_ORDER:
+            river = result.rivers.get(seat)
+            if river is not None:
+                for t in river.tiles:
+                    idx = _CODE_TO_IDX.get(t.code)
+                    if idx is not None:
+                        vis_counts[idx] += 1
+                        has_vis = True
+    if result.melds:
+        for seat in RIVER_SEAT_ORDER:
+            mres = result.melds.get(seat)
+            if mres is not None:
+                for grp in mres.melds:
+                    for t in grp.tiles:
+                        idx = _CODE_TO_IDX.get(t.code)
+                        if idx is not None:
+                            vis_counts[idx] += 1
+                            has_vis = True
+
+    total = len(result.tiles)
     if any(c > 4 for c in full_counts):
+        visible_mpsz = _counts_to_mpsz(vis_counts) if has_vis else ""
         over = ", ".join(f"{tile_to_str(i)}({c}张)" for i, c in enumerate(full_counts) if c > 4)
         return DiscardAdviceResult(
             hand_mpsz=hand_mpsz,
@@ -5450,6 +6004,7 @@ def compute_discard_advice_from_recognition(
 
     # 非摸牌回合（如 13/10/7/4/1 张）：计算当前向听数
     if total % 3 == 1 and 1 <= total <= 13:
+        visible_mpsz = _counts_to_mpsz(vis_counts) if has_vis else ""
         cur_shanten = calculate_shanten(full_counts)
         status = "听牌" if cur_shanten == 0 else f"{cur_shanten}向听"
         return DiscardAdviceResult(
@@ -5461,6 +6016,7 @@ def compute_discard_advice_from_recognition(
         )
 
     if total % 3 != 2 or not (2 <= total <= 14):
+        visible_mpsz = _counts_to_mpsz(vis_counts) if has_vis else ""
         return DiscardAdviceResult(
             hand_mpsz=hand_mpsz,
             drawn_mpsz=drawn_mpsz,
@@ -5470,9 +6026,7 @@ def compute_discard_advice_from_recognition(
 
     # 校验可见牌：若因个别河牌/副露误识导致某张牌合计超过 4 张，截断可见牌上限以保证仍能输出建议
     clamp_note: Optional[str] = None
-    eff_visible_mpsz = visible_mpsz
-    if visible_mpsz:
-        vis_counts = parse_tiles(visible_mpsz)
+    if has_vis:
         clamped_tiles: List[str] = []
         for i in range(34):
             max_vis = max(0, 4 - full_counts[i])
@@ -5480,15 +6034,12 @@ def compute_discard_advice_from_recognition(
                 clamped_tiles.append(tile_to_str(i))
                 vis_counts[i] = max_vis
         if clamped_tiles:
-            eff_visible_mpsz = _counts_to_mpsz(vis_counts)
             clamp_note = f"注：已现牌中 {'/'.join(clamped_tiles)} 合计超过 4 张，已按上限 4 张自动截断计算"
 
+    eff_visible_mpsz = _counts_to_mpsz(vis_counts) if has_vis else ""
+
     try:
-        is_win, options = recommend_discard(
-            hand=hand_mpsz,
-            drawn=drawn_mpsz,
-            visible=eff_visible_mpsz,
-        )
+        is_win, options = _recommend_discard_counts(full_counts, vis_counts)
     except ValueError as exc:
         return DiscardAdviceResult(
             hand_mpsz=hand_mpsz,
@@ -5524,6 +6075,7 @@ def analyze_mahjong_image(
     prelocated_stage_rect: Optional[Tuple[int, int, int, int]] = None,
     prelocated_compass_quad: Optional[np.ndarray] = None,
     prelocated_compass_checked: bool = False,
+    compute_advice: bool = True,
 ) -> HandRecognitionResult:
     """输入窗口或屏幕缓冲区图像 (BGR)，输出下部手牌、四家牌河与四家副露完整识别结果"""
     if classifier is None:
@@ -5719,7 +6271,7 @@ def analyze_mahjong_image(
         melds=melds,
         recognition_time_ms=recognition_time_ms,
     )
-    if recognize_hand and res.tiles:
+    if compute_advice and recognize_hand and res.tiles:
         res.discard_advice = compute_discard_advice_from_recognition(res)
     return res
 
@@ -5982,23 +6534,14 @@ def format_recognition_report(
         if adv.is_win:
             lines.append("结论: 已自摸和牌！")
         elif adv.options:
-            best_cn = "/".join(
-                f"{tile_to_str(opt.discard_idx, chinese=True)}({tile_to_str(opt.discard_idx, chinese=False)})"
-                for opt in adv.options
-                if (opt.shanten + (1 if opt.ukeire_count == 0 else 0))
-                == (adv.options[0].shanten + (1 if adv.options[0].ukeire_count == 0 else 0))
-                and opt.ukeire_count == adv.options[0].ukeire_count
-            )
-            lines.append(f"推荐切牌: {best_cn} {adv.best_info_str}")
             top_n = max(1, int(advice_top_k))
             for rank, opt in enumerate(adv.options[:top_n], start=1):
                 status = "听牌" if opt.shanten == 0 else f"{opt.shanten}向听"
                 if opt.ukeire_count == 0:
                     status += "（空听/无进张）"
-                waits = ", ".join(f"{tile_to_str(t)}({cnt}张)" for t, cnt in opt.ukeire_tiles)
                 tile_label = f"{tile_to_str(opt.discard_idx, chinese=True)}({tile_to_str(opt.discard_idx, chinese=False)})"
                 lines.append(
-                    f"  {rank}. 打 {tile_label:<8} -> [{status}] 有效进张 {opt.ukeire_count:>2} 张 | {waits or '无'}"
+                    f"  {rank}. 打 {tile_label:<8} -> [{status}] 有效进张 {opt.ukeire_count:>2} 张"
                 )
             if adv.note:
                 lines.append(adv.note)
@@ -6330,6 +6873,7 @@ def run_watch_loop(
     debug_path = Path(debug_dir)
     # [计划删除] 因为已经有了前置防抖，3 帧多数投票防抖默认关闭，仅在附带 --watch-meld-debounce 参数时启用
     meld_stabilizer = _WatchMeldStabilizer(window_size=3) if (recognize_melds and watch_meld_debounce) else None
+    last_valid_advice: Optional[DiscardAdviceResult] = None
 
     count = 0
     try:
@@ -6369,10 +6913,19 @@ def run_watch_loop(
                     prelocated_stage_rect=preloc.stage_rect,
                     prelocated_compass_quad=preloc.compass_quad,
                     prelocated_compass_checked=preloc.compass_checked,
+                    compute_advice=show_advice,
                 )
                 # [计划删除] 仅在显式启用 --watch-meld-debounce 时执行 3 帧多数投票防抖
                 if meld_stabilizer is not None:
                     meld_stabilizer.stabilize(result)
+                if not result.mahjong_detected:
+                    last_valid_advice = None
+                elif recognize_hand and show_advice:
+                    cur_adv = result.discard_advice
+                    if cur_adv is not None and (cur_adv.is_win or cur_adv.options):
+                        last_valid_advice = cur_adv
+                    elif last_valid_advice is not None and cur_adv is not None:
+                        result.discard_advice = last_valid_advice
                 frame_text = format_recognition_report(
                     result,
                     source_desc,
@@ -6557,6 +7110,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prelocated_stage_rect=preloc.stage_rect,
         prelocated_compass_quad=preloc.compass_quad,
         prelocated_compass_checked=preloc.compass_checked,
+        compute_advice=not args.no_advice,
     )
     print_recognition_report(
         result,

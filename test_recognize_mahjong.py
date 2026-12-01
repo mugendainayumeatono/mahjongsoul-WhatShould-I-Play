@@ -11,12 +11,15 @@ import io
 import itertools
 import math
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from unittest import mock
@@ -611,6 +614,114 @@ class TestMahjongRecognition(unittest.TestCase):
         assert res_6m.drawn_tile is not None
         self.assertEqual(res_6m.drawn_tile.code, "6m")
         self.assertTrue(res_6m.tiles[-1].is_drawn_tile)
+
+        # 3) Higher upward lifts (20..40px, exceeding main ROI top ry1=0.760*sh), hover glow, pink dora 1p,
+        #    and post-meld 11-tile hand must keep full discard advice instead of reverting to waiting state
+        tile_6m_full = self.chipeng_stage[466:534, 613:655].copy()
+        for dy in (14, 20, 26, 32, 40):
+            mod = self.chipeng_13_stage.copy()
+            ny1 = 466 - dy
+            mod[ny1:ny1 + tile_6m_full.shape[0], 613:613 + tile_6m_full.shape[1]] = tile_6m_full
+            res_hi = rm.analyze_mahjong_image(mod, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            self.assertEqual(len(res_hi.tiles), 14, f"dy={dy}")
+            self.assertIsNotNone(res_hi.drawn_tile, f"dy={dy}")
+            assert res_hi.drawn_tile is not None
+            self.assertEqual(res_hi.drawn_tile.code, "6m", f"dy={dy}")
+            self.assertIsNotNone(res_hi.discard_advice, f"dy={dy}")
+            assert res_hi.discard_advice is not None
+            self.assertGreater(len(res_hi.discard_advice.options), 0, f"dy={dy} lost discard advice")
+            self.assertNotIn("等待摸牌回合", res_hi.discard_advice.note or "", f"dy={dy}")
+
+        # Bright hover glow border around raised drawn tile must not corrupt pitch or lose advice
+        glow_mod = self.chipeng_13_stage.copy()
+        tile_6m_box = self.chipeng_stage[468:532, 614:654].copy()
+        gy1, gx1, pad = 468 - 20, 614, 4
+        glow_mod[gy1 - pad:gy1 + tile_6m_box.shape[0] + pad, gx1 - pad:gx1 + tile_6m_box.shape[1] + pad] = (230, 240, 250)
+        glow_mod[gy1:gy1 + tile_6m_box.shape[0], gx1:gx1 + tile_6m_box.shape[1]] = tile_6m_box
+        res_glow = rm.analyze_mahjong_image(glow_mod, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        self.assertEqual(len(res_glow.tiles), 14)
+        self.assertIsNotNone(res_glow.drawn_tile)
+        assert res_glow.drawn_tile is not None
+        self.assertEqual(res_glow.drawn_tile.code, "6m")
+        self.assertIsNotNone(res_glow.discard_advice)
+        assert res_glow.discard_advice is not None
+        self.assertGreater(len(res_glow.discard_advice.options), 0)
+
+        # Elevated pink-dora 1p (large central glyph) in drawn slot at dy=24 and 32
+        x1_1p, _, x2_1p, _ = rm.segment_bottom_hand_tiles(self.chipeng_13_stage)[6][0]
+        patch_1p = self.chipeng_13_stage[470:530, x1_1p:x2_1p].copy()
+        for dy in (24, 32):
+            mod_1p = self.chipeng_13_stage.copy()
+            mod_1p[470 - dy:530 - dy, 615:615 + patch_1p.shape[1]] = patch_1p
+            res_1p = rm.analyze_mahjong_image(mod_1p, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            self.assertEqual(len(res_1p.tiles), 14, f"1p dy={dy}")
+            self.assertIsNotNone(res_1p.drawn_tile, f"1p dy={dy}")
+            assert res_1p.drawn_tile is not None
+            self.assertEqual(res_1p.drawn_tile.code, "1p", f"1p dy={dy}")
+            self.assertIsNotNone(res_1p.discard_advice)
+            assert res_1p.discard_advice is not None
+            self.assertGreater(len(res_1p.discard_advice.options), 0, f"1p dy={dy}")
+
+        # Elevated 11th drawn tile (8m) in post-meld hand (自家副露_明杆.png) at dy=30
+        bg_mg = np.median(self.minggan_stage[470:535, 550:575].reshape(-1, 3), axis=0).astype(np.uint8)
+        mg_elev = self.minggan_stage.copy()
+        tile_8m = self.minggan_stage[466:534, 496:538].copy()
+        mg_elev[455:538, 492:542] = bg_mg
+        mg_elev[466 - 30:534 - 30, 496:538] = tile_8m
+        res_mg = rm.analyze_mahjong_image(mg_elev, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        self.assertEqual(len(res_mg.tiles), 11)
+        self.assertIsNotNone(res_mg.drawn_tile)
+        assert res_mg.drawn_tile is not None
+        self.assertEqual(res_mg.drawn_tile.code, "8m")
+        self.assertIsNotNone(res_mg.discard_advice)
+        assert res_mg.discard_advice is not None
+        self.assertGreater(len(res_mg.discard_advice.options), 0)
+
+        # Elevated 4p in 测试图_12.png (3D top rim fusion case at dy=14 and high lift dy=30)
+        t12_stage, _ = rm.extract_active_stage(_read_bgr(TEST_DATA_DIR / "测试图_12.png"))
+        bg_t12 = np.median(t12_stage[470:530, 658:678].reshape(-1, 3), axis=0).astype(np.uint8)
+        tile_4p = t12_stage[466:534, 610:652].copy()
+        for dy in (14, 30):
+            mod_t12 = t12_stage.copy()
+            mod_t12[458:540, 608:655] = bg_t12
+            mod_t12[466 - dy:534 - dy, 610:652] = tile_4p
+            res_t12 = rm.analyze_mahjong_image(mod_t12, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            self.assertEqual(len(res_t12.tiles), 14, f"t12 dy={dy}")
+            self.assertIsNotNone(res_t12.drawn_tile, f"t12 dy={dy}")
+            assert res_t12.drawn_tile is not None
+            self.assertEqual(res_t12.drawn_tile.code, "4p", f"t12 dy={dy}")
+            self.assertIsNotNone(res_t12.discard_advice)
+            assert res_t12.discard_advice is not None
+            self.assertGreater(len(res_t12.discard_advice.options), 0, f"t12 dy={dy}")
+
+        # Dense horizontal-band tiles (9p from 测试图_11.png, 8m from 测试图_12.png) elevated at dy=28, 36
+        t11_stage, _ = rm.extract_active_stage(_read_bgr(TEST_DATA_DIR / "测试图_11.png"))
+        t11_segs = rm.segment_bottom_hand_tiles(t11_stage)
+        t12_segs = rm.segment_bottom_hand_tiles(t12_stage)
+        dense_cases = [
+            ("9p", t11_stage, t11_segs[6][0]),  # 9p in 测试图_11.png
+            ("8m", t12_stage, t12_segs[6][0]),  # 8m in 测试图_12.png
+        ]
+        for exp_code, src_stage, (sx1, sy1, sx2, sy2) in dense_cases:
+            patch_dense = src_stage[sy1:sy2, sx1:sx2].copy()
+            for dy in (28, 36):
+                mod_d = self.chipeng_13_stage.copy()
+                mod_d[470 - dy:470 - dy + patch_dense.shape[0], 615:615 + patch_dense.shape[1]] = patch_dense
+                res_dense = rm.analyze_mahjong_image(mod_d, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+                self.assertEqual(len(res_dense.tiles), 14, f"{exp_code} dy={dy}")
+                self.assertIsNotNone(res_dense.drawn_tile, f"{exp_code} dy={dy}")
+                assert res_dense.drawn_tile is not None
+                self.assertEqual(res_dense.drawn_tile.code, exp_code, f"{exp_code} dy={dy}")
+                self.assertIsNotNone(res_dense.discard_advice)
+                assert res_dense.discard_advice is not None
+                self.assertGreater(len(res_dense.discard_advice.options), 0, f"{exp_code} dy={dy}")
+
+        # Detached bright tile far above the hand (dy=75px > 1.2*tile_h) must still be rejected
+        far_above = self.chipeng_13_stage.copy()
+        far_above[470 - 75:530 - 75, 615:615 + tile_6m.shape[1]] = tile_6m
+        res_above = rm.analyze_mahjong_image(far_above, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        self.assertEqual(len(res_above.tiles), 13)
+        self.assertIsNone(res_above.drawn_tile)
 
     def test_drawn_tile_riichi_dimmed_hand_and_dimmed_draw(self) -> None:
         # 1) Riichi state on real 吃碰.png: closed 13 tiles dimmed (x0.70), 14th 6m drawn tile bright
@@ -3042,7 +3153,14 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertGreater(len(res_14.discard_advice.options), 0)
         rep_14 = rm.format_recognition_report(res_14, "unit-test", show_advice=True, advice_top_k=3)
         self.assertIn("--- 切牌建议 ---", rep_14)
-        self.assertIn("推荐切牌:", rep_14)
+        self.assertNotIn("推荐切牌:", rep_14)
+        adv_section = rep_14.split("--- 切牌建议 ---", 1)[1].split("识别耗时:", 1)[0]
+        adv_lines = [ln for ln in adv_section.splitlines() if ln.strip().startswith(("1.", "2.", "3."))]
+        self.assertEqual(len(adv_lines), 3)
+        for ln in adv_lines:
+            self.assertIn("有效进张", ln)
+            self.assertNotIn("|", ln)
+            self.assertRegex(ln, r"^  \d+\. 打 .+\(.+\)\s+-> \[.+\] 有效进张\s+\d+ 张$")
         rep_no_adv = rm.format_recognition_report(res_14, "unit-test", show_advice=False)
         self.assertNotIn("--- 切牌建议 ---", rep_no_adv)
 
@@ -3181,6 +3299,305 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_bad.returncode, 2, f"Expected exit code 2 for {bad_args}")
+
+    def test_watch_loop_discard_advice_persistence_and_format(self) -> None:
+        # Derive 10-tile melded waiting frame from 自家副露_明杆.png
+        bg_mg = np.median(self.minggan_stage[470:535, 550:575].reshape(-1, 3), axis=0).astype(np.uint8)
+        minggan_10_stage = self.minggan_stage.copy()
+        minggan_10_stage[455:538, 492:542] = bg_mg
+        blank_desktop = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+
+        # Expected top discard strings for each drawn-turn frame
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        assert res_cp.discard_advice is not None and res_cp.discard_advice.options
+        assert res_mg.discard_advice is not None and res_mg.discard_advice.options
+        cp_top_opt = res_cp.discard_advice.options[0]
+        mg_top_opt = res_mg.discard_advice.options[0]
+        cp_top_label = f"{rm.tile_to_str(cp_top_opt.discard_idx, True)}({rm.tile_to_str(cp_top_opt.discard_idx, False)})"
+        mg_top_label = f"{rm.tile_to_str(mg_top_opt.discard_idx, True)}({rm.tile_to_str(mg_top_opt.discard_idx, False)})"
+        self.assertNotEqual(cp_top_label, mg_top_label)
+
+        # Sequence:
+        # 0) Initial 13-tile waiting turn (no prior advice yet) -> shows 等待摸牌回合
+        # 1) 14-tile drawn turn (chipeng) -> computes & caches concise advice
+        # 2) 13-tile waiting turn -> keeps chipeng's advice (NOT 等待摸牌回合!)
+        # 3) 11-tile drawn turn (minggan) -> updates advice to minggan
+        # 4) 10-tile waiting turn -> keeps minggan's advice
+        # 5) Non-mahjong blank frame -> clears cached advice
+        # 6) 13-tile waiting turn after returning -> shows 等待摸牌回合 again (cache reset)
+        seq_frames = [
+            self.chipeng_13_stage.copy(),
+            self.chipeng_stage.copy(),
+            self.chipeng_13_stage.copy(),
+            self.minggan_stage.copy(),
+            minggan_10_stage.copy(),
+            blank_desktop.copy(),
+            self.chipeng_13_stage.copy(),
+        ]
+        idx_box = [0]
+
+        def _cap_seq(*args, **kwargs):
+            frame = seq_frames[idx_box[0]]
+            idx_box[0] += 1
+            return frame
+
+        buf = io.StringIO()
+        rend = rm.InPlaceTerminalRenderer(stream=buf, columns=140, lines=50)
+        with (
+            mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+            mock.patch.object(rm, "capture_window_client_bgr", side_effect=_cap_seq),
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(500.0, 0.05)),
+        ):
+            rc = rm.run_watch_loop(
+                from_screen=False,
+                interval=0.5,
+                recognize_rivers=False,
+                recognize_melds=False,
+                classifier=self.clf,
+                renderer=rend,
+                sleep_fn=lambda _: None,
+                max_iterations=len(seq_frames),
+                advice_top_k=3,
+            )
+        self.assertEqual(rc, 0)
+        frames = buf.getvalue().split("\x1b[J")
+        self.assertEqual(len(frames), len(seq_frames) + 1)
+
+        def _advice_block(frame_txt: str) -> str:
+            self.assertIn("--- 切牌建议 ---", frame_txt)
+            return frame_txt.split("--- 切牌建议 ---", 1)[1].split("识别耗时:", 1)[0]
+
+        # Frame 0: initial waiting turn shows waiting note
+        adv0 = _advice_block(frames[0])
+        self.assertIn("等待摸牌回合", adv0)
+
+        # Frame 1: chipeng 14-tile advice (concise format: no 推荐切牌:, no '|')
+        adv1 = _advice_block(frames[1])
+        self.assertIn(f"1. 打 {cp_top_label}", adv1)
+        self.assertNotIn("推荐切牌:", adv1)
+        self.assertNotIn("|", adv1)
+        self.assertNotIn("等待摸牌回合", adv1)
+
+        # Frame 2: waiting 13-tile hand preserves Frame 1's advice
+        self.assertNotIn(" + 6m", frames[2])
+        adv2 = _advice_block(frames[2])
+        self.assertIn(f"1. 打 {cp_top_label}", adv2)
+        self.assertNotIn("等待摸牌回合", adv2)
+        self.assertNotIn("推荐切牌:", adv2)
+        self.assertNotIn("|", adv2)
+
+        # Frame 3: new draw updates advice to minggan
+        adv3 = _advice_block(frames[3])
+        self.assertIn(f"1. 打 {mg_top_label}", adv3)
+        self.assertNotIn("等待摸牌回合", adv3)
+
+        # Frame 4: 10-tile waiting turn preserves minggan's advice
+        self.assertNotIn(" + 8m", frames[4])
+        adv4 = _advice_block(frames[4])
+        self.assertIn(f"1. 打 {mg_top_label}", adv4)
+        self.assertNotIn("等待摸牌回合", adv4)
+
+        # Frame 5: non-mahjong frame resets cached advice
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", frames[5])
+        self.assertNotIn("--- 切牌建议 ---", frames[5])
+
+        # Frame 6: returning on a waiting turn does NOT leak stale advice from Frame 3
+        adv6 = _advice_block(frames[6])
+        self.assertIn("等待摸牌回合", adv6)
+        self.assertNotIn(f"1. 打 {mg_top_label}", adv6)
+
+        # Also check print_analysis concise formatting (no per-tile '|' breakdown)
+        pa_buf = io.StringIO()
+        with redirect_stdout(pa_buf):
+            rm.print_analysis("123m456p55p23789s", drawn="1z", top_k=3)
+        pa_out = pa_buf.getvalue()
+        self.assertIn("1. 打 东", pa_out)
+        self.assertIn("有效进张  8 张", pa_out)
+        self.assertNotIn("|", pa_out)
+
+    def test_shanten_and_recommend_discard_exact_parity_and_speed(self) -> None:
+        # Independent reference brute-force DP for exact mathematical parity verification
+        @lru_cache(maxsize=None)
+        def _ref_suit_dp(counts: Tuple[int, ...]) -> Tuple[Tuple[int, int], ...]:
+            idx = next((i for i, c in enumerate(counts) if c > 0), -1)
+            if idx == -1:
+                return ((0, 0),)
+            best: Dict[int, int] = {}
+
+            def _merge(sub: Tuple[Tuple[int, int], ...], dm: int, dt: int) -> None:
+                for m, t in sub:
+                    nm, nt = m + dm, t + dt
+                    if nm not in best or nt > best[nm]:
+                        best[nm] = nt
+
+            arr = list(counts)
+            if arr[idx] >= 3:
+                arr[idx] -= 3
+                _merge(_ref_suit_dp(tuple(arr)), 1, 0)
+                arr[idx] += 3
+            if idx <= 6 and arr[idx + 1] >= 1 and arr[idx + 2] >= 1:
+                arr[idx] -= 1
+                arr[idx + 1] -= 1
+                arr[idx + 2] -= 1
+                _merge(_ref_suit_dp(tuple(arr)), 1, 0)
+                arr[idx] += 1
+                arr[idx + 1] += 1
+                arr[idx + 2] += 1
+            if arr[idx] >= 2:
+                arr[idx] -= 2
+                _merge(_ref_suit_dp(tuple(arr)), 0, 1)
+                arr[idx] += 2
+            if idx <= 7 and arr[idx + 1] >= 1:
+                arr[idx] -= 1
+                arr[idx + 1] -= 1
+                _merge(_ref_suit_dp(tuple(arr)), 0, 1)
+                arr[idx] += 1
+                arr[idx + 1] += 1
+            if idx <= 6 and arr[idx + 2] >= 1:
+                arr[idx] -= 1
+                arr[idx + 2] -= 1
+                _merge(_ref_suit_dp(tuple(arr)), 0, 1)
+                arr[idx] += 1
+                arr[idx + 2] += 1
+            arr[idx] -= 1
+            _merge(_ref_suit_dp(tuple(arr)), 0, 0)
+            arr[idx] += 1
+            return tuple(best.items())
+
+        def _ref_std(counts: List[int]) -> int:
+            max_melds = sum(counts) // 3
+
+            def _ev(c: List[int], hp: int) -> int:
+                rm_ = _ref_suit_dp(tuple(c[0:9]))
+                rp_ = _ref_suit_dp(tuple(c[9:18]))
+                rs_ = _ref_suit_dp(tuple(c[18:27]))
+                hm = sum(x // 3 for x in c[27:34])
+                ht = sum(1 for x in c[27:34] if x == 2)
+                mp: Dict[int, int] = {}
+                for m1, t1 in rm_:
+                    for m2, t2 in rp_:
+                        m, t = m1 + m2, t1 + t2
+                        if m not in mp or t > mp[m]:
+                            mp[m] = t
+                best = 2 * max_melds
+                for m1, t1 in mp.items():
+                    for m2, t2 in rs_:
+                        m, t = m1 + m2 + hm, t1 + t2 + ht
+                        s = 2 * max_melds - 2 * m - min(t, max_melds - m) - hp
+                        if s < best:
+                            best = s
+                return best
+
+            ms = _ev(counts, 0)
+            for i in range(34):
+                if counts[i] >= 2:
+                    counts[i] -= 2
+                    ms = min(ms, _ev(counts, 1))
+                    counts[i] += 2
+            return ms
+
+        def _ref_calc(counts: List[int], a7: bool, a13: bool, a4: bool) -> int:
+            res = _ref_std(counts)
+            if sum(counts) in (13, 14):
+                if a7:
+                    res = min(res, rm.seven_pairs_shanten(counts, a4))
+                if a13:
+                    res = min(res, rm.thirteen_orphans_shanten(counts))
+            return res
+
+        def _ref_rec(fc: List[int], vc: List[int], a7: bool, a13: bool, a4: bool):
+            seen = [fc[i] + vc[i] for i in range(34)]
+            if _ref_calc(fc, a7, a13, a4) == -1:
+                return True, []
+            opts = []
+            for d in range(34):
+                if fc[d] == 0:
+                    continue
+                fc[d] -= 1
+                ash = _ref_calc(fc, a7, a13, a4)
+                uk = []
+                ut = 0
+                for t in range(34):
+                    rem = 4 - seen[t]
+                    if rem <= 0:
+                        continue
+                    fc[t] += 1
+                    if _ref_calc(fc, a7, a13, a4) < ash:
+                        uk.append((t, rem))
+                        ut += rem
+                    fc[t] -= 1
+                fc[d] += 1
+                opts.append((d, ash, ut, uk))
+            opts.sort(key=lambda o: (o[1] + (1 if o[2] == 0 else 0), -o[2], -len(o[3])))
+            return False, opts
+
+        edge_cases = [
+            ("340678m112279p2s6m", "1236899m240567778p12388889999s111222234577z", True, True, False),
+            ("11223344556678m", "", True, True, False),
+            ("11223456789m345m", "", True, True, False),
+            ("1123445677899m5m", "", True, True, False),
+            ("11112222z334456m", "", True, True, False),
+            ("1111z22z333z444z56m", "", True, True, False),
+            ("111133557799m12z", "", True, True, False),
+            ("111133557799m12z", "", True, True, True),
+            ("19m19p19s12345622z", "7777z", True, True, False),
+            ("123m456p55p23789s1z", "11114444s", True, True, False),
+            ("3899m339p26s14z", "1m9p19s23333z", True, True, False),
+            ("123m45p678s", "", True, True, False),
+            ("11223z", "", True, True, False),
+            ("12z", "", True, True, False),
+        ]
+        for h, v, a7, a13, a4 in edge_cases:
+            fc = rm.parse_tiles(h)
+            vc = rm.parse_tiles(v) if v else [0] * 34
+            self.assertEqual(rm.standard_shanten(list(fc)), _ref_std(list(fc)), h)
+            w_ref, o_ref = _ref_rec(list(fc), list(vc), a7, a13, a4)
+            w_new, o_new = rm.recommend_discard(h, visible=v, allow_seven_pairs=a7, allow_thirteen_orphans=a13, allow_four_as_two_pairs=a4)
+            self.assertEqual(w_new, w_ref, h)
+            self.assertEqual([(o.discard_idx, o.shanten, o.ukeire_count, o.ukeire_tiles) for o in o_new], o_ref, h)
+
+        # Seeded random hands (14/11/8/5/2 tiles, mixed/chinitsu/honitsu)
+        rng = random.Random(1337)
+        for k in range(80):
+            n = [14, 14, 14, 11, 8, 5, 2][k % 7]
+            pool = [t for t in (range(9) if k % 5 == 0 else range(34)) for _ in range(4)]
+            rng.shuffle(pool)
+            fc = [0] * 34
+            for t in pool[:n]:
+                fc[t] += 1
+            vis_n = rng.randint(0, min(20, len(pool) - n))
+            vc = [0] * 34
+            for t in pool[n:n + vis_n]:
+                vc[t] += 1
+            a4 = (k % 6 == 0)
+            w_ref, o_ref = _ref_rec(list(fc), list(vc), True, True, a4)
+            w_new, o_new = rm._recommend_discard_counts(fc, vc, True, True, a4)
+            self.assertEqual(w_new, w_ref, f"random k={k}")
+            self.assertEqual([(o.discard_idx, o.shanten, o.ukeire_count, o.ukeire_tiles) for o in o_new], o_ref, f"random k={k}")
+
+        # Verify LRU cache isolation: mutating returned options must not corrupt future calls
+        _, opts_a = rm.recommend_discard("340678m112279p2s", drawn="6m")
+        orig_len = len(opts_a)
+        orig_waits = list(opts_a[0].ukeire_tiles)
+        opts_a[0].ukeire_tiles.clear()
+        opts_a.clear()
+        _, opts_b = rm.recommend_discard("340678m112279p2s", drawn="6m")
+        self.assertEqual(len(opts_b), orig_len)
+        self.assertEqual(opts_b[0].ukeire_tiles, orig_waits)
+
+        # Performance sanity check (warm suit DP, brand-new uncached draw + cached repeated frame)
+        rm.recommend_discard("1122334455667m", drawn="8m")  # warm suit DP
+        rm._recommend_discard_counts_cached.cache_clear()
+        t0 = time.perf_counter()
+        rm.recommend_discard("1122334455667m", drawn="8m")
+        warm_draw_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(warm_draw_ms, 15.0, f"Warm new-draw chinitsu too slow: {warm_draw_ms:.2f} ms")
+
+        t0 = time.perf_counter()
+        rm.recommend_discard("1122334455667m", drawn="8m")
+        cached_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(cached_ms, 5.0, f"Cached watch-frame lookup too slow: {cached_ms:.2f} ms")
 
 
 if __name__ == "__main__":
