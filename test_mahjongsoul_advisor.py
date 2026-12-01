@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Automated unit and integration tests for Mahjong Soul hand, drawn tile,
-four-river, WGC window capture, and screen-buffer capture recognition.
+Automated unit and regression tests for Mahjong Soul table recognition
+(hand, drawn tile, four rivers, four melds), WGC / screen-buffer capture,
+glare debounce, watch-mode rendering, and Riichi discard advice.
 """
 
 import ast
@@ -28,7 +29,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-import recognize_mahjong as rm
+import mahjongsoul_advisor as rm
 
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -2031,7 +2032,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn(f"调试标注图已保存至: {vis_scr_img.resolve()}", frame_save_scr)
 
     def test_cli_flags_and_error_handling(self) -> None:
-        script = str(REPO_DIR / "recognize_mahjong.py")
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
         chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
         minggan_path = TEST_DATA_DIR / "自家副露_明杆.png"
 
@@ -2247,7 +2248,7 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_integration_test_script(self) -> None:
         import shutil
-        import integration_test as it
+        import run_integration_tests as it
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -2283,7 +2284,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("2/2 通过", buf.getvalue())
 
     def test_integration_stale_debug_cleanup_and_save_encode_error(self) -> None:
-        import integration_test as it
+        import run_integration_tests as it
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -2344,7 +2345,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertFalse(stale_debug.exists())
 
     def test_integration_fails_when_mahjong_window_not_detected(self) -> None:
-        import integration_test as it
+        import run_integration_tests as it
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -2375,19 +2376,19 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("0/1 通过", output)
 
     def test_subprocess_chinese_stderr_utf8_without_pythonutf8(self) -> None:
-        import integration_test as it
+        import run_integration_tests as it
 
         env_no_utf8 = {
             k: v
             for k, v in os.environ.items()
             if k.upper() not in {"PYTHONUTF8", "PYTHONIOENCODING"}
         }
-        script = str(REPO_DIR / "recognize_mahjong.py")
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
 
-            # 1) recognize_mahjong.py itself emits strict UTF-8 on stderr even when PYTHONUTF8/PYTHONIOENCODING are unset
+            # 1) mahjongsoul_advisor.py itself emits strict UTF-8 on stderr even when PYTHONUTF8/PYTHONIOENCODING are unset
             missing_cn_img = tmp_path / "不存在的中文图片.png"
             proc_rm = subprocess.run(
                 [sys.executable, script, "--image", str(missing_cn_img)],
@@ -2403,7 +2404,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("不存在的中文图片.png", proc_rm.stderr)
             self.assertNotIn("\ufffd", proc_rm.stderr)
 
-            # 2) integration_test.run_single_image_cli forces PYTHONUTF8=1 & PYTHONIOENCODING=utf-8 for pre-main() stderr
+            # 2) run_integration_tests.run_single_image_cli forces PYTHONUTF8=1 & PYTHONIOENCODING=utf-8 for pre-main() stderr
             pre_main_script = tmp_path / "pre_main_cn_stderr.py"
             pre_main_script.write_text(
                 "import sys\n"
@@ -2426,7 +2427,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertIn("启动期中文报错：无法加载测试_吃碰.png", pre_txt)
             self.assertNotIn("\ufffd", pre_txt)
 
-            # 3) Real recognize_mahjong.py invoked through integration_test with missing Chinese image under clean env
+            # 3) Real mahjongsoul_advisor.py invoked through run_integration_tests with missing Chinese image under clean env
             missing_it_img = tmp_path / "不存在的中文测试图.png"
             with mock.patch.dict(os.environ, env_no_utf8, clear=True):
                 out_real = it.run_single_image_cli(missing_it_img, out_dir)
@@ -2570,7 +2571,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(warp_calls[0][0], (1800, 1800))
 
     def test_no_intrusive_window_apis_in_codebase(self) -> None:
-        src_path = REPO_DIR / "recognize_mahjong.py"
+        src_path = REPO_DIR / "mahjongsoul_advisor.py"
         src = src_path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(src_path))
 
@@ -2599,12 +2600,12 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertNotRegex(
                 src,
                 rf"\b{re.escape(token)}\b",
-                f"Forbidden intrusive/legacy Win32 token found in recognize_mahjong.py: {token}",
+                f"Forbidden intrusive/legacy Win32 token found in mahjongsoul_advisor.py: {token}",
             )
         self.assertNotRegex(
             src,
             r"\bWM_[A-Z0-9_]+\b",
-            "Forbidden WM_* window message constant found in recognize_mahjong.py",
+            "Forbidden WM_* window message constant found in mahjongsoul_advisor.py",
         )
 
         # Also inspect AST identifiers & attributes across the entire module and within capture_window_client_bgr
@@ -3274,7 +3275,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual((minkan_grp.meld_type, minkan_grp.mpsz), ("minkan", "7777m"))
 
     def test_new_cli_advice_and_glare_flags(self) -> None:
-        script = str(REPO_DIR / "recognize_mahjong.py")
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
         chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
 
         proc_no_adv = subprocess.run(

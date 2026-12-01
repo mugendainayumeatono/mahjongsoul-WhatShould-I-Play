@@ -3,15 +3,15 @@ name: mahjong-test-data-fix-loop
 description: >-
   Project-specific closed-loop workflow for recognizing unannotated Mahjong Soul
   screenshots in test_data/ into formatted *_result.txt ground-truth files,
-  running integration_test.py to diff production output against ground truth,
-  and applying generalizable CV fixes to recognize_mahjong.py with regression
+  running run_integration_tests.py to diff production output against ground truth,
+  and applying generalizable CV fixes to mahjongsoul_advisor.py with regression
   tests. Use when new screenshots are added to test_data/ or when asked to
   benchmark, diff, and fix Mahjong recognition accuracy on test_data/.
 ---
 
 # 雀魂 `test_data` 视觉标注与集成测试闭环修复流程
 
-适用于本仓库（`recognize_mahjong.py` / `integration_test.py` / `test_recognize_mahjong.py`）新增或回归验证 `test_data/` 截图时的标准端到端流程。
+适用于本仓库（`mahjongsoul_advisor.py` / `run_integration_tests.py` / `test_mahjongsoul_advisor.py`）新增或回归验证 `test_data/` 截图时的标准端到端流程。
 
 ## 步骤 1：增量筛选待标注图片（只处理缺失 `*_result.txt` 的图）
 
@@ -26,7 +26,7 @@ description: >-
 > 仅对步骤 1 筛选出的缺失真值图片执行本步骤。
 
 1. **严格防污染**：
-   - 严禁读取 `debug_output/` 下任何文件、严禁读取 `test_recognize_mahjong.py` 中的 `EXPECTED_TEST_DATA`、严禁调用 `recognize_mahjong.py` 获取参考答案。
+   - 严禁读取 `debug_output/` 下任何文件、严禁读取 `test_mahjongsoul_advisor.py` 中的 `EXPECTED_TEST_DATA`、严禁调用 `mahjongsoul_advisor.py` 获取参考答案。
    - 只能基于 `test_data/` 原始图片像素进行独立视觉识别。
 2. **局部高清裁切与旋正**（临时图仅保存到会话 `scratch/` 目录，**禁止写入仓库目录**；中文路径统一使用 `np.fromfile` + `cv2.imdecode` 与 `cv2.imencode` + `Path.write_bytes`）：
    - 裁切并 2x–4x（歧义小牌可 6x–8x）放大：整张牌桌、自家手牌+摸牌间距、四家牌河、四家副露区。
@@ -40,7 +40,7 @@ description: >-
 3. **严格按 `debug_output/*_result.txt` 前 15 行格式写入 UTF-8（无 BOM、LF 换行）**：
 
 ```text
-画面来源: 本地图像文件 (C:\userfile\96_Antigravity\majian\test_data\<filename>)
+画面来源: 本地图像文件 (<repo_root>\test_data\<filename>)
 --- 手牌识别结果 ---
 日麻牌理记法 (MPSZ): <hand_mpsz>
 --- 牌河识别结果 ---
@@ -71,7 +71,7 @@ description: >-
 
 1. 使用项目虚拟环境运行集成测试：
    ```powershell
-   .venv\Scripts\python.exe integration_test.py
+   .venv\Scripts\python.exe run_integration_tests.py
    ```
 2. 脚本逐张对比 `debug_output/<stem>_result.txt`（前 15 行）与 `test_data/<stem>_result.txt`（全部 15 行），列出每一处差异（手牌、摸牌切分、四家牌河张数/顺序、四家副露类型/鸣牌、汇总 MPSZ）。
 3. 结合 `debug_output/<stem>_debug.png` 视觉查看框位、四边形拟合与标签，区分属于哪一类根因：
@@ -83,9 +83,9 @@ description: >-
 ## 步骤 4：通用 CV 算法修复与同步回归测试
 
 1. **通用性铁律（严禁过拟合）**：
-   - 仅在 `recognize_mahjong.py` 中进行基于归一化几何/光度特征的通用算法修复。
+   - 仅在 `mahjongsoul_advisor.py` 中进行基于归一化几何/光度特征的通用算法修复。
    - **禁止**任何按文件名、图片哈希、单图固定像素坐标或查表硬编码的作弊手段。
-2. **同步更新 `test_recognize_mahjong.py`**：
+2. **同步更新 `test_mahjongsoul_advisor.py`**：
    - 若 `EXPECTED_TEST_DATA` 中发现历史真值错误，同步修正。
    - 将新增或更新的 `test_data/*_result.txt` 纳入回归测试断言（包括逐行比对与相关专项单测），防止后续回退。
 
@@ -93,11 +93,11 @@ description: >-
 
 1. 重跑集成测试并验证全部图片前 15 行与 `test_data/*_result.txt` **100% 字符级一致**，同时抽查或逐张目视核对新生成的 `debug_output/*_debug.png`，确认识别框真实对齐牌面且单张识别耗时无异常恶化：
    ```powershell
-   .venv\Scripts\python.exe integration_test.py
+   .venv\Scripts\python.exe run_integration_tests.py
    ```
 2. 重跑完整单元测试并确认全量通过：
    ```powershell
-   .venv\Scripts\python.exe -m unittest -v test_recognize_mahjong.py
+   .venv\Scripts\python.exe -m unittest -v test_mahjongsoul_advisor.py
    ```
 3. 按根目录 `AGENTS.md` 执行本地 Git 提交：
    - 仅暂存代码、测试、配置及 `test_data/` 下的图片与 `*_result.txt`；**严禁提交** `debug_output/`、`__pycache__/`、`.venv/`。

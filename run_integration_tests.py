@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-雀魂麻将识别 CLI 集成测试脚本
+雀魂麻将识别与何切建议 CLI 集成测试脚本
 
 遍历 test_data 目录下的全部测试图片，逐张以 `--image` 命令行方式调用
-recognize_mahjong.py 进行端到端识别，并将调试标注图（*_debug.png）与
+mahjongsoul_advisor.py 进行端到端识别，并将调试标注图（*_debug.png）与
 单张识别报告（*_result.txt）输出到 debug_output 目录。
 
 用法：
-    python integration_test.py
-    python integration_test.py --cn
-    python integration_test.py --test-dir test_data --debug-dir debug_output
+    python run_integration_tests.py
+    python run_integration_tests.py --cn
+    python run_integration_tests.py --test-dir test_data --debug-dir debug_output
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import List, Optional, Sequence
 REPO_DIR = Path(__file__).resolve().parent
 DEFAULT_TEST_DIR = REPO_DIR / "test_data"
 DEFAULT_DEBUG_DIR = REPO_DIR / "debug_output"
-RECOGNIZE_SCRIPT = REPO_DIR / "recognize_mahjong.py"
+RECOGNIZE_SCRIPT = REPO_DIR / "mahjongsoul_advisor.py"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 
@@ -63,7 +63,7 @@ def run_single_image_cli(
     show_cn: bool = False,
     script_path: Path = RECOGNIZE_SCRIPT,
 ) -> ImageIntegrationOutcome:
-    """以 `--image` 方式调用 recognize_mahjong.py 对单张图片执行端到端识别并保存输出"""
+    """以 `--image` 方式调用 mahjongsoul_advisor.py 对单张图片执行端到端识别并保存输出"""
     cmd: List[str] = [
         sys.executable,
         str(script_path),

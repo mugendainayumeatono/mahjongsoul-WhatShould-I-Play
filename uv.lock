@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "majian"
+name = "mahjongsoul-whatshould-i-play"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

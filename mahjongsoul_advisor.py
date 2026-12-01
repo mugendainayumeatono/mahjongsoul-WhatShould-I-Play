@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-雀魂麻将 (Mahjong Soul) 窗口捕获与下部手牌识别脚本
+雀魂麻将 (Mahjong Soul) 零入侵实时捕获、牌桌识别与何切建议主程序
 
 功能：
 1. 自动查找本地运行的“雀魂麻将”窗口（支持桌面客户端 Jantama_MahjongSoul 与浏览器窗口），
    自动适配 Windows 高 DPI 缩放，采用 Windows Graphics Capture (WGC) 零入侵捕获 WebGL 硬件加速画面
-   （不向目标窗口发送消息、不抢占焦点、不改变窗口状态），并支持直接读取屏幕缓冲区。
+   （不向目标窗口发送消息、不抢占焦点、不改变窗口状态），并支持直接读取屏幕缓冲区或本地截图分析。
 2. 内置截图高光防抖机制（同时覆盖窗口截图与直接读屏两种方式）：截屏后自动检测牌面是否存在高光/宝牌流光遮挡，
    若检测到高光遮挡则短暂停顿后自动重新截图，直至获取无遮挡画面（或达到重试上限时选取遮挡最轻帧）再继续后续识别流程。
-3. 自动去除窗口黑边还原 16:9 游戏画布，定位画面下部立牌手牌区域，精确切分紧邻的每一张麻将牌（兼容摸牌间距与鼠标悬停弹起牌）。
-4. 识别全部 37 种日麻牌面（1m-9m/0m, 1p-9p/0p, 1s-9s/0s, 1z-7z），按日本立直麻将常见 MPSZ 记录法输出结果。
+3. 自动去除窗口黑边还原游戏画布，识别全部 37 种日麻牌面（1m-9m/0m, 1p-9p/0p, 1s-9s/0s, 1z-7z），
+   完整覆盖下部手牌（兼容第 14 张动态摸牌、悬停抬起与宝牌光效）、四家牌河（含横置立直牌）及四家副露（吃/碰/明杠/加杠/暗杠），
+   按日本立直麻将标准 MPSZ 记录法输出结果。
+4. 内置毫秒级精确日麻牌理引擎（标准形 / 七对子 / 国士无双），结合场上全部可见牌实时扣减剩余有效进张并给出最优切牌建议；
+   支持 `--watch` 持续监视原地刷新，等待摸牌回合自动保留上一轮切牌建议并在新摸牌时实时更新。
 
 用法：
-    python recognize_mahjong.py
-    python recognize_mahjong.py --image path/to/screenshot.png
-    python recognize_mahjong.py --window "雀魂麻将" --save --debug-dir debug_output
-    python recognize_mahjong.py --watch --interval 0.5
+    python mahjongsoul_advisor.py
+    python mahjongsoul_advisor.py --image path/to/screenshot.png
+    python mahjongsoul_advisor.py --window "雀魂麻将" --save --debug-dir debug_output
+    python mahjongsoul_advisor.py --screen --watch --interval 0.5
 """
 
 from __future__ import annotations
@@ -6287,6 +6290,7 @@ def capture_and_analyze_screen(
     avoid_glare: bool = True,
     glare_max_retries: int = DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
     glare_retry_delay: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
+    compute_advice: bool = True,
 ) -> Tuple[np.ndarray, HandRecognitionResult]:
     """
     直接从系统屏幕缓冲区截屏并识别画面中的雀魂麻将对局（若屏幕无雀魂窗口则返回 mahjong_detected=False）。
@@ -6312,6 +6316,7 @@ def capture_and_analyze_screen(
         prelocated_stage_rect=preloc.stage_rect,
         prelocated_compass_quad=preloc.compass_quad,
         prelocated_compass_checked=preloc.compass_checked,
+        compute_advice=compute_advice,
     )
     return screen_bgr, result
 
@@ -6968,7 +6973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except Exception:
                 pass
 
-    parser = argparse.ArgumentParser(description="雀魂麻将窗口下部手牌、四家牌河与副露识别工具（WGC 零入侵捕获，输出日麻 MPSZ 记录法）")
+    parser = argparse.ArgumentParser(description="雀魂麻将零入侵牌桌识别与何切建议工具（WGC 捕获，识别手牌、四家牌河与副露并实时计算最优切牌）")
     parser.add_argument("--window", default="雀魂麻将", help="要查找并通过 Windows Graphics Capture (WGC) 捕获的窗口标题关键字（默认：雀魂麻将）")
     parser.add_argument("--image", default=None, help="可选：直接分析指定的本地截图路径，跳过实时窗口截取")
     parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
