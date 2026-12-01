@@ -4,10 +4,12 @@ version = "0.1.0"
 description = "雀魂麻将 (Mahjong Soul) 零入侵实时捕获、牌桌 MPSZ 识别与向听何切建议工具"
 requires-python = ">=3.10"
 dependencies = [
+    "mss>=10.2.0",
     "numpy>=1.24",
     "opencv-python>=4.8",
     "pillow>=10.0",
     "pywin32>=306; sys_platform == 'win32'",
+    "windows-capture>=2.0.1; sys_platform == 'win32'",
 ]
 
 [tool.uv]

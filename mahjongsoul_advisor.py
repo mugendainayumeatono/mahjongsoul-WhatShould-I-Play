@@ -35,22 +35,25 @@ import sys
 import threading
 import time
 import unicodedata
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
+import mss
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageGrab
+from PIL import Image, ImageDraw, ImageFont
 
-# Windows 平台按需导入 pywin32
+# Windows 平台按需导入只读窗口查询 (pywin32) 与 WGC 捕获库 (windows-capture)
 if sys.platform == "win32":
-    import win32api
-    import win32con
     import win32gui
     import win32process
-    import win32ui
+    try:
+        from windows_capture import WindowsCapture as _WindowsCapture
+    except ImportError:
+        _WindowsCapture = None
+else:
+    _WindowsCapture = None
 
 
 # ============================================================================
@@ -329,83 +332,17 @@ class _RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
-class _GUID(ctypes.Structure):
-    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
-
-
-class _SizeInt32(ctypes.Structure):
-    _fields_ = [("Width", ctypes.c_int32), ("Height", ctypes.c_int32)]
-
-
-class _DXGI_SAMPLE_DESC(ctypes.Structure):
-    _fields_ = [("Count", ctypes.c_uint32), ("Quality", ctypes.c_uint32)]
-
-
-class _D3D11_TEXTURE2D_DESC(ctypes.Structure):
-    _fields_ = [
-        ("Width", ctypes.c_uint32), ("Height", ctypes.c_uint32), ("MipLevels", ctypes.c_uint32),
-        ("ArraySize", ctypes.c_uint32), ("Format", ctypes.c_uint32), ("SampleDesc", _DXGI_SAMPLE_DESC),
-        ("Usage", ctypes.c_uint32), ("BindFlags", ctypes.c_uint32), ("CPUAccessFlags", ctypes.c_uint32),
-        ("MiscFlags", ctypes.c_uint32),
-    ]
-
-
-class _D3D11_MAPPED_SUBRESOURCE(ctypes.Structure):
-    _fields_ = [("pData", ctypes.c_void_p), ("RowPitch", ctypes.c_uint32), ("DepthPitch", ctypes.c_uint32)]
-
-
-def _guid_from_str(guid_str: str) -> _GUID:
-    return _GUID.from_buffer_copy(uuid.UUID(guid_str).bytes_le)
-
-
-# WinRT / COM / D3D11 接口 IID（严格按 Windows SDK ABI 定义）
-_IID_IGraphicsCaptureSessionStatics = _guid_from_str("2224A540-5974-49AA-B232-0882536F4CB5")
-_IID_IGraphicsCaptureItemInterop = _guid_from_str("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")
-_IID_IGraphicsCaptureItem = _guid_from_str("79C3F95B-31F7-4EC2-A464-632EF5D30760")
-_IID_IDirect3D11CaptureFramePoolStatics2 = _guid_from_str("589B103F-6BBC-5DF5-A991-02E28B3B66D5")
-_IID_IDirect3D11CaptureFramePool = _guid_from_str("24EB6D22-1975-422E-82E7-780DBD8DDF24")
-_IID_IGraphicsCaptureSession = _guid_from_str("814E42A9-F70F-4AD7-939B-FDDCC6EB880D")
-_IID_IGraphicsCaptureSession2 = _guid_from_str("2C39AE40-7D2E-5044-804E-8B6799D4CF9E")
-_IID_IGraphicsCaptureSession3 = _guid_from_str("F2CDD966-22AE-5EA1-9596-3A289344C3BE")
-_IID_IDirect3D11CaptureFrame = _guid_from_str("FA50C623-38DA-4B32-ACF3-FA9734AD800E")
-_IID_IDirect3DDxgiInterfaceAccess = _guid_from_str("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")
-_IID_IClosable = _guid_from_str("30D5A829-7FA4-4026-83BB-D75BAE4EA99E")
-_IID_IDXGIDevice = _guid_from_str("54EC77FA-1377-44E6-8C32-88FD5F44C84C")
-_IID_IDirect3DDevice = _guid_from_str("A37624AB-8D5F-4650-9D3E-9EAE3D9BC670")
-_IID_ID3D11Texture2D = _guid_from_str("6F15AAF2-D208-4E89-9AB4-489535D34F9C")
-
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _DWMWA_CLOAKED = 14
-_DXGI_FORMAT_B8G8R8A8_UNORM = 87
-_DXGI_FORMAT_R8G8B8A8_UNORM = 28
-_D3D_DRIVER_TYPE_HARDWARE = 1
-_D3D_DRIVER_TYPE_WARP = 5
-_D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20
-_D3D11_SDK_VERSION = 7
-_D3D11_USAGE_STAGING = 3
-_D3D11_CPU_ACCESS_READ = 0x20000
-_D3D11_MAP_READ = 1
-_RO_INIT_MULTITHREADED = 1
-_RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
 _WGC_DEFAULT_TIMEOUT_SEC = 1.5
-_WGC_POLL_INTERVAL_SEC = 0.005
 
-_WGC_TLS = threading.local()
 _WIN_API_LOCK = threading.Lock()
 _WIN_APIS: Optional[Dict[str, object]] = None
-_WGC_MTA_COOKIE: Optional[ctypes.c_void_p] = None
-
-
-class _WGCDeviceError(RuntimeError):
-    """内部异常：标识缓存的 D3D11/WGC 设备可能失效（如 GPU 重置），允许重建设备后重试一次。"""
-
-
-def _hr_hex(hr: int) -> str:
-    return f"0x{int(hr) & 0xFFFFFFFF:08X}"
+_WGC_BORDER_TOGGLE_SUPPORTED: Optional[bool] = None
 
 
 def _get_win_apis() -> Dict[str, object]:
-    """惰性加载并绑定 Windows DLL 原型，避免修改全局 ctypes.windll 及 64 位指针截断。"""
+    """惰性加载并绑定只读 Windows DLL 原型（kernel32 进程快照 + dwmapi 窗口属性），避免 64 位指针截断。"""
     global _WIN_APIS
     if _WIN_APIS is not None:
         return _WIN_APIS
@@ -419,7 +356,7 @@ def _get_win_apis() -> Dict[str, object]:
                 fn.argtypes = list(argtypes)
                 fn.restype = restype
 
-        p_void, p_proc, p_guid = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_PROCESSENTRY32W), ctypes.POINTER(_GUID)
+        p_proc = ctypes.POINTER(_PROCESSENTRY32W)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         _bind(kernel32, "CreateToolhelp32Snapshot", ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
         _bind(kernel32, "Process32FirstW", ctypes.c_int, ctypes.c_void_p, p_proc)
@@ -429,66 +366,11 @@ def _get_win_apis() -> Dict[str, object]:
         dwmapi = ctypes.WinDLL("dwmapi")
         _bind(dwmapi, "DwmGetWindowAttribute", ctypes.c_long, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
 
-        combase = ctypes.WinDLL("combase")
-        _bind(combase, "RoInitialize", ctypes.c_long, ctypes.c_int)
-        _bind(combase, "CoIncrementMTAUsage", ctypes.c_long, p_void)
-        _bind(combase, "WindowsCreateString", ctypes.c_long, ctypes.c_wchar_p, ctypes.c_uint32, p_void)
-        _bind(combase, "WindowsDeleteString", ctypes.c_long, ctypes.c_void_p)
-        _bind(combase, "RoGetActivationFactory", ctypes.c_long, ctypes.c_void_p, p_guid, p_void)
-
-        d3d11 = ctypes.WinDLL("d3d11")
-        _bind(
-            d3d11, "D3D11CreateDevice", ctypes.c_long,
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
-            ctypes.c_uint32, ctypes.c_uint32, p_void, ctypes.c_void_p, p_void,
-        )
-        _bind(d3d11, "CreateDirect3D11DeviceFromDXGIDevice", ctypes.c_long, ctypes.c_void_p, p_void)
-
         _WIN_APIS = {
             "kernel32": kernel32,
             "dwmapi": dwmapi,
-            "combase": combase,
-            "d3d11": d3d11,
         }
         return _WIN_APIS
-
-
-def _com_vtable_fn(ptr: ctypes.c_void_p, slot: int, restype, *argtypes):
-    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[slot])
-
-
-def _com_release(ptr: Optional[ctypes.c_void_p]) -> None:
-    if ptr is not None and ptr.value:
-        try:
-            _com_vtable_fn(ptr, 2, ctypes.c_ulong)(ptr)
-        except Exception:
-            pass
-        ptr.value = None
-
-
-def _com_query_interface(ptr: ctypes.c_void_p, iid: _GUID) -> Tuple[int, ctypes.c_void_p]:
-    out = ctypes.c_void_p()
-    fn = _com_vtable_fn(
-        ptr, 0, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
-    )
-    hr = int(fn(ptr, ctypes.byref(iid), ctypes.byref(out)))
-    return hr, out
-
-
-def _com_close_and_release(ptr: Optional[ctypes.c_void_p]) -> None:
-    if ptr is None or not ptr.value:
-        return
-    closable = ctypes.c_void_p()
-    try:
-        hr, closable = _com_query_interface(ptr, _IID_IClosable)
-        if hr >= 0 and closable.value:
-            _com_vtable_fn(closable, 6, ctypes.c_long)(closable)
-    except Exception:
-        pass
-    finally:
-        _com_release(closable)
-        _com_release(ptr)
 
 
 def _snapshot_process_names() -> Dict[int, str]:
@@ -742,476 +624,191 @@ def find_mahjong_window(target_title: str = "雀魂麻将") -> Tuple[int, str, s
     return best_hwnd, best_title, best_proc
 
 
-@dataclass
-class _WGCThreadDevice:
-    """线程内复用的 Direct3D 11 与 WinRT IDirect3DDevice 上下文。"""
-    d3d_device: ctypes.c_void_p
-    d3d_context: ctypes.c_void_p
-    winrt_device: ctypes.c_void_p
-
-
-def _ensure_winrt_initialized() -> None:
-    """
-    每线程初始化一次 WinRT (MTA)，兼容调用线程已处于 STA 的场景 (RPC_E_CHANGED_MODE)，
-    并通过进程级 CoIncrementMTAUsage 保持 MTA 存活，避免多线程退出时触发 CO_E_SERVER_STOPPING。
-    注意：不得在每次捕获后调用 RoUninitialize，避免与 WGC 后台帧投递线程清理竞态导致进程退出异常。
-    """
-    global _WGC_MTA_COOKIE
-    if getattr(_WGC_TLS, "winrt_initialized", False):
-        return
-    combase = _get_win_apis()["combase"]
-    if _WGC_MTA_COOKIE is None and hasattr(combase, "CoIncrementMTAUsage"):
-        with _WIN_API_LOCK:
-            if _WGC_MTA_COOKIE is None:
-                cookie = ctypes.c_void_p()
-                try:
-                    if int(combase.CoIncrementMTAUsage(ctypes.byref(cookie))) >= 0 and cookie.value:
-                        _WGC_MTA_COOKIE = cookie
-                except Exception:
-                    pass
-    hr = int(combase.RoInitialize(_RO_INIT_MULTITHREADED))
-    if hr < 0 and hr != _RPC_E_CHANGED_MODE:
-        raise RuntimeError(f"初始化 Windows Runtime (WinRT) 失败 (HRESULT={_hr_hex(hr)})。")
-    _WGC_TLS.winrt_initialized = True
-
-
-def _get_winrt_activation_factory(class_name: str, iid: _GUID) -> ctypes.c_void_p:
-    _ensure_winrt_initialized()
-    combase = _get_win_apis()["combase"]
-    hstr = ctypes.c_void_p()
-    hr = int(combase.WindowsCreateString(class_name, len(class_name), ctypes.byref(hstr)))
-    if hr < 0 or not hstr.value:
-        raise RuntimeError(f"创建 WinRT 类名 HSTRING 失败: {class_name} (HRESULT={_hr_hex(hr)})")
-    factory = ctypes.c_void_p()
-    try:
-        hr = int(combase.RoGetActivationFactory(hstr, ctypes.byref(iid), ctypes.byref(factory)))
-    finally:
-        combase.WindowsDeleteString(hstr)
-    if hr < 0 or not factory.value:
-        raise RuntimeError(
-            f"获取 WinRT 激活工厂失败: {class_name} (HRESULT={_hr_hex(hr)})，"
-            "请确认当前系统为 Windows 10 1903 及以上版本。"
-        )
-    return factory
-
-
 def is_wgc_supported() -> bool:
     """检查当前 Windows 系统环境是否支持 Windows Graphics Capture (WGC)。"""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _WindowsCapture is None:
         return False
-    factory = ctypes.c_void_p()
     try:
-        factory = _get_winrt_activation_factory(
-            "Windows.Graphics.Capture.GraphicsCaptureSession",
-            _IID_IGraphicsCaptureSessionStatics,
-        )
-        supported = ctypes.c_ubyte(0)
-        hr = int(
-            _com_vtable_fn(factory, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_ubyte))(
-                factory, ctypes.byref(supported)
-            )
-        )
-        return hr >= 0 and bool(supported.value)
+        winver = sys.getwindowsversion()
+        # Windows Graphics Capture 要求 Windows 10 1903 (build 18362) 及以上版本
+        return (winver.major > 10) or (winver.major == 10 and winver.build >= 18362)
     except Exception:
         return False
-    finally:
-        _com_release(factory)
 
 
-def _reset_wgc_thread_device() -> None:
-    """释放当前线程缓存的 Direct3D 11 / WinRT 设备上下文。"""
-    dev: Optional[_WGCThreadDevice] = getattr(_WGC_TLS, "device", None)
-    _WGC_TLS.device = None
-    if dev is None:
-        return
-    _com_close_and_release(dev.winrt_device)
-    _com_release(dev.d3d_context)
-    _com_release(dev.d3d_device)
-
-
-def _get_or_create_wgc_device() -> Tuple[_WGCThreadDevice, bool]:
-    """
-    获取当前线程缓存的 Direct3D 11 + WinRT 设备上下文，返回 (device, was_cached)。
-    优先创建硬件加速 D3D11 设备，不可用时自动回退至 WARP 软件光栅器。
-    """
-    cached: Optional[_WGCThreadDevice] = getattr(_WGC_TLS, "device", None)
-    if (
-        cached is not None
-        and cached.d3d_device.value
-        and cached.d3d_context.value
-        and cached.winrt_device.value
-    ):
-        return cached, True
-
-    _ensure_winrt_initialized()
-    d3d11 = _get_win_apis()["d3d11"]
-
-    d3d_device = ctypes.c_void_p()
-    d3d_context = ctypes.c_void_p()
-    dxgi_device = ctypes.c_void_p()
-    inspectable = ctypes.c_void_p()
-    winrt_device = ctypes.c_void_p()
-    success = False
-    try:
-        last_hr = -1
-        for driver_type in (_D3D_DRIVER_TYPE_HARDWARE, _D3D_DRIVER_TYPE_WARP):
-            d3d_device = ctypes.c_void_p()
-            d3d_context = ctypes.c_void_p()
-            last_hr = int(
-                d3d11.D3D11CreateDevice(
-                    None,
-                    driver_type,
-                    None,
-                    _D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    0,
-                    _D3D11_SDK_VERSION,
-                    ctypes.byref(d3d_device),
-                    None,
-                    ctypes.byref(d3d_context),
-                )
-            )
-            if last_hr >= 0 and d3d_device.value and d3d_context.value:
-                break
-            _com_release(d3d_context)
-            _com_release(d3d_device)
-        if last_hr < 0 or not d3d_device.value or not d3d_context.value:
-            raise RuntimeError(
-                f"无法初始化 Direct3D 11 设备用于 Windows Graphics Capture (HRESULT={_hr_hex(last_hr)})。"
-            )
-
-        hr, dxgi_device = _com_query_interface(d3d_device, _IID_IDXGIDevice)
-        if hr < 0 or not dxgi_device.value:
-            raise RuntimeError(f"查询 IDXGIDevice 接口失败 (HRESULT={_hr_hex(hr)})。")
-
-        hr = int(d3d11.CreateDirect3D11DeviceFromDXGIDevice(dxgi_device, ctypes.byref(inspectable)))
-        if hr < 0 or not inspectable.value:
-            raise RuntimeError(f"创建 WinRT Direct3D11Device 失败 (HRESULT={_hr_hex(hr)})。")
-
-        hr, winrt_device = _com_query_interface(inspectable, _IID_IDirect3DDevice)
-        if hr < 0 or not winrt_device.value:
-            raise RuntimeError(f"查询 WinRT IDirect3DDevice 接口失败 (HRESULT={_hr_hex(hr)})。")
-
-        dev = _WGCThreadDevice(
-            d3d_device=d3d_device,
-            d3d_context=d3d_context,
-            winrt_device=winrt_device,
-        )
-        _WGC_TLS.device = dev
-        success = True
-        return dev, False
-    finally:
-        _com_release(inspectable)
-        _com_release(dxgi_device)
-        if not success:
-            _com_close_and_release(winrt_device)
-            _com_release(d3d_context)
-            _com_release(d3d_device)
-
-
-def _wgc_capture_item_frame_bgr(
-    item_ptr: ctypes.c_void_p,
-    device: _WGCThreadDevice,
+def _grab_wgc_single_frame(
+    *,
+    window_hwnd: Optional[int] = None,
+    monitor_index: Optional[int] = None,
     timeout_sec: float = _WGC_DEFAULT_TIMEOUT_SEC,
 ) -> np.ndarray:
     """
-    通过已创建的 IGraphicsCaptureItem 抓取单帧并拷贝至 CPU 内存，返回连续 OpenCV BGR 数组。
-    所有 COM/WinRT/D3D11 临时资源均在 finally 中按逆序严格 Close 与 Release，避免 --watch 泄漏。
+    通过第三方库 windows-capture (WGC) 抓取单帧并深拷贝为独立连续 BGR 数组。
+    - 优先尝试关闭系统黄色捕获边框 (draw_border=False)；若在 Windows 10 旧版本上不受支持，
+      自动降级为 draw_border=None 重试一次并缓存平台能力，避免后续 --watch 重复触发异常。
+    - 始终在 finally 中确保后台抓帧线程停止并退出，杜绝句柄与线程泄漏。
     """
-    item_size = _SizeInt32()
-    hr = int(
-        _com_vtable_fn(item_ptr, 7, ctypes.c_long, ctypes.POINTER(_SizeInt32))(
-            item_ptr, ctypes.byref(item_size)
-        )
-    )
-    if hr < 0 or item_size.Width <= 0 or item_size.Height <= 0:
-        raise RuntimeError(
-            f"WGC 捕获目标尺寸无效: size=({item_size.Width}x{item_size.Height}, HRESULT={_hr_hex(hr)})。"
+    global _WGC_BORDER_TOGGLE_SUPPORTED
+    if _WindowsCapture is None:
+        raise RuntimeError("未安装 windows-capture 库，无法使用 Windows Graphics Capture (WGC)。")
+
+    def _run_once(draw_border: Optional[bool]) -> np.ndarray:
+        done_event = threading.Event()
+        state_lock = threading.Lock()
+        captured_bgr: Optional[np.ndarray] = None
+        closed_early = False
+        callback_error: Optional[Exception] = None
+
+        capture = _WindowsCapture(
+            cursor_capture=False,
+            draw_border=draw_border,
+            window_hwnd=(int(window_hwnd) if window_hwnd is not None else None),
+            monitor_index=(int(monitor_index) if monitor_index is not None else None),
         )
 
-    pool_statics = ctypes.c_void_p()
-    pool_ptr = ctypes.c_void_p()
-    session_ptr = ctypes.c_void_p()
-    frame_ptr = ctypes.c_void_p()
-    surface_ptr = ctypes.c_void_p()
-    dxgi_access_ptr = ctypes.c_void_p()
-    src_tex_ptr = ctypes.c_void_p()
-    staging_tex_ptr = ctypes.c_void_p()
-    mapped_staging = False
-
-    try:
-        pool_statics = _get_winrt_activation_factory(
-            "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
-            _IID_IDirect3D11CaptureFramePoolStatics2,
-        )
-        create_pool_fn = _com_vtable_fn(
-            pool_statics,
-            6,
-            ctypes.c_long,
-            ctypes.c_void_p,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            _SizeInt32,
-            ctypes.POINTER(ctypes.c_void_p),
-        )
-        hr = int(
-            create_pool_fn(
-                pool_statics,
-                device.winrt_device,
-                _DXGI_FORMAT_B8G8R8A8_UNORM,
-                1,
-                item_size,
-                ctypes.byref(pool_ptr),
-            )
-        )
-        if hr < 0 or not pool_ptr.value:
-            raise _WGCDeviceError(f"创建 WGC Direct3D11CaptureFramePool 失败 (HRESULT={_hr_hex(hr)})。")
-
-        create_session_fn = _com_vtable_fn(
-            pool_ptr, 10, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
-        )
-        hr = int(create_session_fn(pool_ptr, item_ptr, ctypes.byref(session_ptr)))
-        if hr < 0 or not session_ptr.value:
-            raise _WGCDeviceError(f"创建 WGC GraphicsCaptureSession 失败 (HRESULT={_hr_hex(hr)})。")
-
-        # 关闭鼠标指针捕获 (Win10 2004+) 与黄色边框 (Win11 22000+)，旧系统静默忽略
-        for opt_iid in (_IID_IGraphicsCaptureSession2, _IID_IGraphicsCaptureSession3):
-            opt_ptr = ctypes.c_void_p()
+        @capture.event
+        def on_frame_arrived(frame, capture_control) -> None:
+            nonlocal captured_bgr, callback_error
             try:
-                hr_opt, opt_ptr = _com_query_interface(session_ptr, opt_iid)
-                if hr_opt >= 0 and opt_ptr.value:
-                    _com_vtable_fn(opt_ptr, 7, ctypes.c_long, ctypes.c_ubyte)(opt_ptr, 0)
-            except Exception:
-                pass
+                with state_lock:
+                    if captured_bgr is None:
+                        buf = getattr(frame, "frame_buffer", None)
+                        if buf is None or buf.ndim != 3 or buf.shape[2] < 3 or buf.size == 0:
+                            raise RuntimeError(
+                                f"WGC 捕获帧缓冲异常: shape={None if buf is None else buf.shape}"
+                            )
+                        # 在回调退出与 capture_control.stop() 之前深拷贝为独立连续 BGR 数组，
+                        # 避免底层 Rust/GPU 映射内存释放后产生悬垂视图
+                        captured_bgr = np.ascontiguousarray(buf[:, :, :3])
+            except Exception as exc:
+                with state_lock:
+                    if callback_error is None:
+                        callback_error = exc
             finally:
-                _com_release(opt_ptr)
+                try:
+                    capture_control.stop()
+                except Exception:
+                    pass
+                done_event.set()
 
-        hr = int(_com_vtable_fn(session_ptr, 6, ctypes.c_long)(session_ptr))
-        if hr < 0:
-            raise _WGCDeviceError(f"启动 WGC StartCapture 失败 (HRESULT={_hr_hex(hr)})。")
+        @capture.event
+        def on_closed() -> None:
+            nonlocal closed_early
+            with state_lock:
+                if captured_bgr is None:
+                    closed_early = True
+            done_event.set()
 
-        try_get_next_frame = _com_vtable_fn(
-            pool_ptr, 7, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
-        )
-        deadline = time.monotonic() + max(0.05, float(timeout_sec))
-        content_size = _SizeInt32()
-
-        while True:
-            cand_frame = ctypes.c_void_p()
-            hr = int(try_get_next_frame(pool_ptr, ctypes.byref(cand_frame)))
-            if hr < 0:
-                _com_close_and_release(cand_frame)
-                raise _WGCDeviceError(f"WGC TryGetNextFrame 调用失败 (HRESULT={_hr_hex(hr)})。")
-            if cand_frame.value:
-                cs = _SizeInt32()
-                hr_cs = int(
-                    _com_vtable_fn(cand_frame, 8, ctypes.c_long, ctypes.POINTER(_SizeInt32))(
-                        cand_frame, ctypes.byref(cs)
-                    )
-                )
-                if hr_cs >= 0 and cs.Width > 0 and cs.Height > 0:
-                    frame_ptr = cand_frame
-                    content_size = cs
-                    break
-                _com_close_and_release(cand_frame)
-
-            if time.monotonic() >= deadline:
-                raise TimeoutError("WGC 等待窗口画面帧超时。")
-            time.sleep(_WGC_POLL_INTERVAL_SEC)
-
-        hr = int(
-            _com_vtable_fn(frame_ptr, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
-                frame_ptr, ctypes.byref(surface_ptr)
-            )
-        )
-        if hr < 0 or not surface_ptr.value:
-            raise _WGCDeviceError(f"获取 WGC 帧表面 IDirect3DSurface 失败 (HRESULT={_hr_hex(hr)})。")
-
-        hr, dxgi_access_ptr = _com_query_interface(surface_ptr, _IID_IDirect3DDxgiInterfaceAccess)
-        if hr < 0 or not dxgi_access_ptr.value:
-            raise _WGCDeviceError(f"查询 IDirect3DDxgiInterfaceAccess 失败 (HRESULT={_hr_hex(hr)})。")
-
-        hr = int(
-            _com_vtable_fn(
-                dxgi_access_ptr,
-                3,
-                ctypes.c_long,
-                ctypes.POINTER(_GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            )(dxgi_access_ptr, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(src_tex_ptr))
-        )
-        if hr < 0 or not src_tex_ptr.value:
-            raise _WGCDeviceError(f"提取 WGC ID3D11Texture2D 纹理失败 (HRESULT={_hr_hex(hr)})。")
-
-        src_desc = _D3D11_TEXTURE2D_DESC()
-        _com_vtable_fn(src_tex_ptr, 10, None, ctypes.POINTER(_D3D11_TEXTURE2D_DESC))(
-            src_tex_ptr, ctypes.byref(src_desc)
-        )
-        if src_desc.Width <= 0 or src_desc.Height <= 0:
-            raise RuntimeError(f"WGC 纹理尺寸异常: ({src_desc.Width}x{src_desc.Height})")
-
-        staging_desc = _D3D11_TEXTURE2D_DESC()
-        staging_desc.Width = src_desc.Width
-        staging_desc.Height = src_desc.Height
-        staging_desc.MipLevels = 1
-        staging_desc.ArraySize = 1
-        staging_desc.Format = src_desc.Format
-        staging_desc.SampleDesc.Count = 1
-        staging_desc.SampleDesc.Quality = 0
-        staging_desc.Usage = _D3D11_USAGE_STAGING
-        staging_desc.BindFlags = 0
-        staging_desc.CPUAccessFlags = _D3D11_CPU_ACCESS_READ
-        staging_desc.MiscFlags = 0
-
-        hr = int(
-            _com_vtable_fn(
-                device.d3d_device,
-                5,
-                ctypes.c_long,
-                ctypes.POINTER(_D3D11_TEXTURE2D_DESC),
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_void_p),
-            )(device.d3d_device, ctypes.byref(staging_desc), None, ctypes.byref(staging_tex_ptr))
-        )
-        if hr < 0 or not staging_tex_ptr.value:
-            raise _WGCDeviceError(f"创建 D3D11 Staging 纹理失败 (HRESULT={_hr_hex(hr)})。")
-
-        _com_vtable_fn(
-            device.d3d_context, 47, None, ctypes.c_void_p, ctypes.c_void_p
-        )(device.d3d_context, staging_tex_ptr, src_tex_ptr)
-
-        mapped = _D3D11_MAPPED_SUBRESOURCE()
-        hr = int(
-            _com_vtable_fn(
-                device.d3d_context,
-                14,
-                ctypes.c_long,
-                ctypes.c_void_p,
-                ctypes.c_uint32,
-                ctypes.c_uint32,
-                ctypes.c_uint32,
-                ctypes.POINTER(_D3D11_MAPPED_SUBRESOURCE),
-            )(device.d3d_context, staging_tex_ptr, 0, _D3D11_MAP_READ, 0, ctypes.byref(mapped))
-        )
-        if hr < 0 or not mapped.pData:
-            raise _WGCDeviceError(f"映射 D3D11 Staging 纹理内存失败 (HRESULT={_hr_hex(hr)})。")
-        mapped_staging = True
-
-        valid_w = min(int(src_desc.Width), int(content_size.Width))
-        valid_h = min(int(src_desc.Height), int(content_size.Height))
-        row_pitch = int(mapped.RowPitch)
-        if valid_w <= 0 or valid_h <= 0 or row_pitch < valid_w * 4:
-            raise RuntimeError(
-                f"WGC 纹理映射布局异常: size=({valid_w}x{valid_h}), row_pitch={row_pitch}"
-            )
-
-        total_bytes = row_pitch * valid_h
-        raw_buf = (ctypes.c_ubyte * total_bytes).from_address(mapped.pData)
-        rows = np.frombuffer(raw_buf, dtype=np.uint8).reshape((valid_h, row_pitch))
-        bgra = rows[:, : valid_w * 4].reshape((valid_h, valid_w, 4))
-        if int(src_desc.Format) == _DXGI_FORMAT_R8G8B8A8_UNORM:
-            frame_bgr = np.ascontiguousarray(bgra[:, :, [2, 1, 0]])
-        else:
-            frame_bgr = np.ascontiguousarray(bgra[:, :, :3])
-        return frame_bgr
-    finally:
-        if mapped_staging and staging_tex_ptr.value:
+        control = capture.start_free_threaded()
+        try:
+            signaled = done_event.wait(max(0.05, float(timeout_sec)))
+        finally:
+            if not control.is_finished():
+                try:
+                    control.stop()
+                except Exception:
+                    pass
             try:
-                _com_vtable_fn(
-                    device.d3d_context, 15, None, ctypes.c_void_p, ctypes.c_uint32
-                )(device.d3d_context, staging_tex_ptr, 0)
+                control.wait()
             except Exception:
                 pass
-        _com_release(staging_tex_ptr)
-        _com_release(src_tex_ptr)
-        _com_release(dxgi_access_ptr)
-        _com_release(surface_ptr)
-        _com_close_and_release(frame_ptr)
-        _com_close_and_release(session_ptr)
-        _com_close_and_release(pool_ptr)
-        _com_release(pool_statics)
+
+        with state_lock:
+            if callback_error is not None:
+                raise RuntimeError(str(callback_error)) from callback_error
+            if captured_bgr is not None:
+                return captured_bgr
+            if closed_early:
+                raise EOFError("WGC capture session closed before first frame arrived")
+            if not signaled:
+                raise TimeoutError("WGC 等待窗口画面帧超时。")
+            raise RuntimeError("WGC 捕获未能获取有效帧。")
+
+    border_attempts: Tuple[Optional[bool], ...] = (
+        (None,) if _WGC_BORDER_TOGGLE_SUPPORTED is False else (False, None)
+    )
+    for idx, draw_border in enumerate(border_attempts):
+        try:
+            frame_bgr = _run_once(draw_border)
+            if draw_border is False:
+                _WGC_BORDER_TOGGLE_SUPPORTED = True
+            elif idx > 0:
+                _WGC_BORDER_TOGGLE_SUPPORTED = False
+            return frame_bgr
+        except (TimeoutError, EOFError):
+            raise
+        except Exception as exc:
+            msg_low = str(exc).lower()
+            is_border_err = draw_border is False and (
+                "border" in msg_low
+                or "边框" in msg_low
+                or "not supported" in msg_low
+                or "unsupported" in msg_low
+            )
+            if is_border_err and idx + 1 < len(border_attempts):
+                continue
+            raise
+    raise RuntimeError("WGC 单帧捕获失败。")
 
 
 def _capture_window_frame_wgc(
     hwnd: int,
     timeout_sec: float = _WGC_DEFAULT_TIMEOUT_SEC,
 ) -> np.ndarray:
-    """通过 Windows Graphics Capture (WGC) 捕获指定 HWND 的完整 DWM 窗口帧（BGR）。"""
+    """通过 windows-capture (WGC) 捕获指定 HWND 的完整 DWM 窗口帧（BGR）。"""
     if not is_wgc_supported():
         raise RuntimeError(
             "当前系统环境不支持 Windows Graphics Capture (WGC)，"
-            "请确认系统为 Windows 10 1903 及以上版本且已启用桌面窗口管理器 (DWM)。"
+            "请确认系统为 Windows 10 1903 及以上版本且已安装 windows-capture。"
         )
 
-    interop_ptr = ctypes.c_void_p()
-    item_ptr = ctypes.c_void_p()
+    def _check_window_state_error(fallback_msg: str, cause: Exception) -> RuntimeError:
+        try:
+            is_win = bool(win32gui.IsWindow(hwnd))
+            is_min = bool(win32gui.IsIconic(hwnd)) if is_win else False
+        except Exception:
+            is_win = False
+            is_min = False
+        if not is_win:
+            return RuntimeError(f"捕获过程中目标窗口已关闭 (HWND={hwnd})。")
+        if is_min:
+            return RuntimeError(
+                f"捕获过程中目标窗口被最小化 (HWND={hwnd})，请手动还原窗口后重试。"
+            )
+        return RuntimeError(fallback_msg)
+
     try:
-        interop_ptr = _get_winrt_activation_factory(
-            "Windows.Graphics.Capture.GraphicsCaptureItem",
-            _IID_IGraphicsCaptureItemInterop,
+        return _grab_wgc_single_frame(window_hwnd=int(hwnd), timeout_sec=timeout_sec)
+    except EOFError as exc:
+        iso_msg = _isolated_desktop_error_message(
+            f"Windows Graphics Capture (WGC) 无法跨沙箱捕获用户主桌面 (Default) 上的窗口 (HWND={hwnd})"
         )
-        create_for_window = _com_vtable_fn(
-            interop_ptr,
-            3,
-            ctypes.c_long,
-            ctypes.c_void_p,
-            ctypes.POINTER(_GUID),
-            ctypes.POINTER(ctypes.c_void_p),
+        if iso_msg is not None:
+            raise RuntimeError(iso_msg) from exc
+        raise _check_window_state_error(
+            f"Windows Graphics Capture (WGC) 会话在收到首帧前已关闭 (HWND={hwnd})。",
+            exc,
+        ) from exc
+    except TimeoutError as exc:
+        iso_msg = _isolated_desktop_error_message(
+            f"Windows Graphics Capture (WGC) 等待窗口画面帧超时 (HWND={hwnd})"
         )
-        hr = int(
-            create_for_window(
-                interop_ptr,
-                ctypes.c_void_p(int(hwnd)),
-                ctypes.byref(_IID_IGraphicsCaptureItem),
-                ctypes.byref(item_ptr),
-            )
+        if iso_msg is not None:
+            raise RuntimeError(iso_msg) from exc
+        raise _check_window_state_error(
+            f"Windows Graphics Capture (WGC) 等待窗口画面帧超时 (HWND={hwnd})，"
+            "请确认目标窗口未最小化且正常渲染。",
+            exc,
+        ) from exc
+    except Exception as exc:
+        iso_msg = _isolated_desktop_error_message(
+            f"Windows Graphics Capture (WGC) 无法跨沙箱捕获用户主桌面 (Default) 上的窗口 (HWND={hwnd})"
         )
-        if hr < 0 or not item_ptr.value:
-            iso_msg = _isolated_desktop_error_message(
-                f"Windows Graphics Capture (WGC) 无法跨沙箱捕获用户主桌面 (Default) 上的窗口 (HWND={hwnd}, HRESULT={_hr_hex(hr)})"
-            )
-            if iso_msg is not None:
-                raise RuntimeError(iso_msg)
-            raise RuntimeError(
-                f"Windows Graphics Capture (WGC) 无法绑定目标窗口 (HWND={hwnd}, HRESULT={_hr_hex(hr)})，"
-                "请确认窗口未最小化、未隐藏且处于正常显示状态。"
-            )
-
-        for attempt in range(2):
-            device, was_cached = _get_or_create_wgc_device()
-            try:
-                return _wgc_capture_item_frame_bgr(item_ptr, device, timeout_sec=timeout_sec)
-            except _WGCDeviceError as exc:
-                _reset_wgc_thread_device()
-                if attempt == 0 and was_cached:
-                    continue
-                raise RuntimeError(str(exc)) from exc
-            except TimeoutError as exc:
-                iso_msg = _isolated_desktop_error_message(
-                    f"Windows Graphics Capture (WGC) 等待窗口画面帧超时 (HWND={hwnd})"
-                )
-                if iso_msg is not None:
-                    raise RuntimeError(iso_msg) from exc
-                try:
-                    is_win = bool(win32gui.IsWindow(hwnd))
-                    is_min = bool(win32gui.IsIconic(hwnd)) if is_win else False
-                except win32gui.error:
-                    is_win = False
-                    is_min = False
-                if not is_win:
-                    raise RuntimeError(f"捕获过程中目标窗口已关闭 (HWND={hwnd})。") from exc
-                if is_min:
-                    raise RuntimeError(
-                        f"捕获过程中目标窗口被最小化 (HWND={hwnd})，请手动还原窗口后重试。"
-                    ) from exc
-                raise RuntimeError(
-                    f"Windows Graphics Capture (WGC) 等待窗口画面帧超时 (HWND={hwnd})，"
-                    "请确认目标窗口未最小化且正常渲染。"
-                ) from exc
-        raise RuntimeError(f"Windows Graphics Capture (WGC) 捕获窗口失败 (HWND={hwnd})。")
-    finally:
-        _com_release(item_ptr)
-        _com_release(interop_ptr)
+        if iso_msg is not None:
+            raise RuntimeError(iso_msg) from exc
+        raise RuntimeError(
+            f"Windows Graphics Capture (WGC) 无法绑定或捕获目标窗口 (HWND={hwnd}): {exc}"
+        ) from exc
 
 
 # ============================================================================
@@ -1534,31 +1131,45 @@ def capture_window_client_bgr(
     )
 
 
+def _mss_rect_tuple(mon: Dict[str, int]) -> Tuple[int, int, int, int]:
+    """将 mss 显示器字典 {left, top, width, height} 转换为 (left, top, right, bottom)。"""
+    left = int(mon["left"])
+    top = int(mon["top"])
+    return (left, top, left + int(mon["width"]), top + int(mon["height"]))
+
+
+def _sorted_physical_monitors_from_mss(sct: object) -> List[Tuple[int, int, int, int]]:
+    """从已打开的 mss 实例提取物理显示器区域列表，并确保主显示器排在第一位（索引 0）。"""
+    raw_monitors = list(getattr(sct, "monitors", []) or [])
+    if len(raw_monitors) > 1:
+        physical = [
+            (bool(m.get("is_primary", False)), _mss_rect_tuple(m))
+            for m in raw_monitors[1:]
+            if int(m.get("width", 0)) > 0 and int(m.get("height", 0)) > 0
+        ]
+        if physical:
+            if not any(is_prim for is_prim, _ in physical):
+                physical = [((rect[0] == 0 and rect[1] == 0), rect) for _, rect in physical]
+            physical.sort(key=lambda item: (0 if item[0] else 1, item[1][0], item[1][1]))
+            return [rect for _, rect in physical]
+    if raw_monitors:
+        virt = _mss_rect_tuple(raw_monitors[0])
+        if virt[2] > virt[0] and virt[3] > virt[1]:
+            return [virt]
+    return []
+
+
 def list_display_monitors() -> List[Tuple[int, int, int, int]]:
     """
-    枚举当前系统所有显示器的桌面坐标区域 [(left, top, right, bottom), ...]，
+    通过 mss 枚举当前系统所有显示器的桌面坐标区域 [(left, top, right, bottom), ...]，
     并将主显示器排在第一位（索引 0）。
     """
-    if sys.platform != "win32":
-        return []
     enable_dpi_awareness()
-    monitors: List[Tuple[bool, Tuple[int, int, int, int]]] = []
     try:
-        for hmon, _, _ in win32api.EnumDisplayMonitors():
-            info = win32api.GetMonitorInfo(hmon)
-            rect = tuple(int(v) for v in info["Monitor"])
-            is_primary = bool(info.get("Flags", 0) & 1)
-            monitors.append((is_primary, rect))
+        with mss.MSS() as sct:
+            return _sorted_physical_monitors_from_mss(sct)
     except Exception:
-        pass
-    if not monitors:
-        w = int(win32api.GetSystemMetrics(0))
-        h = int(win32api.GetSystemMetrics(1))
-        if w > 0 and h > 0:
-            return [(0, 0, w, h)]
         return []
-    monitors.sort(key=lambda item: (0 if item[0] else 1, item[1][0], item[1][1]))
-    return [rect for _, rect in monitors]
 
 
 def capture_screen_buffer_bgr(
@@ -1571,14 +1182,13 @@ def capture_screen_buffer_bgr(
     _prelocated_out: Optional[_PrelocatedStage] = None,
 ) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
     """
-    直接从系统屏幕显示缓冲区 (GDI GetDC(0) + BitBlt CAPTUREBLT，异常或黑屏时回退 ImageGrab)
-    抓取屏幕图像，返回 (screen_bgr, (left, top, right, bottom))。
-    默认开启牌面高光防抖：若截图中检测到牌面高光遮挡，将自动短暂停顿并重截，直至无遮挡或达到重试上限。
+    通过 mss 直接从系统屏幕显示缓冲区抓取屏幕图像，返回 (screen_bgr, (left, top, right, bottom))。
+    默认开启牌面高光防抖：若截图中检测到牌面高光遮挡，将在同一 mss 会话内自动短暂停顿并重截，直至无遮挡或达到重试上限。
 
     参数:
         monitor_index: None 表示主显示器；0 表示跨所有显示器的完整虚拟桌面；
                        >= 1 表示第 N 块显示器（1-based，按 list_display_monitors() 顺序）。
-        bbox: 可选的显式截取区域 (left, top, right, bottom)，优先级高于 monitor_index。
+        bbox: 可选的显式截取区域 (left, top, right, bottom)，优先级高于 monitor_index（支持负坐标副屏）。
         avoid_glare: 是否启用牌面高光防抖重截（默认 True）。
         glare_max_retries: 检测到高光遮挡时的最大重截次数。
         glare_retry_delay: 两次重截之间的等待秒数。
@@ -1590,119 +1200,68 @@ def capture_screen_buffer_bgr(
     elif monitor_index is not None and monitor_index < 0:
         raise ValueError(f"显示器编号 monitor_index 不能为负数: {monitor_index}")
 
-    if sys.platform != "win32":
-        def _grab_non_win_once() -> np.ndarray:
-            pil_img = ImageGrab.grab(bbox=bbox)
-            rgb = np.array(pil_img)
-            if rgb.size == 0:
-                raise RuntimeError("无法从屏幕缓冲区获取有效画面（截取结果为空）。")
-            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    enable_dpi_awareness()
+
+    with mss.MSS() as sct:
+        if bbox is not None:
+            left, top, right, bottom = (int(v) for v in bbox)
+        elif monitor_index == 0:
+            raw_monitors = list(getattr(sct, "monitors", []) or [])
+            if not raw_monitors:
+                raise RuntimeError("无法枚举系统虚拟桌面区域。")
+            left, top, right, bottom = _mss_rect_tuple(raw_monitors[0])
+        else:
+            monitors = _sorted_physical_monitors_from_mss(sct)
+            if monitor_index is None:
+                if not monitors:
+                    raise RuntimeError("未检测到可用显示器。")
+                left, top, right, bottom = monitors[0]
+            else:
+                if monitor_index > len(monitors):
+                    raise ValueError(f"显示器编号 {monitor_index} 超出范围（共检测到 {len(monitors)} 块显示器）")
+                left, top, right, bottom = monitors[monitor_index - 1]
+
+        width = right - left
+        height = bottom - top
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f"屏幕缓冲区尺寸异常: ({width}x{height})")
+
+        region = {"left": left, "top": top, "width": width, "height": height}
+
+        def _grab_once() -> np.ndarray:
+            screen_bgr: Optional[np.ndarray] = None
+            grab_exc: Optional[Exception] = None
+            try:
+                shot = sct.grab(region)
+                raw = np.asarray(shot, dtype=np.uint8)
+                if raw.ndim == 3 and raw.shape[2] >= 3 and raw.size > 0:
+                    candidate = np.ascontiguousarray(raw[:, :, :3])
+                    if float(candidate.std()) > 1.0 or float(candidate.mean()) > 1.0:
+                        screen_bgr = candidate
+            except Exception as exc:
+                grab_exc = exc
+                screen_bgr = None
+
+            if screen_bgr is None:
+                iso_msg = _isolated_desktop_error_message("无法跨沙箱读取用户主桌面 (Default) 的屏幕缓冲区")
+                if iso_msg is not None:
+                    raise RuntimeError(iso_msg) from grab_exc
+                if grab_exc is not None:
+                    raise RuntimeError(f"无法从屏幕缓冲区获取有效画面：{grab_exc}") from grab_exc
+                raise RuntimeError("无法从屏幕缓冲区获取有效画面（截取结果为空或全黑）。")
+
+            return screen_bgr
 
         if avoid_glare and glare_max_retries > 0:
-            bgr = _capture_with_glare_debounce(
-                _grab_non_win_once,
+            final_bgr = _capture_with_glare_debounce(
+                _grab_once,
                 from_screen=True,
                 max_retries=glare_max_retries,
                 retry_delay_sec=glare_retry_delay,
                 prelocated_out=_prelocated_out,
             )
         else:
-            bgr = _grab_non_win_once()
-
-        if bbox is None:
-            return bgr, (0, 0, bgr.shape[1], bgr.shape[0])
-        return bgr, (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
-
-    enable_dpi_awareness()
-
-    if bbox is not None:
-        left, top, right, bottom = (int(v) for v in bbox)
-    elif monitor_index is None:
-        left, top = 0, 0
-        right = int(win32api.GetSystemMetrics(0))
-        bottom = int(win32api.GetSystemMetrics(1))
-    elif monitor_index == 0:
-        left = int(win32api.GetSystemMetrics(76))
-        top = int(win32api.GetSystemMetrics(77))
-        right = left + int(win32api.GetSystemMetrics(78))
-        bottom = top + int(win32api.GetSystemMetrics(79))
-    else:
-        monitors = list_display_monitors()
-        if monitor_index > len(monitors):
-            raise ValueError(f"显示器编号 {monitor_index} 超出范围（共检测到 {len(monitors)} 块显示器）")
-        left, top, right, bottom = monitors[monitor_index - 1]
-
-    width = right - left
-    height = bottom - top
-    if width <= 0 or height <= 0:
-        raise RuntimeError(f"屏幕缓冲区尺寸异常: ({width}x{height})")
-
-    def _grab_win_once() -> np.ndarray:
-        screen_bgr: Optional[np.ndarray] = None
-        src_dc = None
-        mfc_dc = None
-        mem_dc = None
-        bmp = None
-        try:
-            src_dc = win32gui.GetDC(0)
-            if src_dc:
-                mfc_dc = win32ui.CreateDCFromHandle(src_dc)
-                mem_dc = mfc_dc.CreateCompatibleDC()
-                bmp = win32ui.CreateBitmap()
-                bmp.CreateCompatibleBitmap(mfc_dc, width, height)
-                mem_dc.SelectObject(bmp)
-                CAPTUREBLT = 0x40000000
-                mem_dc.BitBlt((0, 0), (width, height), mfc_dc, (left, top), win32con.SRCCOPY | CAPTUREBLT)
-                bmp_info = bmp.GetInfo()
-                bmp_bytes = bmp.GetBitmapBits(True)
-                bgra = np.frombuffer(bmp_bytes, dtype=np.uint8).reshape((bmp_info["bmHeight"], bmp_info["bmWidth"], 4))
-                candidate = bgra[:, :, :3].copy()
-                if candidate.size > 0 and (float(candidate.std()) > 1.0 or float(candidate.mean()) > 1.0):
-                    screen_bgr = candidate
-        except Exception:
-            screen_bgr = None
-        finally:
-            for cleanup in (
-                (lambda: win32gui.DeleteObject(bmp.GetHandle())) if bmp is not None else None,
-                mem_dc.DeleteDC if mem_dc is not None else None,
-                mfc_dc.DeleteDC if mfc_dc is not None else None,
-                (lambda: win32gui.ReleaseDC(0, src_dc)) if src_dc else None,
-            ):
-                if cleanup is not None:
-                    try:
-                        cleanup()
-                    except Exception:
-                        pass
-
-        if screen_bgr is None:
-            try:
-                pil_img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
-                rgb = np.array(pil_img)
-                if rgb.size > 0:
-                    candidate = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    if candidate.size > 0 and (float(candidate.std()) > 1.0 or float(candidate.mean()) > 1.0):
-                        screen_bgr = candidate
-            except Exception:
-                screen_bgr = None
-
-        if screen_bgr is None or screen_bgr.size == 0 or (float(screen_bgr.std()) <= 1.0 and float(screen_bgr.mean()) <= 1.0):
-            iso_msg = _isolated_desktop_error_message("无法跨沙箱读取用户主桌面 (Default) 的屏幕缓冲区")
-            if iso_msg is not None:
-                raise RuntimeError(iso_msg)
-            raise RuntimeError("无法从屏幕缓冲区获取有效画面（截取结果为空或全黑）。")
-
-        return screen_bgr
-
-    if avoid_glare and glare_max_retries > 0:
-        final_bgr = _capture_with_glare_debounce(
-            _grab_win_once,
-            from_screen=True,
-            max_retries=glare_max_retries,
-            retry_delay_sec=glare_retry_delay,
-            prelocated_out=_prelocated_out,
-        )
-    else:
-        final_bgr = _grab_win_once()
+            final_bgr = _grab_once()
 
     return final_bgr, (left, top, right, bottom)
 

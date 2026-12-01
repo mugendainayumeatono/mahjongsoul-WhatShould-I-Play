@@ -2632,6 +2632,12 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("ImageGrab", window_capture_refs)
         self.assertNotIn("GetDC", window_capture_refs)
         self.assertNotIn("BitBlt", window_capture_refs)
+        for legacy_token in ("ImageGrab", "GetDC", "BitBlt", "win32ui", "win32api", "win32con"):
+            self.assertNotRegex(
+                src,
+                rf"\b{re.escape(legacy_token)}\b",
+                f"Legacy hand-rolled GDI/PIL capture token should no longer exist in mahjongsoul_advisor.py: {legacy_token}",
+            )
 
     def test_wgc_client_area_cropping_geometry(self) -> None:
         # 1) Typical Win10/11 titled window: DWM extended bounds = (100, 100, 900, 732) [800x632],
@@ -2850,70 +2856,178 @@ class TestMahjongRecognition(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "不支持 Windows Graphics Capture"):
                 rm._capture_window_frame_wgc(12345)
 
-        # 2) CreateForWindow failure on isolated desktop raises Terminal Sandbox guidance
-        fake_interop = ctypes.c_void_p(0x1111)
+        class _FakeFrame:
+            def __init__(self, buf: np.ndarray) -> None:
+                self.frame_buffer = buf
+
+        class _FakeInternalControl:
+            def __init__(self) -> None:
+                self.stopped = False
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        class _FakeCaptureControl:
+            def __init__(self, *, initially_finished: bool = False) -> None:
+                self.finished = initially_finished
+                self.stop_calls = 0
+                self.wait_calls = 0
+
+            def is_finished(self) -> bool:
+                return self.finished
+
+            def stop(self) -> None:
+                self.stop_calls += 1
+                self.finished = True
+
+            def wait(self) -> None:
+                self.wait_calls += 1
+                self.finished = True
+
+        # 2) Start/bind failure on isolated desktop raises Terminal Sandbox guidance
+        class _FailBindCapture:
+            def __init__(self, **kwargs) -> None:
+                self.kwargs = kwargs
+
+            def event(self, fn):
+                return fn
+
+            def start_free_threaded(self):
+                raise RuntimeError("Failed to convert item to GraphicsCaptureItem")
+
         with (
             mock.patch.object(rm, "is_wgc_supported", return_value=True),
-            mock.patch.object(rm, "_get_winrt_activation_factory", return_value=fake_interop),
-            mock.patch.object(
-                rm,
-                "_com_vtable_fn",
-                return_value=lambda *args: -2147024809,  # E_INVALIDARG (0x80070057)
-            ),
-            mock.patch.object(rm, "_com_release") as mock_rel,
+            mock.patch.object(rm, "_WindowsCapture", _FailBindCapture),
+            mock.patch.object(rm, "_WGC_BORDER_TOGGLE_SUPPORTED", None),
             mock.patch.object(rm, "get_current_desktop_name", return_value="exebox-TEST"),
         ):
             with self.assertRaisesRegex(RuntimeError, r"(?s)隔离桌面环境.*Terminal Sandbox"):
                 rm._capture_window_frame_wgc(12345)
-            self.assertGreaterEqual(mock_rel.call_count, 1)
 
-        # 3) Cached D3D11 device error triggers _reset_wgc_thread_device() and succeeds on retry
-        expected_frame = np.full((64, 96, 3), 77, dtype=np.uint8)
-        fake_dev1 = rm._WGCThreadDevice(ctypes.c_void_p(1), ctypes.c_void_p(2), ctypes.c_void_p(3))
-        fake_dev2 = rm._WGCThreadDevice(ctypes.c_void_p(4), ctypes.c_void_p(5), ctypes.c_void_p(6))
+        # 3) draw_border=False unsupported on older Win10 -> automatic fallback to draw_border=None,
+        #    deep-copies BGRA->BGR before stop(), joins control.wait(), and caches platform capability
+        init_calls: List[Dict[str, object]] = []
+        controls_created: List[_FakeCaptureControl] = []
+        internal_ctrls: List[_FakeInternalControl] = []
+        src_bgra = np.full((64, 96, 4), 77, dtype=np.uint8)
+        src_bgra[:, :, 0] = 11
+        src_bgra[:, :, 1] = 22
+        src_bgra[:, :, 2] = 33
+        src_bgra[:, :, 3] = 255
 
-        def _fake_create_for_window(interop, hwnd_p, iid_p, out_item_p):
-            out_item_p._obj.value = 0x2222
-            return 0
+        class _BorderFallbackCapture:
+            def __init__(self, **kwargs) -> None:
+                init_calls.append(kwargs)
+                self.kwargs = kwargs
+                self.frame_handler = None
+                self.closed_handler = None
+
+            def event(self, fn):
+                if fn.__name__ == "on_frame_arrived":
+                    self.frame_handler = fn
+                elif fn.__name__ == "on_closed":
+                    self.closed_handler = fn
+                return fn
+
+            def start_free_threaded(self):
+                if self.kwargs.get("draw_border") is False:
+                    raise Exception(
+                        "Capture session threw an exception: Graphics capture error: "
+                        "Toggling the capture border is not supported by the Graphics Capture API on this platform."
+                    )
+                ctrl = _FakeCaptureControl(initially_finished=False)
+                controls_created.append(ctrl)
+                ictrl = _FakeInternalControl()
+                internal_ctrls.append(ictrl)
+                assert self.frame_handler is not None
+                # Deliver frame and immediately mutate source buffer afterwards to verify independent deep copy
+                local_buf = src_bgra.copy()
+                self.frame_handler(_FakeFrame(local_buf), ictrl)
+                local_buf[:] = 0
+                ctrl.finished = True
+                return ctrl
 
         with (
             mock.patch.object(rm, "is_wgc_supported", return_value=True),
-            mock.patch.object(rm, "_get_winrt_activation_factory", return_value=ctypes.c_void_p(0x1111)),
-            mock.patch.object(rm, "_com_vtable_fn", return_value=_fake_create_for_window),
-            mock.patch.object(
-                rm,
-                "_get_or_create_wgc_device",
-                side_effect=[(fake_dev1, True), (fake_dev2, False)],
-            ) as mock_get_dev,
-            mock.patch.object(
-                rm,
-                "_wgc_capture_item_frame_bgr",
-                side_effect=[rm._WGCDeviceError("device lost"), expected_frame],
-            ),
-            mock.patch.object(rm, "_reset_wgc_thread_device") as mock_reset,
-            mock.patch.object(rm, "_com_release"),
+            mock.patch.object(rm, "_WindowsCapture", _BorderFallbackCapture),
+            mock.patch.object(rm, "_WGC_BORDER_TOGGLE_SUPPORTED", None),
         ):
-            got = rm._capture_window_frame_wgc(12345)
-            np.testing.assert_array_equal(got, expected_frame)
-            mock_reset.assert_called_once()
-            self.assertEqual(mock_get_dev.call_count, 2)
+            got1 = rm._capture_window_frame_wgc(12345)
+            self.assertEqual(len(init_calls), 2)
+            self.assertEqual(init_calls[0]["draw_border"], False)
+            self.assertEqual(init_calls[0]["cursor_capture"], False)
+            self.assertEqual(init_calls[0]["window_hwnd"], 12345)
+            self.assertIsNone(init_calls[1]["draw_border"])
+            self.assertEqual(got1.shape, (64, 96, 3))
+            self.assertEqual(got1.dtype, np.uint8)
+            self.assertTrue(got1.flags["C_CONTIGUOUS"])
+            np.testing.assert_array_equal(got1, src_bgra[:, :, :3])
+            self.assertTrue(internal_ctrls[0].stopped)
+            self.assertEqual(controls_created[0].wait_calls, 1)
+            self.assertFalse(rm._WGC_BORDER_TOGGLE_SUPPORTED)
 
-        # 4) Timeout during WGC capture checks mid-capture minimize/close and surfaces clear message
+            # Second capture reuses cached _WGC_BORDER_TOGGLE_SUPPORTED=False directly (no wasted False attempt)
+            got2 = rm._capture_window_frame_wgc(12345)
+            self.assertEqual(len(init_calls), 3)
+            self.assertIsNone(init_calls[2]["draw_border"])
+            np.testing.assert_array_equal(got2, src_bgra[:, :, :3])
+
+        # 4) Early on_closed before any frame checks window state & surfaces clear message
+        class _EarlyCloseCapture:
+            def __init__(self, **kwargs) -> None:
+                self.closed_handler = None
+
+            def event(self, fn):
+                if fn.__name__ == "on_closed":
+                    self.closed_handler = fn
+                return fn
+
+            def start_free_threaded(self):
+                ctrl = _FakeCaptureControl(initially_finished=True)
+                assert self.closed_handler is not None
+                self.closed_handler()
+                return ctrl
+
         with (
             mock.patch.object(rm, "is_wgc_supported", return_value=True),
-            mock.patch.object(rm, "_get_winrt_activation_factory", return_value=ctypes.c_void_p(0x1111)),
-            mock.patch.object(rm, "_com_vtable_fn", return_value=_fake_create_for_window),
-            mock.patch.object(rm, "_get_or_create_wgc_device", return_value=(fake_dev2, False)),
-            mock.patch.object(rm, "_wgc_capture_item_frame_bgr", side_effect=TimeoutError("timeout")),
+            mock.patch.object(rm, "_WindowsCapture", _EarlyCloseCapture),
+            mock.patch.object(rm, "_WGC_BORDER_TOGGLE_SUPPORTED", True),
+            mock.patch.object(rm, "get_current_desktop_name", return_value="Default"),
+            mock.patch.object(rm.win32gui, "IsWindow", return_value=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "捕获过程中目标窗口已关闭"):
+                rm._capture_window_frame_wgc(12345)
+
+        # 5) Timeout waiting for first frame calls control.stop() + control.wait() and detects mid-capture minimize
+        timeout_controls: List[_FakeCaptureControl] = []
+
+        class _TimeoutCapture:
+            def __init__(self, **kwargs) -> None:
+                pass
+
+            def event(self, fn):
+                return fn
+
+            def start_free_threaded(self):
+                ctrl = _FakeCaptureControl(initially_finished=False)
+                timeout_controls.append(ctrl)
+                return ctrl
+
+        with (
+            mock.patch.object(rm, "is_wgc_supported", return_value=True),
+            mock.patch.object(rm, "_WindowsCapture", _TimeoutCapture),
+            mock.patch.object(rm, "_WGC_BORDER_TOGGLE_SUPPORTED", True),
             mock.patch.object(rm, "get_current_desktop_name", return_value="Default"),
             mock.patch.object(rm.win32gui, "IsWindow", return_value=True),
             mock.patch.object(rm.win32gui, "IsIconic", return_value=True),
-            mock.patch.object(rm, "_com_release"),
         ):
             with self.assertRaisesRegex(RuntimeError, "捕获过程中目标窗口被最小化"):
-                rm._capture_window_frame_wgc(12345)
+                rm._capture_window_frame_wgc(12345, timeout_sec=0.05)
+        self.assertEqual(len(timeout_controls), 1)
+        self.assertEqual(timeout_controls[0].stop_calls, 1)
+        self.assertEqual(timeout_controls[0].wait_calls, 1)
 
-        # 5) find_mahjong_window uses passive Toolhelp32 snapshot, skips current PID before GetWindowText,
+        # 6) find_mahjong_window uses passive Toolhelp32 snapshot, skips current PID before GetWindowText,
         #    and prefers non-iconic candidate when scores tie
         cur_pid = os.getpid()
         fake_windows = {
@@ -2969,54 +3083,140 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(best_proc, "Jantama_MahjongSoul.exe")
         self.assertNotIn(1001, text_queried)
 
-    def test_wgc_live_d3d11_pipeline_repeated_captures(self) -> None:
+    def test_wgc_live_third_party_repeated_captures(self) -> None:
         if sys.platform != "win32" or not rm.is_wgc_supported():
             self.skipTest("WGC not supported in this environment")
 
-        monitors = rm.win32api.EnumDisplayMonitors()
+        monitors = rm.list_display_monitors()
         if not monitors:
             self.skipTest("No display monitors enumerated")
-        hmon = monitors[0][0].handle
-        interop = rm._get_winrt_activation_factory(
-            "Windows.Graphics.Capture.GraphicsCaptureItem",
-            rm._IID_IGraphicsCaptureItemInterop,
-        )
-        item = ctypes.c_void_p()
-        try:
-            create_for_mon = rm._com_vtable_fn(
-                interop,
-                4,
-                ctypes.c_long,
-                ctypes.c_void_p,
-                ctypes.POINTER(rm._GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            )
-            hr = int(
-                create_for_mon(
-                    interop,
-                    ctypes.c_void_p(int(hmon)),
-                    ctypes.byref(rm._IID_IGraphicsCaptureItem),
-                    ctypes.byref(item),
-                )
-            )
-            self.assertGreaterEqual(hr, 0, f"CreateForMonitor failed: {rm._hr_hex(hr)}")
-            self.assertTrue(bool(item.value))
 
-            rm._reset_wgc_thread_device()
-            for idx in range(3):
-                dev, was_cached = rm._get_or_create_wgc_device()
-                self.assertEqual(was_cached, idx > 0)
-                frame_bgr = rm._wgc_capture_item_frame_bgr(item, dev, timeout_sec=1.5)
-                self.assertEqual(frame_bgr.ndim, 3)
-                self.assertEqual(frame_bgr.shape[2], 3)
-                self.assertEqual(frame_bgr.dtype, np.uint8)
-                self.assertTrue(frame_bgr.flags["C_CONTIGUOUS"])
-                self.assertGreater(frame_bgr.shape[0], 100)
-                self.assertGreater(frame_bgr.shape[1], 100)
-        finally:
-            rm._com_release(item)
-            rm._com_release(interop)
-            rm._reset_wgc_thread_device()
+        for idx in range(5):
+            frame_bgr = rm._grab_wgc_single_frame(monitor_index=1, timeout_sec=1.5)
+            self.assertEqual(frame_bgr.ndim, 3, f"iter {idx}")
+            self.assertEqual(frame_bgr.shape[2], 3, f"iter {idx}")
+            self.assertEqual(frame_bgr.dtype, np.uint8, f"iter {idx}")
+            self.assertTrue(frame_bgr.flags["C_CONTIGUOUS"], f"iter {idx}")
+            self.assertGreater(frame_bgr.shape[0], 100, f"iter {idx}")
+            self.assertGreater(frame_bgr.shape[1], 100, f"iter {idx}")
+
+    def test_mss_screen_buffer_and_monitor_selection(self) -> None:
+        # Fake mss.MSS backend with negative-coordinate secondary monitor listed BEFORE primary
+        fake_monitors = [
+            {"left": -1920, "top": 0, "width": 3840, "height": 1080},
+            {"left": -1920, "top": 0, "width": 1920, "height": 1080, "is_primary": False},
+            {"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True},
+        ]
+
+        enter_count = [0]
+        exit_count = [0]
+        grabbed_regions: List[Dict[str, int]] = []
+        grab_frames: List[object] = []
+
+        class _FakeMSS:
+            def __init__(self) -> None:
+                self.monitors = fake_monitors
+
+            def __enter__(self):
+                enter_count[0] += 1
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                exit_count[0] += 1
+                return False
+
+            def grab(self, region: Dict[str, int]):
+                grabbed_regions.append(dict(region))
+                if grab_frames:
+                    nxt = grab_frames.pop(0)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    return nxt
+                h = max(2, int(region["height"]))
+                w = max(2, int(region["width"]))
+                bgra = np.full((h, w, 4), 90, dtype=np.uint8)
+                bgra[:, :, 0] = 30
+                bgra[:, :, 1] = 80
+                bgra[:, :, 2] = 140
+                bgra[:, :, 3] = 255
+                return bgra
+
+        # 1) list_display_monitors sorts primary first, then by (left, top)
+        with mock.patch.object(rm.mss, "MSS", _FakeMSS):
+            mons = rm.list_display_monitors()
+        self.assertEqual(mons, [(0, 0, 1920, 1080), (-1920, 0, 0, 1080)])
+
+        # 2) monitor_index=None (primary), 0 (virtual desktop), 1 (primary), 2 (secondary), 3 (OOB ValueError)
+        with mock.patch.object(rm.mss, "MSS", _FakeMSS):
+            grabbed_regions.clear()
+            bgr_prim, rect_prim = rm.capture_screen_buffer_bgr(monitor_index=None, avoid_glare=False)
+            self.assertEqual(rect_prim, (0, 0, 1920, 1080))
+            self.assertEqual(grabbed_regions[-1], {"left": 0, "top": 0, "width": 1920, "height": 1080})
+            self.assertEqual(bgr_prim.shape, (1080, 1920, 3))
+            self.assertTrue(bgr_prim.flags["C_CONTIGUOUS"])
+            self.assertEqual(tuple(int(v) for v in bgr_prim[0, 0]), (30, 80, 140))
+
+            bgr_virt, rect_virt = rm.capture_screen_buffer_bgr(monitor_index=0, avoid_glare=False)
+            self.assertEqual(rect_virt, (-1920, 0, 1920, 1080))
+            self.assertEqual(grabbed_regions[-1], {"left": -1920, "top": 0, "width": 3840, "height": 1080})
+            self.assertEqual(bgr_virt.shape, (1080, 3840, 3))
+
+            _, rect_m1 = rm.capture_screen_buffer_bgr(monitor_index=1, avoid_glare=False)
+            self.assertEqual(rect_m1, (0, 0, 1920, 1080))
+
+            _, rect_m2 = rm.capture_screen_buffer_bgr(monitor_index=2, avoid_glare=False)
+            self.assertEqual(rect_m2, (-1920, 0, 0, 1080))
+
+            with self.assertRaisesRegex(ValueError, "显示器编号 3 超出范围（共检测到 2 块显示器）"):
+                rm.capture_screen_buffer_bgr(monitor_index=3, avoid_glare=False)
+
+            # 3) Explicit negative-coordinate bbox (secondary monitor on left)
+            bgr_neg, rect_neg = rm.capture_screen_buffer_bgr(bbox=(-1800, 100, -200, 900), avoid_glare=False)
+            self.assertEqual(rect_neg, (-1800, 100, -200, 900))
+            self.assertEqual(grabbed_regions[-1], {"left": -1800, "top": 100, "width": 1600, "height": 800})
+            self.assertEqual(bgr_neg.shape, (800, 1600, 3))
+
+        # 4) Glare-debounce retries reuse a SINGLE mss.MSS() context
+        enter_count[0] = 0
+        exit_count[0] = 0
+        grabbed_regions.clear()
+        glare_results = [
+            rm.TileGlareCheckResult(has_glare=True, glare_score=0.45),
+            rm.TileGlareCheckResult(has_glare=False, glare_score=0.0),
+        ]
+        with (
+            mock.patch.object(rm.mss, "MSS", _FakeMSS),
+            mock.patch.object(rm, "detect_tile_face_glare", side_effect=glare_results),
+            mock.patch.object(rm.time, "sleep"),
+        ):
+            _, rect_deb = rm.capture_screen_buffer_bgr(
+                bbox=(0, 0, 160, 120),
+                avoid_glare=True,
+                glare_max_retries=3,
+                glare_retry_delay=0.01,
+            )
+        self.assertEqual(rect_deb, (0, 0, 160, 120))
+        self.assertEqual(enter_count[0], 1)
+        self.assertEqual(exit_count[0], 1)
+        self.assertEqual(len(grabbed_regions), 2)
+
+        # 5) All-black frame raises clear Chinese error on Default desktop and sandbox guidance on isolated desktop
+        black_bgra = np.zeros((100, 160, 4), dtype=np.uint8)
+        grab_frames[:] = [black_bgra]
+        with (
+            mock.patch.object(rm.mss, "MSS", _FakeMSS),
+            mock.patch.object(rm, "get_current_desktop_name", return_value="Default"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "截取结果为空或全黑"):
+                rm.capture_screen_buffer_bgr(bbox=(0, 0, 160, 100), avoid_glare=False)
+
+        grab_frames[:] = [rm.mss.ScreenShotError("BitBlt failed in sandbox")]
+        with (
+            mock.patch.object(rm.mss, "MSS", _FakeMSS),
+            mock.patch.object(rm, "get_current_desktop_name", return_value="exebox-TEST"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"(?s)隔离桌面环境.*Terminal Sandbox"):
+                rm.capture_screen_buffer_bgr(bbox=(0, 0, 160, 100), avoid_glare=False)
 
     def test_glare_detection_and_debounce(self) -> None:
         # 1) Clean stage has no glare and ratio in [0, 1]
