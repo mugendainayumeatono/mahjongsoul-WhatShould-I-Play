@@ -165,3 +165,85 @@ vision_training/
 # 3. 递归将目标目录及全部子目录下的图片左转 90 度并保存为新文件
 .venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set" -r --rotate-left
 ```
+
+---
+
+## 从零训练 CNN 视觉识别与全盘检测流水线
+
+本项目提供一套**完全从零初始化（Zero Pretrained Weights / 无任何预训练底模）**的轻量级 CNN 训练与推理流水线，支持在 Google Colab GPU 上一键训练，并在本地 Windows 仅依赖 OpenCV (`cv2.dnn.readNetFromONNX`) 完成推理，无需在本地安装 PyTorch。
+
+### 1. 模型架构（全部从零初始化）
+
+- **38 类单牌分类器 (`MahjongTileCNN`, `vision_training/cnn/models.py`)**
+  - 输入：保持宽高比 letterbox 至 `64×64` RGB，归一化 `(x / 255.0 - 0.5) / 0.5`。
+  - 主干：纯卷积残差式下采样特征塔（`3 -> 32 -> 48(s=2) -> 64 -> 128(s=2) -> 256(s=2) -> 384(s=2)`）+ 固定 `AvgPool2d(4)` + `Dropout` + `Linear(384, 38)`，全部采用 Kaiming Normal 从零初始化。
+  - 类别：37 种标准日麻 MPSZ 单牌（`0m–9m`、`0p–9p`、`0s–9s`、`1z–7z`）+ 1 类 **`bad`** 难负样本（非牌面区域/背景/UI 误切干扰）。
+  - 训练策略：按 `base_group`（如 `foo.png` 与 `foo_rot90l.png` 同组）做分层分组切分（`stratified_group_split`），结合逆平方根类别加权、Label Smoothing (`0.05`) 与多角度/宝牌流光/立直暗化/Cutout 数据增强。
+- **37 类 CenterNet FPN 全盘检测器 (`MahjongDetectorCNN`, `vision_training/cnn/models.py`)**
+  - 输入：letterbox 至 `640×640` RGB。
+  - 结构：4 阶段从零初始化残差编码器（`C2..C5`）+ FPN（`96` 通道，最近邻上采样至步长 `stride=4` 的 `160×160` 特征图 `P2`）+ 三个检测头：`hm_head`（1 通道中心点热力图）、`box_head`（4 通道中心偏移与宽高对数回归）、`cls_head`（37 通道 MPSZ 分类）。
+  - 合成训练棋盘（`vision_training/cnn/synthetic_board.py`）：动态拼装多尺度手牌、四家牌河（含横置立直牌与摸切暗化）、副露、宝牌指示带、散落多尺度牌（`20–76px`）及 `bad` 难负样本干扰块（无正框监督）。
+- **OpenCV DNN 兼容 ONNX 导出**：训练脚本导出 `opset_version=13` 的 `tile_cnn.onnx` 与 `board_detector.onnx`（避免 `AdaptiveAvgPool2d` 与动态算子），并自动校验 `cv2.dnn.readNetFromONNX` 与 PyTorch 数值一致性（误差 `< 1e-3`）。
+
+### 2. 一键打包与启动训练 (`start_training.ps1` / `start_training.py`)
+
+```powershell
+# 1. 默认一键打包并在浏览器打开 Google Colab（完整训练 full + all）
+.\vision_training\start_training.ps1
+
+# 2. 快速冒烟验证模式（smoke，仅打包不打开浏览器）
+.venv\Scripts\python.exe vision_training\start_training.py --mode smoke --package-only --no-browser
+
+# 3. 仅训练单牌分类器或全盘检测器
+.venv\Scripts\python.exe vision_training\start_training.py --stage tile
+.venv\Scripts\python.exe vision_training\start_training.py --stage detector
+
+# 4. 本地训练（需当前 Python 环境已安装 PyTorch）
+.venv\Scripts\python.exe vision_training\start_training.py --target local --mode smoke
+```
+
+打包产物输出至 `vision_training/build/`（已加入 `.gitignore`）：
+- `vision_training/build/mahjong_cnn_bundle.zip`：包含 `vision_training/cnn/*.py`、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`data_set/` 全部类别图片以及示例截图 `sample_screenshots/sample_game.png`。
+- `vision_training/build/colab_train_cnn.ipynb`：已按 `--mode` / `--stage` 自动写入配置的 Colab Notebook。
+- 若检测到本地 Google Drive 同步目录（如 `G:\My Drive\AI\mahjongsoul-WhatShould-I-Play`），会自动将压缩包与 Notebook 同步到 Drive。
+
+### 3. Google Colab 训练流程 (`colab_train_cnn.ipynb`)
+
+1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `A100`）**。
+2. 按顺序运行 Cell 2 – Cell 6：
+   - **Cell 2**：配置 `RUN_MODE` / `STAGE`、检查 GPU 与 `torch.cuda.is_available()`、安装 `onnx`。
+   - **Cell 3**：三路自动加载训练包——优先读取 `/content/mahjong_cnn_bundle.zip`，其次挂载 Google Drive 读取 `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip`，否则弹出 `files.upload()` 手动上传，并解压切换至 `/content/mahjong_cnn_work/`。
+   - **Cell 4**：运行 `vision_training/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
+   - **Cell 5**：实时流式执行 `vision_training/train_cnn.py` 完成训练与 ONNX 导出。
+   - **Cell 6**：内联展示 `training_curves.png` 与示例截图检测图，打包 `mahjong_cnn_outputs.zip` 同步到 Google Drive 并触发浏览器下载。
+3. 将下载或同步得到的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json` 等，目录已加入 `.gitignore`）解压至本地 `vision_training/outputs/`。
+
+### 4. 本地 ONNX 推理与接入主程序 (`infer_screenshot.py` / `mahjongsoul_advisor.py`)
+
+本地 `.venv` 无需安装 PyTorch，直接使用 OpenCV DNN 运行推理：
+
+```powershell
+# 1. 使用全盘检测器 + 单牌精修分类器识别截图并输出标注图
+.venv\Scripts\python.exe vision_training\infer_screenshot.py `
+  --image "test_data/测试图_12.png" `
+  --mode detector `
+  --detector-model "vision_training/outputs/board_detector.onnx" `
+  --tile-model "vision_training/outputs/tile_cnn.onnx" `
+  --out "debug_output/cnn_detector_vis.png"
+
+# 2. 混合模式：沿用主程序几何定位，使用 CNN 替代传统分类器识别牌面
+.venv\Scripts\python.exe vision_training\infer_screenshot.py `
+  --image "test_data/测试图_12.png" `
+  --mode hybrid `
+  --tile-model "vision_training/outputs/tile_cnn.onnx"
+
+# 3. 在主程序 advisor 中启用 CNN 单牌分类器（支持 --image 与 --watch）
+.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --cnn-model "vision_training/outputs/tile_cnn.onnx"
+```
+
+### 5. 数据集扩充与精度提升建议
+
+- **优先补齐稀缺牌类**：当前数据集中部分类别样本数较少（如 `8m` 仅 16 张、`6m` 约 22 张、`0m` / `0p` / `5m` 各约 30 张），建议针对这些类别在实战或牌谱截图中多采集不同座位、光照与立直/宝牌状态切片。
+- **持续扩充 `bad` 难负样本**：收集非牌面切块（桌面纹理、角色立绘、分数盘、边框高光、空槽位等）放入 `vision_training/data_set/bad/`，可显著降低全盘检测器误检与分类器假阳性。
+- **去重保留多样性**：采集后使用 `.venv\Scripts\python.exe vision_training\deduplicate_dataset.py -r` 清理静止重复帧，保留不同视角、明暗与宝牌流光变化。
+- **可选真实截图框标注**：若遇到特殊桌布主题、特效遮挡或非标准分辨率导致合成棋盘与实机存在域差，可补充少量真实截图的边界框标注用于微调检测器。

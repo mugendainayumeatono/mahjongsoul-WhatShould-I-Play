@@ -6779,6 +6779,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="配合 --watch 使用：启用旧版 3 帧多数投票副露防抖（默认关闭；因已有前置高光防抖，该功能计划删除）",
     )
+    parser.add_argument(
+        "--cnn-model",
+        default=None,
+        help="可选：使用训练好的 CNN 单牌分类模型路径（.onnx 或 .pt）替代传统规则分类器",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -6795,6 +6800,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.watch and args.image:
         parser.error("--watch 仅支持监视窗口或屏幕（--screen），不能与 --image 同时使用")
+
+    cnn_classifier = None
+    if args.cnn_model:
+        cnn_model_path = Path(args.cnn_model)
+        if not cnn_model_path.exists():
+            print(f"错误：找不到 CNN 模型文件 {cnn_model_path}", file=sys.stderr)
+            return 1
+        from vision_training.infer_screenshot import TileCnnBackend
+
+        cnn_classifier = TileCnnBackend(cnn_model_path)
 
     avoid_glare = not args.no_glare_debounce
     debug_dir = Path(args.debug_dir)
@@ -6813,6 +6828,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             debug_dir=debug_dir,
             save_tiles=args.save_tiles,
             tile_dataset_dir=tile_dataset_dir,
+            classifier=cnn_classifier,
             avoid_glare=avoid_glare,
             glare_max_retries=args.glare_retries,
             glare_retry_delay=args.glare_delay,
@@ -6855,6 +6871,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     result = analyze_mahjong_image(
         client_bgr,
+        classifier=cnn_classifier,
         recognize_hand=not args.no_hand,
         recognize_rivers=not args.no_rivers,
         recognize_melds=not args.no_melds,

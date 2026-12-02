@@ -1,0 +1,877 @@
+"""From-scratch CNN training & ONNX export pipeline for Mahjong Soul tiles & boards.
+
+Trains strictly from random initialization (Kaiming init, zero pretrained weights):
+1. `MahjongTileCNN`: 38-class 64x64 tile classifier (37 MPSZ classes + `bad`).
+2. `MahjongDetectorCNN`: 37-class 640x640 CenterNet-FPN multi-tile board detector.
+
+Exports ONNX (`opset_version=13`) and verifies OpenCV DNN (`cv2.dnn.readNetFromONNX`)
+numerical parity against PyTorch logits (< 1e-3 max abs diff).
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from vision_training.cnn.constants import (
+    BAD_CLASS,
+    CLASSIFIER_CLASSES,
+    DETECTOR_INPUT_SIZE,
+    DETECTOR_STRIDE,
+    TILE_CLASSES,
+    TILE_INPUT_SIZE,
+)
+from vision_training.cnn.dataset import (
+    TileSample,
+    build_tile_torch_dataset,
+    compute_class_weights,
+    read_image_bgr,
+    scan_tile_dataset,
+    stratified_group_split,
+    summarize_dataset,
+    write_image_png,
+)
+from vision_training.cnn.models import (
+    create_detector_cnn,
+    create_detector_loss,
+    create_tile_cnn,
+)
+from vision_training.cnn.synthetic_board import build_synthetic_board_torch_dataset
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    import torch
+
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _resolve_device(device_arg: str):
+    import torch
+
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def _make_grad_scaler(use_amp: bool):
+    import torch
+
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=use_amp)
+    return torch.cuda.amp.GradScaler(enabled=use_amp)
+
+
+def _autocast_ctx(device, use_amp: bool):
+    import torch
+
+    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+        return torch.amp.autocast(device_type=device.type, enabled=use_amp)
+    return torch.cuda.amp.autocast(enabled=use_amp)
+
+
+def _save_labels_json(output_dir: Path) -> Path:
+    labels_path = output_dir / "labels.json"
+    payload = {
+        "classifier_classes": list(CLASSIFIER_CLASSES),
+        "tile_classes": list(TILE_CLASSES),
+        "bad_class": BAD_CLASS,
+        "tile_input_size": TILE_INPUT_SIZE,
+        "detector_input_size": DETECTOR_INPUT_SIZE,
+        "detector_stride": DETECTOR_STRIDE,
+    }
+    labels_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return labels_path
+
+
+def _export_and_verify_tile_onnx(
+    model,
+    onnx_path: Path,
+    *,
+    tol: float = 1e-3,
+) -> float:
+    import torch
+
+    export_model = model.cpu().eval()
+    dummy = torch.randn(1, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, dtype=torch.float32)
+
+    export_kwargs: Dict[str, Any] = {
+        "opset_version": 13,
+        "input_names": ["input"],
+        "output_names": ["logits"],
+        "do_constant_folding": True,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(export_model, dummy, str(onnx_path), **export_kwargs)
+
+    rng = np.random.default_rng(12345)
+    test_np = rng.uniform(-1.0, 1.0, size=(1, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE)).astype(np.float32)
+    with torch.no_grad():
+        pt_out = export_model(torch.from_numpy(test_np)).cpu().numpy().astype(np.float32)
+
+    net = cv2.dnn.readNetFromONNX(np.frombuffer(onnx_path.read_bytes(), dtype=np.uint8))
+    net.setInput(test_np)
+    cv_out = np.asarray(net.forward(), dtype=np.float32)
+
+    max_diff = float(np.max(np.abs(pt_out - cv_out)))
+    if max_diff >= tol:
+        raise AssertionError(
+            f"Tile ONNX vs PyTorch parity failed: max_abs_diff={max_diff:.6f} >= {tol}"
+        )
+    return max_diff
+
+
+def _export_and_verify_detector_onnx(
+    model,
+    onnx_path: Path,
+    *,
+    tol: float = 1e-3,
+) -> Dict[str, float]:
+    import torch
+
+    export_model = model.cpu().eval()
+    dummy = torch.randn(1, 3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE, dtype=torch.float32)
+
+    export_kwargs: Dict[str, Any] = {
+        "opset_version": 13,
+        "input_names": ["input"],
+        "output_names": ["hm_logits", "box_pred", "cls_logits"],
+        "do_constant_folding": True,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(export_model, dummy, str(onnx_path), **export_kwargs)
+
+    rng = np.random.default_rng(54321)
+    test_np = rng.uniform(
+        -1.0, 1.0, size=(1, 3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE)
+    ).astype(np.float32)
+    with torch.no_grad():
+        pt_hm, pt_box, pt_cls = export_model(torch.from_numpy(test_np))
+        pt_outputs = {
+            1: pt_hm.cpu().numpy().astype(np.float32),
+            4: pt_box.cpu().numpy().astype(np.float32),
+            len(TILE_CLASSES): pt_cls.cpu().numpy().astype(np.float32),
+        }
+
+    net = cv2.dnn.readNetFromONNX(np.frombuffer(onnx_path.read_bytes(), dtype=np.uint8))
+    out_names = list(net.getUnconnectedOutLayersNames())
+    net.setInput(test_np)
+    cv_outs = net.forward(out_names) if out_names else [net.forward()]
+    if not isinstance(cv_outs, (list, tuple)):
+        cv_outs = [cv_outs]
+
+    cv_by_ch: Dict[int, np.ndarray] = {}
+    for arr in cv_outs:
+        arr_np = np.asarray(arr, dtype=np.float32)
+        if arr_np.ndim == 4:
+            cv_by_ch[arr_np.shape[1]] = arr_np
+
+    diffs: Dict[str, float] = {}
+    for ch, name in ((1, "hm_logits"), (4, "box_pred"), (len(TILE_CLASSES), "cls_logits")):
+        if ch not in cv_by_ch:
+            raise RuntimeError(
+                f"ONNX detector missing output for channel={ch}; got {[np.asarray(x).shape for x in cv_outs]}"
+            )
+        diff = float(np.max(np.abs(pt_outputs[ch] - cv_by_ch[ch])))
+        if diff >= tol:
+            raise AssertionError(
+                f"Detector ONNX vs PyTorch parity failed on {name}: max_abs_diff={diff:.6f} >= {tol}"
+            )
+        diffs[name] = diff
+    return diffs
+
+
+def _train_tile_stage(
+    train_samples: Sequence[TileSample],
+    val_samples: Sequence[TileSample],
+    output_dir: Path,
+    *,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    seed: int,
+    device,
+    num_workers: int,
+    export_onnx: bool,
+) -> Dict[str, Any]:
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
+
+    print(
+        f"\n=== Stage 1: Tile Classifier ({len(train_samples)} train, {len(val_samples)} val, "
+        f"epochs={epochs}, batch_size={batch_size}, device={device}) ==="
+    )
+
+    train_ds = build_tile_torch_dataset(
+        train_samples, augment=True, size=TILE_INPUT_SIZE, seed=seed
+    )
+    val_ds = build_tile_torch_dataset(
+        val_samples, augment=False, size=TILE_INPUT_SIZE, seed=seed
+    )
+
+    pin_mem = device.type == "cuda"
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
+    )
+
+    class_weights_np = compute_class_weights(
+        train_samples, num_classes=len(CLASSIFIER_CLASSES)
+    )
+    class_weights = torch.tensor(class_weights_np, dtype=torch.float32, device=device)
+    criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.05)
+
+    model = create_tile_cnn(
+        num_classes=len(CLASSIFIER_CLASSES), width_mult=1.0, dropout=0.3
+    ).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
+    )
+    use_amp = device.type == "cuda"
+    scaler = _make_grad_scaler(use_amp)
+
+    best_val_acc = -1.0
+    best_val_loss = float("inf")
+    best_epoch = 0
+    ckpt_path = output_dir / "tile_cnn_best.pt"
+    history: List[Dict[str, float]] = []
+
+    for epoch in range(1, epochs + 1):
+        t0 = time.perf_counter()
+        if hasattr(train_ds, "set_epoch"):
+            train_ds.set_epoch(epoch)
+        model.train()
+        tr_loss_sum = 0.0
+        tr_correct = 0
+        tr_total = 0
+
+        for x_batch, y_batch in train_loader:
+            x_batch = x_batch.to(device, non_blocking=pin_mem)
+            y_batch = y_batch.to(device, non_blocking=pin_mem)
+            optimizer.zero_grad(set_to_none=True)
+
+            with _autocast_ctx(device, use_amp):
+                logits = model(x_batch)
+                loss = criterion(logits, y_batch)
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            bs = int(y_batch.size(0))
+            tr_loss_sum += float(loss.item()) * bs
+            tr_correct += int((logits.argmax(dim=1) == y_batch).sum().item())
+            tr_total += bs
+
+        scheduler.step()
+
+        model.eval()
+        val_loss_sum = 0.0
+        val_correct = 0
+        val_total = 0
+        with torch.no_grad():
+            for x_batch, y_batch in val_loader:
+                x_batch = x_batch.to(device, non_blocking=pin_mem)
+                y_batch = y_batch.to(device, non_blocking=pin_mem)
+                with _autocast_ctx(device, use_amp):
+                    logits = model(x_batch)
+                    loss = criterion(logits, y_batch)
+                bs = int(y_batch.size(0))
+                val_loss_sum += float(loss.item()) * bs
+                val_correct += int((logits.argmax(dim=1) == y_batch).sum().item())
+                val_total += bs
+
+        tr_loss = tr_loss_sum / max(1, tr_total)
+        tr_acc = tr_correct / max(1, tr_total)
+        val_loss = val_loss_sum / max(1, val_total)
+        val_acc = val_correct / max(1, val_total)
+        elapsed = time.perf_counter() - t0
+
+        history.append(
+            {
+                "epoch": float(epoch),
+                "train_loss": tr_loss,
+                "train_acc": tr_acc,
+                "val_loss": val_loss,
+                "val_acc": val_acc,
+                "lr": float(optimizer.param_groups[0]["lr"]),
+            }
+        )
+        print(
+            f"[Tile Epoch {epoch:02d}/{epochs:02d}] "
+            f"train_loss={tr_loss:.4f} train_acc={tr_acc:.4f} | "
+            f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} ({elapsed:.1f}s)"
+        )
+
+        improved = (val_acc > best_val_acc) or (
+            abs(val_acc - best_val_acc) < 1e-6 and val_loss < best_val_loss
+        )
+        if improved:
+            best_val_acc = val_acc
+            best_val_loss = val_loss
+            best_epoch = epoch
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "classes": list(CLASSIFIER_CLASSES),
+                    "num_classes": len(CLASSIFIER_CLASSES),
+                    "input_size": TILE_INPUT_SIZE,
+                    "width_mult": 1.0,
+                    "dropout": 0.3,
+                    "epoch": epoch,
+                    "val_acc": val_acc,
+                    "val_loss": val_loss,
+                    "from_scratch": True,
+                },
+                ckpt_path,
+            )
+
+    onnx_max_diff: Optional[float] = None
+    onnx_path: Optional[Path] = None
+    if export_onnx:
+        best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        export_model = create_tile_cnn(
+            num_classes=len(CLASSIFIER_CLASSES), width_mult=1.0, dropout=0.3
+        )
+        export_model.load_state_dict(best_ckpt["model_state_dict"])
+        onnx_path = output_dir / "tile_cnn.onnx"
+        onnx_max_diff = _export_and_verify_tile_onnx(export_model, onnx_path)
+        print(
+            f"Exported & verified tile ONNX: {onnx_path} "
+            f"(OpenCV DNN max_abs_diff={onnx_max_diff:.6e} < 1e-3)"
+        )
+
+    return {
+        "best_epoch": best_epoch,
+        "best_val_acc": best_val_acc,
+        "best_val_loss": best_val_loss,
+        "checkpoint": str(ckpt_path),
+        "onnx": str(onnx_path) if onnx_path else None,
+        "onnx_max_abs_diff": onnx_max_diff,
+        "history": history,
+    }
+
+
+def _train_detector_stage(
+    train_samples: Sequence[TileSample],
+    val_samples: Sequence[TileSample],
+    output_dir: Path,
+    *,
+    epochs: int,
+    boards_per_epoch: int,
+    val_boards: int,
+    batch_size: int,
+    lr: float,
+    seed: int,
+    device,
+    num_workers: int,
+    export_onnx: bool,
+) -> Dict[str, Any]:
+    import torch
+    from torch.utils.data import DataLoader
+
+    print(
+        f"\n=== Stage 2: Board Detector (train_boards={boards_per_epoch}/epoch, "
+        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, device={device}) ==="
+    )
+
+    pin_mem = device.type == "cuda"
+    train_ds = build_synthetic_board_torch_dataset(
+        train_samples,
+        num_samples=boards_per_epoch,
+        img_size=DETECTOR_INPUT_SIZE,
+        stride=DETECTOR_STRIDE,
+        seed=seed,
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
+    )
+    val_ds = build_synthetic_board_torch_dataset(
+        val_samples,
+        num_samples=val_boards,
+        img_size=DETECTOR_INPUT_SIZE,
+        stride=DETECTOR_STRIDE,
+        seed=seed + 99999,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
+    )
+
+    model = create_detector_cnn(num_classes=len(TILE_CLASSES), base_channels=32).to(device)
+    criterion = create_detector_loss().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
+    )
+    use_amp = device.type == "cuda"
+    scaler = _make_grad_scaler(use_amp)
+
+    best_val_loss = float("inf")
+    best_epoch = 0
+    ckpt_path = output_dir / "board_detector_best.pt"
+    history: List[Dict[str, float]] = []
+
+    for epoch in range(1, epochs + 1):
+        t0 = time.perf_counter()
+        if hasattr(train_ds, "set_epoch"):
+            train_ds.set_epoch(epoch)
+
+        model.train()
+        tr_loss_sum = 0.0
+        tr_hm_sum = 0.0
+        tr_box_sum = 0.0
+        tr_cls_sum = 0.0
+        tr_total = 0
+
+        for x_batch, targets in train_loader:
+            x_batch = x_batch.to(device, non_blocking=pin_mem)
+            targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
+            optimizer.zero_grad(set_to_none=True)
+
+            with _autocast_ctx(device, use_amp):
+                preds = model(x_batch)
+                loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            bs = int(x_batch.size(0))
+            tr_loss_sum += float(loss.item()) * bs
+            tr_hm_sum += float(loss_parts["hm_loss"].item()) * bs
+            tr_box_sum += float(loss_parts["box_loss"].item()) * bs
+            tr_cls_sum += float(loss_parts["cls_loss"].item()) * bs
+            tr_total += bs
+
+        scheduler.step()
+
+        model.eval()
+        val_loss_sum = 0.0
+        val_hm_sum = 0.0
+        val_box_sum = 0.0
+        val_cls_sum = 0.0
+        val_total = 0
+        with torch.no_grad():
+            for x_batch, targets in val_loader:
+                x_batch = x_batch.to(device, non_blocking=pin_mem)
+                targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
+                with _autocast_ctx(device, use_amp):
+                    preds = model(x_batch)
+                    loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
+                bs = int(x_batch.size(0))
+                val_loss_sum += float(loss.item()) * bs
+                val_hm_sum += float(loss_parts["hm_loss"].item()) * bs
+                val_box_sum += float(loss_parts["box_loss"].item()) * bs
+                val_cls_sum += float(loss_parts["cls_loss"].item()) * bs
+                val_total += bs
+
+        tr_loss = tr_loss_sum / max(1, tr_total)
+        val_loss = val_loss_sum / max(1, val_total)
+        elapsed = time.perf_counter() - t0
+
+        history.append(
+            {
+                "epoch": float(epoch),
+                "train_loss": tr_loss,
+                "train_hm_loss": tr_hm_sum / max(1, tr_total),
+                "train_box_loss": tr_box_sum / max(1, tr_total),
+                "train_cls_loss": tr_cls_sum / max(1, tr_total),
+                "val_loss": val_loss,
+                "val_hm_loss": val_hm_sum / max(1, val_total),
+                "val_box_loss": val_box_sum / max(1, val_total),
+                "val_cls_loss": val_cls_sum / max(1, val_total),
+                "lr": float(optimizer.param_groups[0]["lr"]),
+            }
+        )
+        print(
+            f"[Detector Epoch {epoch:02d}/{epochs:02d}] "
+            f"train_loss={tr_loss:.4f} | val_loss={val_loss:.4f} "
+            f"(hm={val_hm_sum / max(1, val_total):.3f}, "
+            f"box={val_box_sum / max(1, val_total):.3f}, "
+            f"cls={val_cls_sum / max(1, val_total):.3f}) ({elapsed:.1f}s)"
+        )
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_epoch = epoch
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "tile_classes": list(TILE_CLASSES),
+                    "num_classes": len(TILE_CLASSES),
+                    "base_channels": 32,
+                    "input_size": DETECTOR_INPUT_SIZE,
+                    "stride": DETECTOR_STRIDE,
+                    "epoch": epoch,
+                    "val_loss": val_loss,
+                    "from_scratch": True,
+                },
+                ckpt_path,
+            )
+
+    onnx_diffs: Optional[Dict[str, float]] = None
+    onnx_path: Optional[Path] = None
+    if export_onnx:
+        best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        export_model = create_detector_cnn(
+            num_classes=len(TILE_CLASSES), base_channels=32
+        )
+        export_model.load_state_dict(best_ckpt["model_state_dict"])
+        onnx_path = output_dir / "board_detector.onnx"
+        onnx_diffs = _export_and_verify_detector_onnx(export_model, onnx_path)
+        print(
+            f"Exported & verified detector ONNX: {onnx_path} "
+            f"(OpenCV DNN max_abs_diff={onnx_diffs})"
+        )
+
+    return {
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "checkpoint": str(ckpt_path),
+        "onnx": str(onnx_path) if onnx_path else None,
+        "onnx_max_abs_diff": onnx_diffs,
+        "history": history,
+    }
+
+
+def _plot_training_curves(
+    output_dir: Path,
+    tile_res: Optional[Dict[str, Any]],
+    det_res: Optional[Dict[str, Any]],
+) -> Optional[Path]:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as exc:
+        print(f"Skipping training_curves.png (matplotlib unavailable: {exc})")
+        return None
+
+    ncols = int(tile_res is not None) * 2 + int(det_res is not None)
+    if ncols == 0:
+        return None
+
+    fig, axes = plt.subplots(1, ncols, figsize=(5 * ncols, 4))
+    if ncols == 1:
+        axes = [axes]
+    idx = 0
+
+    if tile_res is not None:
+        hist = tile_res["history"]
+        ep = [h["epoch"] for h in hist]
+        ax1 = axes[idx]
+        idx += 1
+        ax1.plot(ep, [h["train_loss"] for h in hist], label="train_loss")
+        ax1.plot(ep, [h["val_loss"] for h in hist], label="val_loss")
+        ax1.set_title("Tile CNN Loss")
+        ax1.set_xlabel("Epoch")
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+
+        ax2 = axes[idx]
+        idx += 1
+        ax2.plot(ep, [h["train_acc"] for h in hist], label="train_acc")
+        ax2.plot(ep, [h["val_acc"] for h in hist], label="val_acc")
+        ax2.set_title("Tile CNN Accuracy")
+        ax2.set_xlabel("Epoch")
+        ax2.set_ylim(0.0, 1.05)
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+
+    if det_res is not None:
+        hist = det_res["history"]
+        ep = [h["epoch"] for h in hist]
+        ax3 = axes[idx]
+        ax3.plot(ep, [h["train_loss"] for h in hist], label="train_loss")
+        ax3.plot(ep, [h["val_loss"] for h in hist], label="val_loss")
+        ax3.set_title("Board Detector Loss")
+        ax3.set_xlabel("Epoch")
+        ax3.legend()
+        ax3.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    out_path = output_dir / "training_curves.png"
+    fig.savefig(str(out_path), dpi=140)
+    plt.close(fig)
+    return out_path
+
+
+def _run_sample_screenshot_inference(
+    sample_path: Path,
+    output_dir: Path,
+) -> Dict[str, Optional[str]]:
+    from vision_training.infer_screenshot import (
+        BoardDetectorBackend,
+        TileCnnBackend,
+        annotate_detections_on_image,
+    )
+
+    outputs: Dict[str, Optional[str]] = {
+        "sample_annotated_detector": None,
+        "sample_annotated_hybrid": None,
+    }
+    if not sample_path.exists():
+        print(f"Sample screenshot not found, skipping visual check: {sample_path}")
+        return outputs
+
+    img_bgr = read_image_bgr(sample_path)
+
+    det_onnx = output_dir / "board_detector.onnx"
+    det_pt = output_dir / "board_detector_best.pt"
+    det_model = det_onnx if det_onnx.exists() else (det_pt if det_pt.exists() else None)
+
+    tile_onnx = output_dir / "tile_cnn.onnx"
+    tile_pt = output_dir / "tile_cnn_best.pt"
+    tile_model = tile_onnx if tile_onnx.exists() else (tile_pt if tile_pt.exists() else None)
+
+    if det_model is not None:
+        detector = BoardDetectorBackend(
+            detector_model_path=det_model,
+            tile_refiner_path=tile_model,
+        )
+        detections = detector.detect(img_bgr)
+        vis_det = annotate_detections_on_image(img_bgr, detections)
+        out_det = output_dir / "sample_annotated_detector.png"
+        write_image_png(out_det, vis_det)
+        outputs["sample_annotated_detector"] = str(out_det)
+        print(f"Saved sample detector annotation ({len(detections)} tiles): {out_det}")
+
+    if tile_model is not None:
+        try:
+            import mahjongsoul_advisor as advisor
+
+            clf = TileCnnBackend(tile_model)
+            result = advisor.analyze_mahjong_image(img_bgr, classifier=clf)
+            out_hyb = output_dir / "sample_annotated_hybrid.png"
+            advisor.save_debug_visualization(img_bgr, result, out_hyb)
+            outputs["sample_annotated_hybrid"] = str(out_hyb)
+            print(f"Saved sample hybrid annotation: {out_hyb}")
+        except Exception as exc:
+            print(f"Skipping sample_annotated_hybrid.png: {exc}")
+
+    return outputs
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Train Mahjong Soul Tile & Board CNNs strictly from scratch."
+    )
+    parser.add_argument(
+        "--stage",
+        choices=["all", "tile", "detector"],
+        default="all",
+        help="Training stage to run (default: all).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["smoke", "full"],
+        default="full",
+        help="Preset scale: 'smoke' for quick check, 'full' for complete training.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default="vision_training/data_set",
+        help="Tile crop dataset root directory (37 MPSZ folders + optional bad/).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="vision_training/outputs",
+        help="Directory for checkpoints, ONNX models, curves, and summary JSON.",
+    )
+    parser.add_argument(
+        "--sample-screenshot",
+        default=None,
+        help="Optional screenshot path to run post-training inference & annotation.",
+    )
+    parser.add_argument("--epochs-tile", type=int, default=None, help="Override tile CNN epochs.")
+    parser.add_argument("--epochs-detector", type=int, default=None, help="Override detector epochs.")
+    parser.add_argument("--boards-per-epoch", type=int, default=None, help="Synthetic training boards per epoch.")
+    parser.add_argument("--val-boards", type=int, default=None, help="Synthetic validation boards.")
+    parser.add_argument("--batch-size", type=int, default=64, help="Tile classifier batch size (default: 64).")
+    parser.add_argument(
+        "--detector-batch-size",
+        type=int,
+        default=None,
+        help="Detector batch size (default: min(8, batch_size)).",
+    )
+    parser.add_argument("--lr", type=float, default=1e-3, help="Initial AdamW learning rate (default: 1e-3).")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+    parser.add_argument("--device", default="auto", help="Compute device ('auto', 'cuda', 'cpu').")
+    parser.add_argument("--no-onnx", action="store_true", help="Skip ONNX export and OpenCV DNN parity check.")
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="DataLoader worker count (default: 0 on Windows, 2 on POSIX).",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    is_smoke = args.mode == "smoke"
+    epochs_tile = args.epochs_tile if args.epochs_tile is not None else (5 if is_smoke else 60)
+    epochs_detector = args.epochs_detector if args.epochs_detector is not None else (3 if is_smoke else 40)
+    boards_per_epoch = args.boards_per_epoch if args.boards_per_epoch is not None else (64 if is_smoke else 400)
+    val_boards = args.val_boards if args.val_boards is not None else (16 if is_smoke else 60)
+    det_batch_size = (
+        args.detector_batch_size
+        if args.detector_batch_size is not None
+        else min(8, int(args.batch_size))
+    )
+    num_workers = args.num_workers if args.num_workers is not None else (0 if os.name == "nt" else 2)
+
+    data_dir = Path(args.data_dir)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    _seed_everything(args.seed)
+    device = _resolve_device(args.device)
+
+    samples = scan_tile_dataset(data_dir)
+    if not samples:
+        print(f"Error: no training images found in {data_dir}", file=sys.stderr)
+        return 1
+    dataset_summary = summarize_dataset(samples)
+    train_samples, val_samples = stratified_group_split(
+        samples, val_ratio=0.15, seed=args.seed
+    )
+    print(
+        f"Scanned {len(samples)} crops from {data_dir} -> "
+        f"train={len(train_samples)}, val={len(val_samples)}"
+    )
+    scarce = dataset_summary.get("scarce_classes") or dataset_summary.get("low_count_classes")
+    if scarce:
+        print(f"Note: scarce classes (<20 base groups): {scarce}")
+
+    _save_labels_json(output_dir)
+    start_ts = time.perf_counter()
+
+    tile_res: Optional[Dict[str, Any]] = None
+    det_res: Optional[Dict[str, Any]] = None
+    export_onnx = not args.no_onnx
+
+    if args.stage in ("all", "tile"):
+        tile_res = _train_tile_stage(
+            train_samples,
+            val_samples,
+            output_dir,
+            epochs=epochs_tile,
+            batch_size=int(args.batch_size),
+            lr=float(args.lr),
+            seed=int(args.seed),
+            device=device,
+            num_workers=num_workers,
+            export_onnx=export_onnx,
+        )
+
+    if args.stage in ("all", "detector"):
+        det_res = _train_detector_stage(
+            train_samples,
+            val_samples,
+            output_dir,
+            epochs=epochs_detector,
+            boards_per_epoch=boards_per_epoch,
+            val_boards=val_boards,
+            batch_size=det_batch_size,
+            lr=float(args.lr),
+            seed=int(args.seed),
+            device=device,
+            num_workers=num_workers,
+            export_onnx=export_onnx,
+        )
+
+    curves_path = _plot_training_curves(output_dir, tile_res, det_res)
+
+    sample_outputs: Dict[str, Optional[str]] = {}
+    if args.sample_screenshot:
+        sample_outputs = _run_sample_screenshot_inference(
+            Path(args.sample_screenshot), output_dir
+        )
+
+    total_elapsed = time.perf_counter() - start_ts
+    summary_payload = {
+        "from_scratch": True,
+        "stage": args.stage,
+        "mode": args.mode,
+        "device": str(device),
+        "seed": int(args.seed),
+        "data_dir": str(data_dir),
+        "output_dir": str(output_dir),
+        "dataset_summary": dataset_summary,
+        "split_counts": {"train": len(train_samples), "val": len(val_samples)},
+        "tile_classifier": tile_res,
+        "board_detector": det_res,
+        "training_curves": str(curves_path) if curves_path else None,
+        "sample_outputs": sample_outputs,
+        "elapsed_sec": round(total_elapsed, 2),
+    }
+    summary_path = output_dir / "training_summary.json"
+    summary_path.write_text(
+        json.dumps(summary_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(f"\nTraining complete in {total_elapsed:.1f}s. Summary saved to {summary_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

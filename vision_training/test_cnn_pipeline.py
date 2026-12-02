@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unit, audit, packaging, and PyTorch/ONNX parity tests for the CNN pipeline.
+
+Pure-Python/OpenCV tests run cleanly in `.venv` without PyTorch or ONNX.
+PyTorch + ONNX + `cv2.dnn` parity tests are gated on `HAS_TORCH` / `HAS_ONNX`
+so they execute automatically in Colab (or local GPU environments with torch+onnx).
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import inspect
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Set, Tuple
+
+import cv2
+import numpy as np
+
+VISION_DIR = Path(__file__).resolve().parent
+REPO_ROOT = VISION_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+HAS_TORCH: bool = importlib.util.find_spec("torch") is not None
+HAS_ONNX: bool = importlib.util.find_spec("onnx") is not None
+
+from vision_training.cnn.constants import (  # noqa: E402
+    BAD_CLASS,
+    CLASSIFIER_CLASSES,
+    DEFAULT_PAD_COLOR,
+    DETECTOR_INPUT_SIZE,
+    DETECTOR_STRIDE,
+    TILE_CLASSES,
+    TILE_INPUT_SIZE,
+)
+from vision_training.cnn.dataset import (  # noqa: E402
+    TileSample,
+    compute_class_weights,
+    extract_base_stem,
+    letterbox_square_rgb,
+    normalize_rgb_chw,
+    read_image_bgr,
+    scan_tile_dataset,
+    stratified_group_split,
+    summarize_dataset,
+    write_image_png,
+)
+from vision_training.cnn.synthetic_board import (  # noqa: E402
+    encode_centernet_targets,
+    generate_synthetic_board,
+    group_samples_by_class,
+)
+from vision_training.infer_screenshot import (  # noqa: E402
+    BoardDetectorBackend,
+    TileCnnBackend,
+    TileDetection,
+    annotate_detections_on_image,
+    decode_detector_outputs,
+)
+
+
+def _make_synthetic_tile_bgr(
+    height: int = 60,
+    width: int = 39,
+    color_bgr: Tuple[int, int, int] = (40, 120, 220),
+    seed: int = 7,
+) -> np.ndarray:
+    """Create a deterministic BGR crop with distinct interior color."""
+    rng = np.random.default_rng(seed)
+    img = np.empty((height, width, 3), dtype=np.uint8)
+    img[:, :] = color_bgr
+    cv2.rectangle(img, (2, 2), (width - 3, height - 3), (235, 240, 242), 2)
+    cv2.circle(img, (width // 2, height // 2), max(3, min(height, width) // 5), (30, 50, 200), -1)
+    noise = rng.integers(-4, 5, size=img.shape, dtype=np.int16)
+    return np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+
+
+def _strip_ipython_magics(source: str) -> str:
+    """Replace leading IPython `!` / `%` magic lines with `pass` for `ast.parse`."""
+    cleaned_lines: List[str] = []
+    for line in source.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("!") or stripped.startswith("%"):
+            indent = line[: len(line) - len(stripped)]
+            cleaned_lines.append(f"{indent}pass")
+        else:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def _audit_no_pretrained_ast(py_path: Path) -> List[str]:
+    """Return list of policy violations if file imports pretrained zoos or uses pretrained/weights args."""
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    violations: List[str] = []
+    banned_roots = ("torchvision.models", "timm", "ultralytics")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if any(name == b or name.startswith(b + ".") for b in banned_roots):
+                    violations.append(f"{py_path.name}:{node.lineno}: banned import '{name}'")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if any(mod == b or mod.startswith(b + ".") for b in banned_roots):
+                violations.append(f"{py_path.name}:{node.lineno}: banned from-import '{mod}'")
+            elif mod == "torchvision" and any(a.name == "models" for a in node.names):
+                violations.append(f"{py_path.name}:{node.lineno}: banned 'from torchvision import models'")
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "pretrained":
+                    if isinstance(kw.value, ast.Constant) and bool(kw.value.value) is False:
+                        continue
+                    violations.append(f"{py_path.name}:{node.lineno}: non-False pretrained= argument")
+                elif kw.arg == "weights":
+                    violations.append(f"{py_path.name}:{node.lineno}: weights= keyword argument forbidden")
+    return violations
+
+
+class TestDatasetAndSplit(unittest.TestCase):
+    def test_scan_and_summarize_real_dataset(self) -> None:
+        data_dir = VISION_DIR / "data_set"
+        self.assertTrue(data_dir.is_dir(), f"Missing dataset directory: {data_dir}")
+
+        samples = scan_tile_dataset(data_dir)
+        self.assertGreater(len(samples), 0)
+
+        summary = summarize_dataset(samples, low_group_threshold=20)
+        self.assertEqual(summary["total_samples"], len(samples))
+        self.assertEqual(summary["num_classes_present"], len(CLASSIFIER_CLASSES))
+        self.assertEqual(len(CLASSIFIER_CLASSES), 38)
+        self.assertEqual(len(TILE_CLASSES), 37)
+        self.assertEqual(BAD_CLASS, "bad")
+
+        counts = summary["counts_per_class"]
+        unique_groups = summary["unique_groups_per_class"]
+        for cls_name in CLASSIFIER_CLASSES:
+            self.assertGreater(counts[cls_name], 0, f"Empty class folder: {cls_name}")
+            self.assertGreater(unique_groups[cls_name], 0)
+
+        scarce = summary["scarce_classes"]
+        self.assertIsInstance(scarce, list)
+        self.assertGreater(len(scarce), 0)
+        for cls_name in scarce:
+            self.assertLess(unique_groups[cls_name], 20)
+
+    def test_extract_base_stem_and_stratified_group_split(self) -> None:
+        self.assertEqual(extract_base_stem("foo.png"), "foo")
+        self.assertEqual(extract_base_stem("foo_rot90l.png"), "foo")
+        self.assertEqual(extract_base_stem("foo_rot90l_1.png"), "foo")
+        self.assertEqual(extract_base_stem("tile_01_rot90l_12.png"), "tile_01")
+
+        # Synthetic dataset checking group integrity and >=2 group class coverage
+        synthetic_samples: List[TileSample] = []
+        for cls_idx, label in enumerate(("1m", "2p", "5z")):
+            for g in range(5):
+                group_name = f"foo_{label}_{g}"
+                synthetic_samples.append(
+                    TileSample(
+                        path=Path(f"{group_name}.png"),
+                        label=label,
+                        class_idx=cls_idx,
+                        base_group=extract_base_stem(f"{group_name}.png"),
+                        is_rot90l=False,
+                    )
+                )
+                synthetic_samples.append(
+                    TileSample(
+                        path=Path(f"{group_name}_rot90l.png"),
+                        label=label,
+                        class_idx=cls_idx,
+                        base_group=extract_base_stem(f"{group_name}_rot90l.png"),
+                        is_rot90l=True,
+                    )
+                )
+
+        train_s, val_s = stratified_group_split(synthetic_samples, val_ratio=0.2, seed=42)
+        self.assertEqual(len(train_s) + len(val_s), len(synthetic_samples))
+
+        train_pairs: Set[Tuple[str, str]] = {(s.label, s.base_group) for s in train_s}
+        val_pairs: Set[Tuple[str, str]] = {(s.label, s.base_group) for s in val_s}
+        self.assertEqual(train_pairs & val_pairs, set())
+
+        for label in ("1m", "2p", "5z"):
+            self.assertTrue(any(s.label == label for s in train_s))
+            self.assertTrue(any(s.label == label for s in val_s))
+
+        # Verify on real dataset too
+        real_samples = scan_tile_dataset(VISION_DIR / "data_set")
+        r_train, r_val = stratified_group_split(real_samples, val_ratio=0.15, seed=42)
+        self.assertEqual(len(r_train) + len(r_val), len(real_samples))
+
+        r_train_pairs = {(s.label, s.base_group) for s in r_train}
+        r_val_pairs = {(s.label, s.base_group) for s in r_val}
+        self.assertEqual(r_train_pairs & r_val_pairs, set())
+
+        groups_per_label: Dict[str, Set[str]] = {}
+        for s in real_samples:
+            groups_per_label.setdefault(s.label, set()).add(s.base_group)
+        train_labels = {s.label for s in r_train}
+        val_labels = {s.label for s in r_val}
+        for label, groups in groups_per_label.items():
+            if len(groups) >= 2:
+                self.assertIn(label, train_labels)
+                self.assertIn(label, val_labels)
+
+        weights = compute_class_weights(r_train, num_classes=len(CLASSIFIER_CLASSES))
+        self.assertEqual(weights.shape, (38,))
+        self.assertAlmostEqual(float(weights.mean()), 1.0, places=4)
+
+    def test_letterbox_square_rgb_vertical_and_horizontal(self) -> None:
+        # Vertical 39x60 (width=39, height=60) in BGR: (B=10, G=120, R=240)
+        vert_bgr = np.full((60, 39, 3), (10, 120, 240), dtype=np.uint8)
+        vert_rgb = letterbox_square_rgb(vert_bgr, size=TILE_INPUT_SIZE, pad_color=DEFAULT_PAD_COLOR)
+        self.assertEqual(vert_rgb.shape, (64, 64, 3))
+        self.assertEqual(vert_rgb.dtype, np.uint8)
+        # Aspect ratio 39/60 * 64 = 41.6 -> 42 wide, 64 tall; left/right columns padded
+        self.assertEqual(tuple(vert_rgb[32, 0]), DEFAULT_PAD_COLOR)
+        self.assertEqual(tuple(vert_rgb[32, 63]), DEFAULT_PAD_COLOR)
+        # Center pixel must be converted BGR -> RGB: (240, 120, 10)
+        self.assertEqual(tuple(vert_rgb[32, 32]), (240, 120, 10))
+        self.assertEqual(tuple(vert_rgb[0, 32]), (240, 120, 10))
+
+        # Horizontal 60x39 (width=60, height=39) in BGR
+        horiz_bgr = np.full((39, 60, 3), (30, 200, 90), dtype=np.uint8)
+        horiz_rgb = letterbox_square_rgb(horiz_bgr, size=TILE_INPUT_SIZE, pad_color=DEFAULT_PAD_COLOR)
+        self.assertEqual(horiz_rgb.shape, (64, 64, 3))
+        self.assertEqual(horiz_rgb.dtype, np.uint8)
+        # Top/bottom rows padded; left/right interior non-padded
+        self.assertEqual(tuple(horiz_rgb[0, 32]), DEFAULT_PAD_COLOR)
+        self.assertEqual(tuple(horiz_rgb[63, 32]), DEFAULT_PAD_COLOR)
+        self.assertEqual(tuple(horiz_rgb[32, 32]), (90, 200, 30))
+        self.assertEqual(tuple(horiz_rgb[32, 0]), (90, 200, 30))
+
+        chw = normalize_rgb_chw(vert_rgb)
+        self.assertEqual(chw.shape, (3, 64, 64))
+        self.assertEqual(chw.dtype, np.float32)
+        self.assertGreaterEqual(float(chw.min()), -1.0)
+        self.assertLessEqual(float(chw.max()), 1.0)
+
+
+class TestSyntheticBoardAndEncoding(unittest.TestCase):
+    def test_generate_synthetic_board_and_encode_targets(self) -> None:
+        samples = scan_tile_dataset(VISION_DIR / "data_set")
+        tile_by_cls, bad_samples = group_samples_by_class(samples)
+        rng = np.random.default_rng(123)
+
+        img_bgr, boxes_xyxy, class_ids = generate_synthetic_board(
+            tile_by_cls, bad_samples, rng=rng, img_size=DETECTOR_INPUT_SIZE
+        )
+        self.assertEqual(img_bgr.shape, (640, 640, 3))
+        self.assertEqual(img_bgr.dtype, np.uint8)
+        self.assertEqual(boxes_xyxy.ndim, 2)
+        self.assertEqual(boxes_xyxy.shape[1], 4)
+        self.assertEqual(boxes_xyxy.dtype, np.float32)
+        self.assertEqual(class_ids.ndim, 1)
+        self.assertEqual(class_ids.dtype, np.int64)
+        self.assertEqual(len(boxes_xyxy), len(class_ids))
+        self.assertGreater(len(boxes_xyxy), 10)
+
+        self.assertTrue(np.all(class_ids >= 0))
+        self.assertTrue(np.all(class_ids < len(TILE_CLASSES)))
+        self.assertTrue(np.all(boxes_xyxy[:, 0] >= 0.0))
+        self.assertTrue(np.all(boxes_xyxy[:, 1] >= 0.0))
+        self.assertTrue(np.all(boxes_xyxy[:, 2] <= float(DETECTOR_INPUT_SIZE)))
+        self.assertTrue(np.all(boxes_xyxy[:, 3] <= float(DETECTOR_INPUT_SIZE)))
+        self.assertTrue(np.all(boxes_xyxy[:, 2] > boxes_xyxy[:, 0]))
+        self.assertTrue(np.all(boxes_xyxy[:, 3] > boxes_xyxy[:, 1]))
+
+        targets = encode_centernet_targets(
+            boxes_xyxy,
+            class_ids,
+            img_size=DETECTOR_INPUT_SIZE,
+            stride=DETECTOR_STRIDE,
+            num_classes=len(TILE_CLASSES),
+        )
+        fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE
+        self.assertEqual(fm, 160)
+        self.assertEqual(targets["heatmap"].shape, (1, fm, fm))
+        self.assertEqual(targets["heatmap"].dtype, np.float32)
+        self.assertEqual(targets["box_reg"].shape, (4, fm, fm))
+        self.assertEqual(targets["box_reg"].dtype, np.float32)
+        self.assertEqual(targets["cls_target"].shape, (fm, fm))
+        self.assertEqual(targets["cls_target"].dtype, np.int64)
+        self.assertEqual(targets["pos_mask"].shape, (1, fm, fm))
+        self.assertEqual(targets["pos_mask"].dtype, np.float32)
+
+        pos_count = int(targets["pos_mask"].sum())
+        self.assertGreater(pos_count, 0)
+        self.assertEqual(pos_count, int(np.sum(targets["cls_target"] != -100)))
+        self.assertAlmostEqual(float(targets["heatmap"].max()), 1.0, places=6)
+        self.assertGreaterEqual(float(targets["heatmap"].min()), 0.0)
+
+    def test_bad_only_board_has_zero_positive_boxes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_path = Path(tmpdir) / "bad_crop.png"
+            write_image_png(bad_path, _make_synthetic_tile_bgr(44, 44, (60, 60, 60), seed=5))
+            bad_samples = [
+                TileSample(
+                    path=bad_path,
+                    label=BAD_CLASS,
+                    class_idx=37,
+                    base_group="bad_crop",
+                    is_rot90l=False,
+                )
+            ]
+            rng = np.random.default_rng(77)
+            img_bgr, boxes_xyxy, class_ids = generate_synthetic_board(
+                tile_samples_by_class={},
+                bad_samples=bad_samples,
+                rng=rng,
+                img_size=DETECTOR_INPUT_SIZE,
+            )
+            self.assertEqual(img_bgr.shape, (640, 640, 3))
+            self.assertEqual(boxes_xyxy.shape, (0, 4))
+            self.assertEqual(class_ids.shape, (0,))
+
+            targets = encode_centernet_targets(boxes_xyxy, class_ids)
+            self.assertEqual(float(targets["pos_mask"].sum()), 0.0)
+            self.assertEqual(float(targets["heatmap"].max()), 0.0)
+            self.assertTrue(np.all(targets["cls_target"] == -100))
+
+
+class TestStaticAuditsAndInferenceUtils(unittest.TestCase):
+    def test_no_pretrained_ast_audit(self) -> None:
+        targets = [
+            VISION_DIR / "cnn" / "models.py",
+            VISION_DIR / "train_cnn.py",
+        ]
+        all_violations: List[str] = []
+        for path in targets:
+            self.assertTrue(path.is_file(), f"Missing file for AST audit: {path}")
+            all_violations.extend(_audit_no_pretrained_ast(path))
+        self.assertEqual(all_violations, [], f"Pretrained audit failed: {all_violations}")
+
+    def test_decode_detector_outputs_nms_and_coord_unletterbox(self) -> None:
+        # Simulate a 720x1280 screenshot letterboxed to 640x640 (scale=0.5, pad_x=0, pad_y=140)
+        orig_h, orig_w = 720, 1280
+        fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE  # 160
+        hm_logits = np.full((1, 1, fm, fm), -8.0, dtype=np.float32)
+        box_pred = np.zeros((1, 4, fm, fm), dtype=np.float32)
+        cls_logits = np.zeros((1, len(TILE_CLASSES), fm, fm), dtype=np.float32)
+
+        # Peak 1 at fm (x=40, y=60) -> input cx=160, cy=240 -> orig x=320, y=200; size 40x60 in input -> 80x120 in orig
+        hm_logits[0, 0, 60, 40] = 4.0  # sigmoid ~ 0.982
+        box_pred[0, :, 60, 40] = [0.0, 0.0, float(np.log(40.0 / 4.0)), float(np.log(60.0 / 4.0))]
+        cls_logits[0, 1, 60, 40] = 8.0  # class 1 -> "1m"
+
+        # Duplicate overlapping neighbor 2 grid cells away (x=42, y=60) so it survives 3x3 dilate
+        # and tests greedy NMS collapse with Peak 1 (lower score, high IoU > 0.45)
+        hm_logits[0, 0, 60, 42] = 2.0  # sigmoid ~ 0.881
+        box_pred[0, :, 60, 42] = [0.0, 0.0, float(np.log(40.0 / 4.0)), float(np.log(60.0 / 4.0))]
+        cls_logits[0, 2, 60, 42] = 8.0  # different class to ensure NMS is class-agnostic
+
+        # Peak 2 well-separated at fm (x=120, y=100) -> input cx=480, cy=400 -> orig x=960, y=520; size 24x36 in input -> 48x72 in orig
+        hm_logits[0, 0, 100, 120] = 3.0  # sigmoid ~ 0.953
+        box_pred[0, :, 100, 120] = [0.0, 0.0, float(np.log(24.0 / 4.0)), float(np.log(36.0 / 4.0))]
+        cls_logits[0, 35, 100, 120] = 8.0  # class 35 -> "6z"
+
+        detections = decode_detector_outputs(
+            hm_logits=hm_logits,
+            box_pred=box_pred,
+            cls_logits=cls_logits,
+            orig_hw=(orig_h, orig_w),
+            input_size=DETECTOR_INPUT_SIZE,
+            stride=DETECTOR_STRIDE,
+            score_thresh=0.35,
+            nms_iou=0.45,
+        )
+        self.assertEqual(len(detections), 2)
+
+        by_code = {d.code: d for d in detections}
+        self.assertIn("1m", by_code)
+        self.assertIn("6z", by_code)
+
+        d1 = by_code["1m"]
+        self.assertAlmostEqual(d1.bbox_xyxy[0], 280.0, places=2)
+        self.assertAlmostEqual(d1.bbox_xyxy[1], 140.0, places=2)
+        self.assertAlmostEqual(d1.bbox_xyxy[2], 360.0, places=2)
+        self.assertAlmostEqual(d1.bbox_xyxy[3], 260.0, places=2)
+
+        d2 = by_code["6z"]
+        self.assertAlmostEqual(d2.bbox_xyxy[0], 936.0, places=2)
+        self.assertAlmostEqual(d2.bbox_xyxy[1], 484.0, places=2)
+        self.assertAlmostEqual(d2.bbox_xyxy[2], 984.0, places=2)
+        self.assertAlmostEqual(d2.bbox_xyxy[3], 556.0, places=2)
+
+    def test_annotate_and_chinese_path_write_read_roundtrip(self) -> None:
+        base_img = np.full((240, 360, 3), (42, 74, 48), dtype=np.uint8)
+        dets = [
+            TileDetection(bbox_xyxy=(20.0, 50.0, 64.0, 114.0), code="1m", confidence=0.95, detector_score=0.98),
+            TileDetection(bbox_xyxy=(90.0, 50.0, 134.0, 114.0), code="7z", confidence=0.91, detector_score=0.94),
+        ]
+        vis = annotate_detections_on_image(base_img, dets)
+        self.assertEqual(vis.shape, base_img.shape)
+        self.assertFalse(np.array_equal(vis, base_img))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cn_path = Path(tmpdir) / "中文目录" / "识别结果_测试.png"
+            write_image_png(cn_path, vis)
+            self.assertTrue(cn_path.is_file())
+            loaded = read_image_bgr(cn_path)
+            self.assertTrue(np.array_equal(loaded, vis))
+
+
+class TestPackagingAndNotebook(unittest.TestCase):
+    @unittest.skipUnless(
+        (VISION_DIR / "colab_train_cnn.ipynb").is_file(),
+        "colab_train_cnn.ipynb not present in Colab runtime bundle",
+    )
+    def test_colab_notebook_json_and_ast_syntax(self) -> None:
+        nb_path = VISION_DIR / "colab_train_cnn.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        cells = nb.get("cells")
+        self.assertIsInstance(cells, list)
+        self.assertGreaterEqual(len(cells), 6)
+
+        code_cells = 0
+        for idx, cell in enumerate(cells):
+            src = cell.get("source", [])
+            text = src if isinstance(src, str) else "".join(src)
+            self.assertTrue(text.strip(), f"Cell {idx} is empty")
+            if cell.get("cell_type") == "code":
+                code_cells += 1
+                ast.parse(_strip_ipython_magics(text), filename=f"colab_cell_{idx}")
+        self.assertGreaterEqual(code_cells, 5)
+
+    @unittest.skipUnless(
+        (VISION_DIR / "start_training.py").is_file()
+        and (VISION_DIR / "colab_train_cnn.ipynb").is_file(),
+        "start_training.py not present in Colab runtime bundle",
+    )
+    def test_start_training_package_only_bundle(self) -> None:
+        from vision_training import start_training
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = Path(tmpdir) / "build_out"
+            rc = start_training.main(
+                [
+                    "--package-only",
+                    "--no-browser",
+                    "--mode",
+                    "smoke",
+                    "--stage",
+                    "tile",
+                    "--build-dir",
+                    str(build_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            bundle_path = build_dir / "mahjong_cnn_bundle.zip"
+            nb_out = build_dir / "colab_train_cnn.ipynb"
+            self.assertTrue(bundle_path.is_file())
+            self.assertTrue(nb_out.is_file())
+
+            with zipfile.ZipFile(bundle_path, "r") as zf:
+                names = set(zf.namelist())
+
+            self.assertIn("vision_training/train_cnn.py", names)
+            self.assertIn("vision_training/infer_screenshot.py", names)
+            self.assertIn("vision_training/test_cnn_pipeline.py", names)
+            self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
+            self.assertIn("vision_training/cnn/models.py", names)
+            self.assertTrue(any(n.startswith("vision_training/data_set/") for n in names))
+            if (REPO_ROOT / "test_data" / "测试图_12.png").is_file():
+                self.assertIn("sample_screenshots/sample_game.png", names)
+
+            patched_nb = json.loads(nb_out.read_text(encoding="utf-8"))
+            self.assertEqual(patched_nb.get("nbformat"), 4)
+            code_blob = "\n".join(
+                "".join(c.get("source", []))
+                for c in patched_nb.get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            self.assertIn('RUN_MODE = "smoke"', code_blob)
+            self.assertIn('STAGE = "tile"', code_blob)
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
+class TestPyTorchAndOnnxPipeline(unittest.TestCase):
+    def test_mahjong_tile_cnn_forward_backward_and_pooling(self) -> None:
+        import torch
+        import torch.nn as nn
+        from vision_training.cnn.models import MahjongTileCNN
+
+        model = MahjongTileCNN(num_classes=len(CLASSIFIER_CLASSES), width_mult=1.0, dropout=0.3)
+        modules = list(model.modules())
+        self.assertTrue(any(isinstance(m, nn.AvgPool2d) for m in modules))
+        self.assertFalse(any(isinstance(m, nn.AdaptiveAvgPool2d) for m in modules))
+
+        x = torch.randn(2, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, dtype=torch.float32)
+        y = torch.tensor([0, 37], dtype=torch.long)
+        logits = model(x)
+        self.assertEqual(tuple(logits.shape), (2, 38))
+
+        loss = nn.CrossEntropyLoss()(logits, y)
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+
+        grads = [p.grad for p in model.parameters() if p.requires_grad]
+        self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+
+    def test_mahjong_detector_cnn_and_loss_forward_backward(self) -> None:
+        import torch
+        from vision_training.cnn.models import MahjongDetectorCNN, MahjongDetectorLoss
+
+        model = MahjongDetectorCNN(num_classes=len(TILE_CLASSES), base_channels=32)
+        criterion = MahjongDetectorLoss()
+
+        x = torch.randn(2, 3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE, dtype=torch.float32)
+        hm_logits, box_pred, cls_logits = model(x)
+        fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE
+        self.assertEqual(tuple(hm_logits.shape), (2, 1, fm, fm))
+        self.assertEqual(tuple(box_pred.shape), (2, 4, fm, fm))
+        self.assertEqual(tuple(cls_logits.shape), (2, 37, fm, fm))
+
+        boxes = np.array([[100.0, 200.0, 140.0, 260.0], [300.0, 320.0, 336.0, 372.0]], dtype=np.float32)
+        cls_ids = np.array([1, 34], dtype=np.int64)
+        np_t = encode_centernet_targets(boxes, cls_ids)
+        targets = {
+            k: torch.from_numpy(v).unsqueeze(0).repeat(2, *([1] * v.ndim))
+            for k, v in np_t.items()
+        }
+
+        loss = criterion((hm_logits, box_pred, cls_logits), targets)
+        self.assertEqual(loss.ndim, 0)
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+
+        grads = [p.grad for p in model.parameters() if p.requires_grad]
+        self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+
+    @unittest.skipUnless(HAS_TORCH and HAS_ONNX, "PyTorch and onnx not installed")
+    def test_onnx_export_and_cv2_dnn_parity_and_backends(self) -> None:
+        import torch
+        from vision_training.cnn.models import MahjongDetectorCNN, MahjongTileCNN
+
+        rng = np.random.default_rng(2026)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            export_sig = inspect.signature(torch.onnx.export).parameters
+
+            # 1) Tile classifier ONNX export + cv2.dnn parity + TileCnnBackend
+            tile_model = MahjongTileCNN(num_classes=len(CLASSIFIER_CLASSES)).eval()
+            tile_pt_path = tmp_path / "tile_cnn.pt"
+            tile_onnx_path = tmp_path / "tile_cnn.onnx"
+            torch.save({"model_state_dict": tile_model.state_dict(), "classes": list(CLASSIFIER_CLASSES)}, tile_pt_path)
+
+            tile_dummy = torch.randn(1, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, dtype=torch.float32)
+            tile_kwargs = {
+                "opset_version": 13,
+                "input_names": ["input"],
+                "output_names": ["logits"],
+                "do_constant_folding": True,
+            }
+            if "dynamo" in export_sig:
+                tile_kwargs["dynamo"] = False
+            torch.onnx.export(tile_model, tile_dummy, str(tile_onnx_path), **tile_kwargs)
+
+            tile_in = rng.uniform(-1.0, 1.0, size=(1, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE)).astype(np.float32)
+            with torch.no_grad():
+                pt_tile_out = tile_model(torch.from_numpy(tile_in)).numpy().astype(np.float32)
+
+            tile_net = cv2.dnn.readNetFromONNX(np.frombuffer(tile_onnx_path.read_bytes(), dtype=np.uint8))
+            tile_net.setInput(tile_in)
+            cv_tile_out = np.asarray(tile_net.forward(), dtype=np.float32)
+            tile_diff = float(np.max(np.abs(pt_tile_out - cv_tile_out)))
+            self.assertLess(tile_diff, 1e-3, f"Tile ONNX parity diff too high: {tile_diff}")
+
+            # Verify TileCnnBackend on both .onnx and .pt
+            crop = _make_synthetic_tile_bgr(56, 38)
+            onnx_tile_backend = TileCnnBackend(tile_onnx_path)
+            pt_tile_backend = TileCnnBackend(tile_pt_path)
+            lbl_o, conf_o, bad_o = onnx_tile_backend.predict_crop(crop)
+            lbl_p, conf_p, bad_p = pt_tile_backend.predict_crop(crop)
+            self.assertEqual(lbl_o, lbl_p)
+            self.assertAlmostEqual(conf_o, conf_p, places=3)
+            self.assertAlmostEqual(bad_o, bad_p, places=3)
+            code_c, conf_c = onnx_tile_backend.classify_tile(crop)
+            self.assertIn(code_c, TILE_CLASSES)
+            self.assertGreaterEqual(conf_c, 0.0)
+
+            # 2) Board detector ONNX export + cv2.dnn parity + BoardDetectorBackend
+            det_model = MahjongDetectorCNN(num_classes=len(TILE_CLASSES), base_channels=32).eval()
+            det_pt_path = tmp_path / "board_detector.pt"
+            det_onnx_path = tmp_path / "board_detector.onnx"
+            torch.save(
+                {"model_state_dict": det_model.state_dict(), "num_classes": len(TILE_CLASSES), "base_channels": 32},
+                det_pt_path,
+            )
+
+            det_dummy = torch.randn(1, 3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE, dtype=torch.float32)
+            det_kwargs = {
+                "opset_version": 13,
+                "input_names": ["input"],
+                "output_names": ["hm_logits", "box_pred", "cls_logits"],
+                "do_constant_folding": True,
+            }
+            if "dynamo" in export_sig:
+                det_kwargs["dynamo"] = False
+            torch.onnx.export(det_model, det_dummy, str(det_onnx_path), **det_kwargs)
+
+            det_in = rng.uniform(-1.0, 1.0, size=(1, 3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE)).astype(np.float32)
+            with torch.no_grad():
+                pt_hm, pt_box, pt_cls = det_model(torch.from_numpy(det_in))
+                pt_by_ch = {
+                    1: pt_hm.numpy().astype(np.float32),
+                    4: pt_box.numpy().astype(np.float32),
+                    len(TILE_CLASSES): pt_cls.numpy().astype(np.float32),
+                }
+
+            det_net = cv2.dnn.readNetFromONNX(np.frombuffer(det_onnx_path.read_bytes(), dtype=np.uint8))
+            out_names = list(det_net.getUnconnectedOutLayersNames())
+            det_net.setInput(det_in)
+            cv_outs = det_net.forward(out_names) if out_names else [det_net.forward()]
+            if not isinstance(cv_outs, (list, tuple)):
+                cv_outs = [cv_outs]
+            cv_by_ch = {np.asarray(a).shape[1]: np.asarray(a, dtype=np.float32) for a in cv_outs if np.asarray(a).ndim == 4}
+            self.assertEqual(set(cv_by_ch.keys()), {1, 4, 37})
+            for ch in (1, 4, 37):
+                diff = float(np.max(np.abs(pt_by_ch[ch] - cv_by_ch[ch])))
+                self.assertLess(diff, 1e-3, f"Detector ONNX ch={ch} parity diff too high: {diff}")
+
+            # Verify BoardDetectorBackend runs cleanly with ONNX + optional refiner
+            board_bgr = np.full((360, 640, 3), (48, 84, 42), dtype=np.uint8)
+            detector_backend = BoardDetectorBackend(
+                detector_model_path=det_onnx_path,
+                tile_refiner_path=tile_onnx_path,
+                score_thresh=0.5,
+            )
+            dets = detector_backend.detect(board_bgr)
+            self.assertIsInstance(dets, list)
+
+
+if __name__ == "__main__":
+    unittest.main()
