@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 .venv/
 debug_output/
+vision_training/data_set/*
+!vision_training/data_set/.gitkeep

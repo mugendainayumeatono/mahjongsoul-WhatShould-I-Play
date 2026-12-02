@@ -164,7 +164,8 @@ mahjongsoul-WhatShould-I-Play/
 ├── run_integration_tests.py      # 批量截图端到端 CLI 集成测试脚本（输出标注图与文本报告到 debug_output/）
 ├── test_data/                    # 基准实机截图（*.png）与对应 15 行基准真值文件（*_result.txt）
 ├── vision_training/              # 视觉识别训练工作区（面向后续轻量级 CNN 牌面分类器）
-│   ├── README.md                 # 训练目录结构、切片命名规范与导出使用说明
+│   ├── README.md                 # 训练目录结构、切片命名规范与导出/去重使用说明
+│   ├── deduplicate_dataset.py    # 牌面切片视觉相似度去重与清洗脚本
 │   └── data_set/                 # 按 37 种 MPSZ 标签分目录存放的牌面训练切片根目录
 ├── pyproject.toml                # 项目元数据与依赖定义
 ├── requirements.txt              # pip 依赖清单
