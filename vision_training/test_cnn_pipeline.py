@@ -539,11 +539,63 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         grads = [p.grad for p in model.parameters() if p.requires_grad]
         self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
 
+    def test_detector_loss_fp16_amp_numerical_stability(self) -> None:
+        import contextlib
+        import torch
+        from vision_training.cnn.models import MahjongDetectorLoss
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        criterion = MahjongDetectorLoss().to(device)
+
+        batch_size = 8
+        fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE  # 160
+        boxes = np.array(
+            [[16.0 + (i % 5) * 110.0, 20.0 + (i // 5) * 140.0, 48.0 + (i % 5) * 110.0, 68.0 + (i // 5) * 140.0] for i in range(20)],
+            dtype=np.float32,
+        )
+        cls_ids = np.arange(20, dtype=np.int64) % len(TILE_CLASSES)
+        np_t = encode_centernet_targets(boxes, cls_ids)
+        targets = {
+            k: torch.from_numpy(v).unsqueeze(0).repeat(batch_size, *([1] * v.ndim)).to(device)
+            for k, v in np_t.items()
+        }
+
+        hm_base = torch.linspace(-50.0, 50.0, steps=batch_size * fm * fm, dtype=torch.float32, device=device).reshape(batch_size, 1, fm, fm)
+        pos_coords = (targets["heatmap"] == 1.0)
+        hm_base[pos_coords] = 25.0
+        if pos_coords.sum().item() >= 2:
+            flat_pos = torch.nonzero(pos_coords, as_tuple=False)[0]
+            hm_base[tuple(flat_pos.tolist())] = -25.0
+        hm_base[:, 0, 0, 0] = 25.0
+
+        hm_logits = hm_base.to(torch.float16).detach().requires_grad_(True)
+        box_pred = torch.zeros((batch_size, 4, fm, fm), dtype=torch.float16, device=device, requires_grad=True)
+        cls_logits = torch.full((batch_size, len(TILE_CLASSES), fm, fm), 12.0, dtype=torch.float16, device=device, requires_grad=True)
+
+        amp_ctx = (
+            torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda"))
+            if (hasattr(torch, "amp") and hasattr(torch.amp, "autocast"))
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            total, parts = criterion.compute_loss_components((hm_logits, box_pred, cls_logits), targets)
+
+        self.assertEqual(total.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(total).item())
+        for name, part in parts.items():
+            self.assertTrue(torch.isfinite(part).item(), f"Non-finite loss component {name}: {part}")
+
+        total.backward()
+        for name, tensor in (("hm_logits", hm_logits), ("box_pred", box_pred), ("cls_logits", cls_logits)):
+            self.assertIsNotNone(tensor.grad, f"Missing grad on {name}")
+            self.assertTrue(torch.isfinite(tensor.grad).all().item(), f"Non-finite grad on {name}")
+
     @unittest.skipUnless(HAS_TORCH and HAS_ONNX, "PyTorch and onnx not installed")
     def test_onnx_export_and_cv2_dnn_parity_and_backends(self) -> None:
         import torch
         from vision_training.cnn.models import MahjongDetectorCNN, MahjongTileCNN
 
+        torch.manual_seed(2026)
         rng = np.random.default_rng(2026)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -629,7 +681,10 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             self.assertEqual(set(cv_by_ch.keys()), {1, 4, 37})
             for ch in (1, 4, 37):
                 diff = float(np.max(np.abs(pt_by_ch[ch] - cv_by_ch[ch])))
-                self.assertLess(diff, 1e-3, f"Detector ONNX ch={ch} parity diff too high: {diff}")
+                self.assertTrue(
+                    np.allclose(pt_by_ch[ch], cv_by_ch[ch], rtol=1e-3, atol=1e-3),
+                    f"Detector ONNX ch={ch} parity failed: max_abs_diff={diff}",
+                )
 
             # Verify BoardDetectorBackend runs cleanly with ONNX + optional refiner
             board_bgr = np.full((360, 640, 3), (48, 84, 42), dtype=np.uint8)

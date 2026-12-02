@@ -7,6 +7,7 @@ functions so this module can be imported cleanly in environments without `torch`
 
 from __future__ import annotations
 
+import contextlib
 from typing import Dict, Tuple
 
 from .constants import CLASSIFIER_CLASSES, TILE_CLASSES
@@ -279,53 +280,64 @@ def create_detector_loss(
             targets: Dict[str, torch.Tensor],
         ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
             hm_logits, box_pred, cls_logits = preds
-            target_hm = targets["heatmap"].to(dtype=hm_logits.dtype)
-            target_box = targets["box_reg"].to(dtype=box_pred.dtype)
-            cls_target = targets["cls_target"].to(dtype=torch.long)
-            pos_mask = targets["pos_mask"].to(dtype=box_pred.dtype)
-
-            # 1. CenterNet focal loss on sigmoid(hm_logits)
-            pred_hm = torch.sigmoid(hm_logits).clamp(1e-6, 1.0 - 1e-6)
-            pos_inds = target_hm.eq(1.0).to(dtype=hm_logits.dtype)
-            neg_inds = target_hm.lt(1.0).to(dtype=hm_logits.dtype)
-            neg_weights = torch.pow(1.0 - target_hm, self.beta)
-
-            pos_loss = -torch.log(pred_hm) * torch.pow(1.0 - pred_hm, self.alpha) * pos_inds
-            neg_loss = (
-                -torch.log(1.0 - pred_hm)
-                * torch.pow(pred_hm, self.alpha)
-                * neg_weights
-                * neg_inds
+            amp_ctx = (
+                torch.amp.autocast(device_type=hm_logits.device.type, enabled=False)
+                if (hasattr(torch, "amp") and hasattr(torch.amp, "autocast"))
+                else contextlib.nullcontext()
             )
-            num_pos = pos_inds.sum().clamp(min=1.0)
-            hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
+            with amp_ctx:
+                hm_f32 = hm_logits.float()
+                box_f32 = box_pred.float()
+                cls_f32 = cls_logits.float()
+                target_hm = targets["heatmap"].to(device=hm_f32.device, dtype=torch.float32)
+                target_box = targets["box_reg"].to(device=box_f32.device, dtype=torch.float32)
+                cls_target = targets["cls_target"].to(device=cls_f32.device, dtype=torch.long)
+                pos_mask = targets["pos_mask"].to(device=box_f32.device, dtype=torch.float32)
 
-            # 2. Masked Smooth-L1 on box_pred
-            pos_count = pos_mask.sum()
-            if float(pos_count.detach().item()) > 0.0:
-                mask_4 = pos_mask.expand_as(box_pred)
-                box_loss = F.smooth_l1_loss(
-                    box_pred * mask_4,
-                    target_box * mask_4,
-                    reduction="sum",
-                ) / (pos_count.clamp(min=1.0) * 4.0)
-            else:
-                box_loss = box_pred.sum() * 0.0
+                # 1. CenterNet focal loss computed in float32 with log-sigmoid stability
+                pred_hm = torch.sigmoid(hm_f32)
+                log_pos = F.logsigmoid(hm_f32)
+                log_neg = F.logsigmoid(-hm_f32)
+                pos_inds = target_hm.eq(1.0).to(dtype=torch.float32)
+                neg_inds = target_hm.lt(1.0).to(dtype=torch.float32)
+                neg_weights = torch.pow(1.0 - target_hm, self.beta)
 
-            # 3. Masked CrossEntropy on cls_logits
-            valid_cls = cls_target.ne(-100)
-            if bool(valid_cls.any().detach().item()):
-                cls_logits_flat = cls_logits.permute(0, 2, 3, 1)[valid_cls]
-                cls_targets_flat = cls_target[valid_cls]
-                cls_loss = F.cross_entropy(
-                    cls_logits_flat,
-                    cls_targets_flat,
-                    label_smoothing=self.label_smoothing,
+                pos_loss = -log_pos * torch.pow(1.0 - pred_hm, self.alpha) * pos_inds
+                neg_loss = (
+                    -log_neg
+                    * torch.pow(pred_hm, self.alpha)
+                    * neg_weights
+                    * neg_inds
                 )
-            else:
-                cls_loss = cls_logits.sum() * 0.0
+                num_pos = pos_inds.sum().clamp(min=1.0)
+                hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
 
-            total = hm_loss + self.box_weight * box_loss + self.cls_weight * cls_loss
+                # 2. Masked Smooth-L1 on box_f32
+                pos_count = pos_mask.sum()
+                if float(pos_count.detach().item()) > 0.0:
+                    mask_4 = pos_mask.expand_as(box_f32)
+                    box_loss = F.smooth_l1_loss(
+                        box_f32 * mask_4,
+                        target_box * mask_4,
+                        reduction="sum",
+                    ) / (pos_count.clamp(min=1.0) * 4.0)
+                else:
+                    box_loss = box_f32.sum() * 0.0
+
+                # 3. Masked CrossEntropy on cls_f32
+                valid_cls = cls_target.ne(-100)
+                if bool(valid_cls.any().detach().item()):
+                    cls_logits_flat = cls_f32.permute(0, 2, 3, 1)[valid_cls]
+                    cls_targets_flat = cls_target[valid_cls]
+                    cls_loss = F.cross_entropy(
+                        cls_logits_flat,
+                        cls_targets_flat,
+                        label_smoothing=self.label_smoothing,
+                    )
+                else:
+                    cls_loss = cls_f32.sum() * 0.0
+
+                total = hm_loss + self.box_weight * box_loss + self.cls_weight * cls_loss
             parts = {
                 "hm_loss": hm_loss,
                 "box_loss": box_loss,

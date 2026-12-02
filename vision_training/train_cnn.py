@@ -279,6 +279,7 @@ def _train_tile_stage(
         tr_loss_sum = 0.0
         tr_correct = 0
         tr_total = 0
+        optimizer_stepped = False
 
         for x_batch, y_batch in train_loader:
             x_batch = x_batch.to(device, non_blocking=pin_mem)
@@ -287,20 +288,24 @@ def _train_tile_stage(
 
             with _autocast_ctx(device, use_amp):
                 logits = model(x_batch)
-                loss = criterion(logits, y_batch)
+            loss = criterion(logits.float(), y_batch)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            scale_before = scaler.get_scale() if use_amp else 1.0
             scaler.step(optimizer)
             scaler.update()
+            if (not use_amp) or (scaler.get_scale() >= scale_before):
+                optimizer_stepped = True
 
             bs = int(y_batch.size(0))
             tr_loss_sum += float(loss.item()) * bs
             tr_correct += int((logits.argmax(dim=1) == y_batch).sum().item())
             tr_total += bs
 
-        scheduler.step()
+        if optimizer_stepped:
+            scheduler.step()
 
         model.eval()
         val_loss_sum = 0.0
@@ -312,7 +317,7 @@ def _train_tile_stage(
                 y_batch = y_batch.to(device, non_blocking=pin_mem)
                 with _autocast_ctx(device, use_amp):
                     logits = model(x_batch)
-                    loss = criterion(logits, y_batch)
+                loss = criterion(logits.float(), y_batch)
                 bs = int(y_batch.size(0))
                 val_loss_sum += float(loss.item()) * bs
                 val_correct += int((logits.argmax(dim=1) == y_batch).sum().item())
@@ -469,6 +474,7 @@ def _train_detector_stage(
         tr_box_sum = 0.0
         tr_cls_sum = 0.0
         tr_total = 0
+        optimizer_stepped = False
 
         for x_batch, targets in train_loader:
             x_batch = x_batch.to(device, non_blocking=pin_mem)
@@ -477,13 +483,16 @@ def _train_detector_stage(
 
             with _autocast_ctx(device, use_amp):
                 preds = model(x_batch)
-                loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
+            loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            scale_before = scaler.get_scale() if use_amp else 1.0
             scaler.step(optimizer)
             scaler.update()
+            if (not use_amp) or (scaler.get_scale() >= scale_before):
+                optimizer_stepped = True
 
             bs = int(x_batch.size(0))
             tr_loss_sum += float(loss.item()) * bs
@@ -492,7 +501,8 @@ def _train_detector_stage(
             tr_cls_sum += float(loss_parts["cls_loss"].item()) * bs
             tr_total += bs
 
-        scheduler.step()
+        if optimizer_stepped:
+            scheduler.step()
 
         model.eval()
         val_loss_sum = 0.0
@@ -506,7 +516,7 @@ def _train_detector_stage(
                 targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
                 with _autocast_ctx(device, use_amp):
                     preds = model(x_batch)
-                    loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
+                loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
                 bs = int(x_batch.size(0))
                 val_loss_sum += float(loss.item()) * bs
                 val_hm_sum += float(loss_parts["hm_loss"].item()) * bs
