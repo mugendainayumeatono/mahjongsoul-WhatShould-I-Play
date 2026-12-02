@@ -466,6 +466,214 @@ class TestDatasetDeduplicator(unittest.TestCase):
                     _, ref_score = ref_dups[cand.path]
                     self.assertAlmostEqual(cand.similarity, ref_score, places=3, msg=f"thr={thr} {cand.path.name}")
 
+    def test_rotate_image_left_90_geometry_channels_and_errors(self) -> None:
+        # 1) Exact 90° CCW corner mapping and (H, W, 3) -> (W, H, 3)
+        h, w = 5, 7
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[0, 0] = (10, 20, 30)
+        img[0, w - 1] = (40, 50, 60)
+        img[h - 1, 0] = (70, 80, 90)
+        img[h - 1, w - 1] = (100, 110, 120)
+
+        rot = dd.rotate_image_left_90(img)
+        self.assertEqual(rot.shape, (w, h, 3))
+        self.assertEqual(tuple(rot[w - 1, 0]), (10, 20, 30))
+        self.assertEqual(tuple(rot[0, 0]), (40, 50, 60))
+        self.assertEqual(tuple(rot[w - 1, h - 1]), (70, 80, 90))
+        self.assertEqual(tuple(rot[0, h - 1]), (100, 110, 120))
+
+        # 2) 4x rotation equals original image identically
+        r4 = img
+        for _ in range(4):
+            r4 = dd.rotate_image_left_90(r4)
+        self.assertTrue(np.array_equal(r4, img))
+
+        with self.assertRaises(ValueError):
+            dd.rotate_image_left_90(np.empty((0, 0, 3), dtype=np.uint8))
+        with self.assertRaises(ValueError):
+            dd.rotate_image_left_90(np.zeros((10,), dtype=np.uint8))
+
+        # 3) Grayscale 2D (H, W) and BGRA 4-channel (H, W, 4) lossless preservation + Chinese paths
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cn_dir = Path(tmpdir) / "测试旋转"
+            gray = np.arange(24, dtype=np.uint8).reshape(4, 6)
+            gray_path = _write_png(cn_dir / "灰度_左转.png", gray)
+            out_gray = dd.rotate_image_file_left_90(gray_path)
+            self.assertEqual(out_gray, gray_path)
+            got_gray = cv2.imdecode(np.frombuffer(gray_path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            self.assertEqual(got_gray.shape, (6, 4))
+            self.assertTrue(np.array_equal(got_gray, np.rot90(gray, k=1)))
+
+            bgra = np.zeros((4, 6, 4), dtype=np.uint8)
+            bgra[0, 0] = (11, 22, 33, 128)
+            bgra[0, 5] = (44, 55, 66, 255)
+            bgra[3, 0] = (77, 88, 99, 0)
+            bgra_path = _write_png(cn_dir / "透明通道_左转.png", bgra)
+            dd.rotate_image_file_left_90(bgra_path)
+            got_bgra = cv2.imdecode(np.frombuffer(bgra_path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            self.assertEqual(got_bgra.shape, (6, 4, 4))
+            self.assertTrue(np.array_equal(got_bgra, np.rot90(bgra, k=1)))
+
+            # Optional output_path writes elsewhere without altering source
+            alt_out = cn_dir / "nested" / "副本.png"
+            before_src = bgra_path.read_bytes()
+            dd.rotate_image_file_left_90(bgra_path, output_path=alt_out)
+            self.assertEqual(bgra_path.read_bytes(), before_src)
+            got_alt = cv2.imdecode(np.frombuffer(alt_out.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            self.assertTrue(np.array_equal(got_alt, np.rot90(got_bgra, k=1)))
+
+        # 4) Corrupt PNG error handling leaves corrupt file intact while rotating valid siblings
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            bad_path = folder / "bad.png"
+            bad_bytes = b"corrupt-png-bytes"
+            bad_path.write_bytes(bad_bytes)
+            tile_a = _make_textured_tile(36, 48, seed=11)
+            tile_b = _make_textured_tile(40, 56, seed=12)
+            ok1 = _write_png(folder / "ok1.png", tile_a)
+            ok2 = _write_png(folder / "ok2.png", tile_b)
+
+            plan = dd.plan_rotate_images_left_90(folder)
+            self.assertEqual(plan.total_images, 3)
+            rotated_cnt, errors = dd.execute_rotate_left_90(plan)
+            self.assertEqual(rotated_cnt, 2)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0][0], bad_path)
+            self.assertTrue(bad_path.exists())
+            self.assertEqual(bad_path.read_bytes(), bad_bytes)
+            self.assertTrue(np.array_equal(_read_bgr(ok1), np.rot90(tile_a, k=1)))
+            self.assertTrue(np.array_equal(_read_bgr(ok2), np.rot90(tile_b, k=1)))
+
+    def test_cli_rotate_left_single_file_recursive_confirm_and_no_dedup(self) -> None:
+        tile_1 = _make_textured_tile(36, 48, seed=31)
+        tile_2 = _make_textured_tile(40, 52, seed=32, accent_bgr=(210, 40, 40))
+
+        # 1) Single-file --rotate-left: --dry-run, cancellations, and y/YES confirmation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            single = _write_png(Path(tmpdir) / "测试单张.png", tile_1)
+            orig_bytes = single.read_bytes()
+
+            def _forbidden_input(_: str) -> str:
+                raise AssertionError("input_fn must not be called in --dry-run mode")
+
+            buf_dry = io.StringIO()
+            with redirect_stdout(buf_dry):
+                rc_dry = dd.main(["--rotate-left", str(single), "--dry-run"], input_fn=_forbidden_input)
+            self.assertEqual(rc_dry, 0)
+            self.assertIn("--dry-run", buf_dry.getvalue())
+            self.assertEqual(single.read_bytes(), orig_bytes)
+
+            def _raise_eof(_: str) -> str:
+                raise EOFError
+
+            def _raise_kb(_: str) -> str:
+                raise KeyboardInterrupt
+
+            for fn in (lambda _: "n", lambda _: "", _raise_eof, _raise_kb):
+                buf_c = io.StringIO()
+                with redirect_stdout(buf_c):
+                    rc_c = dd.main(["--rotate-left", "--dir", str(single)], input_fn=fn)
+                self.assertEqual(rc_c, 0)
+                self.assertIn("已取消旋转", buf_c.getvalue())
+                self.assertEqual(single.read_bytes(), orig_bytes)
+
+            for ans, exp_rot in (("y", np.rot90(tile_1, k=1)), ("  YES ", np.rot90(tile_1, k=2))):
+                prompts: List[str] = []
+                buf_ok = io.StringIO()
+                with redirect_stdout(buf_ok):
+                    rc_ok = dd.main(
+                        ["--rotate-left", str(single)],
+                        input_fn=lambda p: (prompts.append(p), ans)[1],
+                    )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(len(prompts), 1)
+                self.assertIn("1", prompts[0])
+                self.assertIn("已完成左转 90 度：1 个文件", buf_ok.getvalue())
+                self.assertTrue(np.array_equal(_read_bgr(single), exp_rot))
+
+        # 2) Directory non-recursive default vs -r, and NO deduplication/deletion of identical files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            r1 = _write_png(root / "r1.png", tile_1)
+            r2 = root / "r2_identical.png"
+            r2.write_bytes(r1.read_bytes())
+            s1 = _write_png(root / "sub" / "s1.png", tile_2)
+            s2 = _write_png(root / "sub" / "s2.png", tile_2)
+
+            buf_nr = io.StringIO()
+            with redirect_stdout(buf_nr):
+                rc_nr = dd.main(["--rotate-left", str(root)], input_fn=lambda _: "y")
+            self.assertEqual(rc_nr, 0)
+            self.assertIn("已完成左转 90 度：2 个文件", buf_nr.getvalue())
+            # Both identical root files remain (never deduplicated) and both are rotated
+            self.assertTrue(r1.exists() and r2.exists())
+            self.assertTrue(np.array_equal(_read_bgr(r1), np.rot90(tile_1, k=1)))
+            self.assertTrue(np.array_equal(_read_bgr(r2), np.rot90(tile_1, k=1)))
+            # Subdir files untouched in non-recursive mode
+            self.assertTrue(np.array_equal(_read_bgr(s1), tile_2))
+            self.assertTrue(np.array_equal(_read_bgr(s2), tile_2))
+
+            buf_rec = io.StringIO()
+            with redirect_stdout(buf_rec):
+                rc_rec = dd.main(["--rotate-left", "-r", str(root)], input_fn=lambda _: "y")
+            self.assertEqual(rc_rec, 0)
+            self.assertIn("已完成左转 90 度：4 个文件", buf_rec.getvalue())
+            self.assertTrue(np.array_equal(_read_bgr(r1), np.rot90(tile_1, k=2)))
+            self.assertTrue(np.array_equal(_read_bgr(r2), np.rot90(tile_1, k=2)))
+            self.assertTrue(np.array_equal(_read_bgr(s1), np.rot90(tile_2, k=1)))
+            self.assertTrue(np.array_equal(_read_bgr(s2), np.rot90(tile_2, k=1)))
+
+        # 0-image root with subdirs shows -r/--recursive hint
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root_subs = Path(tmpdir)
+            c1 = _write_png(root_subs / "c1" / "a.png", tile_1)
+            c2 = _write_png(root_subs / "c2" / "b.png", tile_2)
+            buf_hint = io.StringIO()
+            with redirect_stdout(buf_hint):
+                rc_hint = dd.main(["--rotate-left", str(root_subs)])
+            self.assertEqual(rc_hint, 0)
+            self.assertIn("-r", buf_hint.getvalue())
+            self.assertIn("--recursive", buf_hint.getvalue())
+            self.assertIn("未发现可左转 90 度的图片文件", buf_hint.getvalue())
+            self.assertTrue(np.array_equal(_read_bgr(c1), tile_1))
+            self.assertTrue(np.array_equal(_read_bgr(c2), tile_2))
+
+        # 3) Subprocess CLI tests: cancel, confirm with -v, and invalid/unsupported file exit 1
+        script = str(THIS_DIR / "deduplicate_dataset.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir) / "旋转目录"
+            p1 = _write_png(folder / "牌_01.png", tile_1)
+            p2 = _write_png(folder / "牌_02.png", tile_2)
+            txt = folder / "not_an_image.txt"
+            txt.write_text("hello", encoding="utf-8")
+
+            proc_cancel = subprocess.run(
+                [sys.executable, script, "--rotate-left", str(folder)],
+                input="n\n", capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_cancel.returncode, 0, proc_cancel.stderr)
+            self.assertIn("已取消旋转", proc_cancel.stdout)
+            self.assertTrue(np.array_equal(_read_bgr(p1), tile_1))
+            self.assertTrue(np.array_equal(_read_bgr(p2), tile_2))
+
+            proc_ok = subprocess.run(
+                [sys.executable, script, "--rotate-left", "-v", str(folder)],
+                input="y\n", capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertIn("牌_01.png", proc_ok.stdout)
+            self.assertIn("牌_02.png", proc_ok.stdout)
+            self.assertIn("已完成左转 90 度：2 个文件", proc_ok.stdout)
+            self.assertTrue(np.array_equal(_read_bgr(p1), np.rot90(tile_1, k=1)))
+            self.assertTrue(np.array_equal(_read_bgr(p2), np.rot90(tile_2, k=1)))
+
+            for bad_target in (str(txt), str(folder / "missing.png")):
+                proc_bad = subprocess.run(
+                    [sys.executable, script, "--rotate-left", bad_target],
+                    capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(proc_bad.returncode, 1, f"Expected exit 1 for {bad_target}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,26 @@ class DedupSummary:
         return [cand.path for plan in self.folder_plans for cand in plan.duplicate_candidates]
 
 
+@dataclass
+class RotatePlan:
+    """原地左转 90 度（逆时针）扫描计划。"""
+    target_path: Path
+    is_single_file: bool
+    recursive: bool
+    folder_image_counts: List[Tuple[Path, int]]
+    image_files: List[Path]
+    skipped_subdirs_count: int
+    elapsed_seconds: float
+
+    @property
+    def total_folders(self) -> int:
+        return len(self.folder_image_counts)
+
+    @property
+    def total_images(self) -> int:
+        return len(self.image_files)
+
+
 def extract_image_feature(
     img_bgr: np.ndarray,
     *,
@@ -507,6 +527,230 @@ def format_dedup_report(summary: DedupSummary, *, show_files: bool = False) -> s
     return "\n".join(lines)
 
 
+def rotate_image_left_90(img: np.ndarray) -> np.ndarray:
+    """将内存中的图像数组逆时针旋转 90 度（左转 90°）。"""
+    if img is None or not isinstance(img, np.ndarray) or img.size == 0 or img.ndim < 2:
+        raise ValueError("输入图像无效或为空")
+    return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+
+def rotate_image_file_left_90(
+    image_path: Path,
+    output_path: Optional[Path] = None,
+) -> Path:
+    """以兼容中文路径的方式读取图像文件并无损左转 90 度后写入目标路径。"""
+    src = Path(image_path)
+    raw = src.read_bytes()
+    if not raw:
+        raise ValueError(f"无法解码图像文件: {src}")
+    buf = np.frombuffer(raw, dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+    if img is None or img.size == 0:
+        raise ValueError(f"无法解码图像文件: {src}")
+
+    rotated = rotate_image_left_90(img)
+    target = Path(output_path) if output_path is not None else src
+    target.parent.mkdir(parents=True, exist_ok=True)
+    ext = target.suffix.lower() or ".png"
+    ok, encoded = cv2.imencode(ext, rotated)
+    if not ok:
+        raise RuntimeError(f"无法将旋转后的图像编码为 {ext}: {target}")
+    target.write_bytes(encoded.tobytes())
+    return target
+
+
+def plan_rotate_images_left_90(
+    target_path: Path = DEFAULT_DATASET_DIR,
+    *,
+    recursive: bool = False,
+) -> RotatePlan:
+    """扫描目标图片或目录，生成原地左转 90 度的只读执行计划。"""
+    start_ts = time.perf_counter()
+    target = Path(target_path)
+    if not target.exists():
+        raise FileNotFoundError(f"目标路径不存在: {target}")
+
+    if target.is_file():
+        if target.suffix.lower() not in IMAGE_EXTENSIONS:
+            raise ValueError(f"不支持的图像文件扩展名: {target}")
+        elapsed = max(0.0, time.perf_counter() - start_ts)
+        return RotatePlan(
+            target_path=target,
+            is_single_file=True,
+            recursive=False,
+            folder_image_counts=[(target.parent, 1)],
+            image_files=[target],
+            skipped_subdirs_count=0,
+            elapsed_seconds=elapsed,
+        )
+
+    if target.is_dir():
+        folders, skipped_subdirs = discover_target_folders(target, recursive=recursive)
+        folder_image_counts: List[Tuple[Path, int]] = []
+        image_files: List[Path] = []
+        for folder in folders:
+            imgs = sorted(
+                (
+                    entry
+                    for entry in folder.iterdir()
+                    if entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS
+                ),
+                key=lambda p: p.name,
+            )
+            folder_image_counts.append((folder, len(imgs)))
+            image_files.extend(imgs)
+        elapsed = max(0.0, time.perf_counter() - start_ts)
+        return RotatePlan(
+            target_path=target,
+            is_single_file=False,
+            recursive=recursive,
+            folder_image_counts=folder_image_counts,
+            image_files=image_files,
+            skipped_subdirs_count=skipped_subdirs,
+            elapsed_seconds=elapsed,
+        )
+
+    raise ValueError(f"目标路径既不是文件也不是目录: {target}")
+
+
+def _rotate_single_file_safe(image_path: Path) -> Optional[Tuple[Path, str]]:
+    """安全旋转单张图片文件，失败时返回 (路径, 错误信息)。"""
+    try:
+        rotate_image_file_left_90(image_path)
+        return None
+    except (OSError, ValueError, RuntimeError) as exc:
+        return (image_path, str(exc))
+
+
+def execute_rotate_left_90(
+    plan: RotatePlan,
+    *,
+    max_workers: int = 8,
+) -> Tuple[int, List[Tuple[Path, str]]]:
+    """按扫描计划原地左转 90 度，返回 (成功旋转数量, [(失败路径, 错误信息), ...])。"""
+    if not plan.image_files:
+        return 0, []
+
+    workers = max(1, int(max_workers))
+    if workers > 1 and len(plan.image_files) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            outcomes = list(executor.map(_rotate_single_file_safe, plan.image_files))
+    else:
+        outcomes = [_rotate_single_file_safe(p) for p in plan.image_files]
+
+    rotated_count = 0
+    errors: List[Tuple[Path, str]] = []
+    for outcome in outcomes:
+        if outcome is None:
+            rotated_count += 1
+        else:
+            errors.append(outcome)
+    return rotated_count, errors
+
+
+def format_rotate_report(plan: RotatePlan, *, show_files: bool = False) -> str:
+    """将原地左转 90 度扫描计划格式化为可读的中文报告文本。"""
+    if plan.is_single_file:
+        mode_label = "单个图片文件"
+    elif plan.recursive:
+        mode_label = "递归全部子目录"
+    else:
+        mode_label = "仅当前目录（非递归）"
+
+    lines: List[str] = [
+        "=== 牌面图片左转 90 度（逆时针）扫描报告 ===",
+        f"目标路径: {plan.target_path}",
+        f"扫描模式: {mode_label}",
+        (
+            f"统计汇总: 目录 {plan.total_folders} 个 | 待左转图片 {plan.total_images} 张 | "
+            f"耗时 {plan.elapsed_seconds:.2f}s"
+        ),
+    ]
+
+    if not plan.is_single_file and not plan.recursive and plan.skipped_subdirs_count > 0:
+        if plan.total_images == 0:
+            lines.append(
+                f"提示: 当前目录未发现直接图片，已跳过 {plan.skipped_subdirs_count} 个子目录。"
+                "如需处理各子目录中的图片，请添加 -r / --recursive 参数，或直接指定具体子目录路径。"
+            )
+        else:
+            lines.append(
+                f"提示: 已跳过 {plan.skipped_subdirs_count} 个子目录（如需递归扫描请添加 -r / --recursive）。"
+            )
+
+    if plan.recursive or plan.total_folders > 1 or show_files:
+        files_by_folder: Dict[Path, List[Path]] = {}
+        if show_files:
+            for p in plan.image_files:
+                files_by_folder.setdefault(p.parent, []).append(p)
+
+        rel_base = plan.target_path.parent if plan.is_single_file else plan.target_path
+        for folder, count in plan.folder_image_counts:
+            if count == 0:
+                continue
+            try:
+                rel = folder.relative_to(rel_base)
+                folder_label = "." if str(rel) == "." else rel.as_posix()
+            except ValueError:
+                folder_label = str(folder)
+            lines.append(f"  - [{folder_label}] 待左转 {count} 张")
+            if show_files:
+                for img_path in files_by_folder.get(folder, []):
+                    lines.append(f"      [左转90°] {img_path.name}")
+
+    return "\n".join(lines)
+
+
+def _run_rotate_left_cli(
+    target_path: Path,
+    *,
+    recursive: bool,
+    dry_run: bool,
+    verbose: bool,
+    workers: int,
+    input_fn: Callable[[str], str],
+) -> int:
+    """执行 --rotate-left 命令行工作流（仅旋转，不执行去重删除）。"""
+    if not target_path.exists():
+        print(f"错误：目标路径不存在: {target_path}", file=sys.stderr)
+        return 1
+    if not (
+        target_path.is_dir()
+        or (target_path.is_file() and target_path.suffix.lower() in IMAGE_EXTENSIONS)
+    ):
+        print(f"错误：目标路径不是有效目录或支持的图片文件: {target_path}", file=sys.stderr)
+        return 1
+
+    plan = plan_rotate_images_left_90(target_path, recursive=recursive)
+    print(format_rotate_report(plan, show_files=verbose))
+
+    if plan.total_images == 0:
+        print("未发现可左转 90 度的图片文件。")
+        return 0
+
+    if dry_run:
+        print("已启用 --dry-run 预览模式，未修改任何文件。")
+        return 0
+
+    prompt = f"即将将 {plan.total_images} 个图片文件原地左转 90 度（逆时针），是否确认执行？[y/N]: "
+    try:
+        answer = input_fn(prompt)
+    except (EOFError, KeyboardInterrupt):
+        answer = "n"
+
+    if answer.strip().lower() in ("y", "yes"):
+        rotated_count, errors = execute_rotate_left_90(plan, max_workers=workers)
+        print(f"已完成左转 90 度：{rotated_count} 个文件。")
+        if errors:
+            for failed_path, err_msg in errors:
+                print(f"旋转失败: {failed_path} ({err_msg})", file=sys.stderr)
+            return 2
+        return 0
+
+    print("已取消旋转，未修改任何文件。")
+    return 0
+
+
 def main(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -527,13 +771,13 @@ def main(
         "path",
         nargs="?",
         default=None,
-        help=f"要扫描去重的目录路径（与 --dir 互斥，默认：{DEFAULT_DATASET_DIR}）",
+        help=f"要处理的目录路径（启用 --rotate-left 时也支持单个图片文件；与 --dir 互斥，默认：{DEFAULT_DATASET_DIR}）",
     )
     parser.add_argument(
         "--dir",
         dest="dir_opt",
         default=None,
-        help="要扫描去重的目录路径（与位置参数 path 互斥）",
+        help="要处理的目录路径（启用 --rotate-left 时也支持单个图片文件；与位置参数 path 互斥）",
     )
     parser.add_argument(
         "-t",
@@ -568,6 +812,12 @@ def main(
         default=8,
         help="并行读取与特征提取的线程数（默认：8）",
     )
+    parser.add_argument(
+        "--rotate-left",
+        action="store_true",
+        default=False,
+        help="将目标图片原地左转 90 度（逆时针旋转 90°）；支持单个图片文件或目录（目录默认非递归，可配合 -r / --recursive、--dry-run、-v 使用；启用时仅执行旋转，不执行去重删除）",
+    )
     args = parser.parse_args(argv)
 
     if args.path is not None and args.dir_opt is not None:
@@ -577,6 +827,16 @@ def main(
 
     raw_target = args.dir_opt if args.dir_opt is not None else args.path
     target_dir = Path(raw_target) if raw_target is not None else DEFAULT_DATASET_DIR
+
+    if args.rotate_left:
+        return _run_rotate_left_cli(
+            target_dir,
+            recursive=args.recursive,
+            dry_run=args.dry_run,
+            verbose=args.verbose,
+            workers=args.workers,
+            input_fn=input_fn,
+        )
 
     if not target_dir.exists() or not target_dir.is_dir():
         print(f"错误：目标目录不存在或不是有效目录: {target_dir}", file=sys.stderr)
