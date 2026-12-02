@@ -146,22 +146,22 @@ vision_training/
 .venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set" -r -t 985 --dry-run
 ```
 
-### 图像原地左转 90 度（`--rotate-left`）
+### 图像左转 90 度并保存为新文件（`--rotate-left`）
 
-若需将横置或方向有误的样本统一修正为正立方向，可向 `deduplicate_dataset.py` 传入 `--rotate-left`：
+若需将横置或方向有误的样本另存为正立方向的新副本，可向 `deduplicate_dataset.py` 传入 `--rotate-left`：
 
-- **无损逆时针旋转 90°**：将目标图片原地左转 90 度（逆时针 90°），基于内存编解码安全覆写，完整兼容中文路径、灰度图与带透明通道图像（BGRA）。
-- **只旋转、不去重**：启用 `--rotate-left` 时仅执行旋转扫描与写回，**绝不执行相似度去重或删除任何文件**。
+- **无损逆时针旋转 90°（不覆盖原图）**：将目标图片左转 90 度（逆时针 90°）并保存为新文件（默认命名为 `<原文件名>_rot90l.<扩展名>`；若目标已存在则自动追加 `_1`、`_2` 等序号，原图保持不变），完整兼容中文路径、灰度图与带透明通道图像（BGRA）。
+- **只旋转、不去重**：启用 `--rotate-left` 时仅执行旋转扫描与生成新文件，**绝不执行相似度去重或删除任何文件**。
 - **单文件与目录作用域**：支持直接指定单个图片文件或目录；指定目录时**默认非递归**（仅处理当前目录直接包含的图片），配合 `-r` / `--recursive` 可递归处理全部子目录。
-- **预览与交互确认**：支持 `--dry-run` 只读预览待旋转图片数量、`-v` / `--verbose` 列出待处理文件明细，且实际修改文件前会要求 `[y/N]` 明确确认（`y`/`yes` 才执行）。
+- **预览与交互确认**：支持 `--dry-run` 只读预览待生成新图数量、`-v` / `--verbose` 列出每组 `原文件名 -> 新文件名` 映射明细，且实际生成新文件前会要求 `[y/N]` 明确确认（`y`/`yes` 才执行）。
 
 ```powershell
-# 1. 原地左转 90 度单张图片（需交互确认）
+# 1. 将单张图片左转 90 度并保存为新文件（需交互确认，原图保持不变）
 .venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set/1m/sample.png" --rotate-left
 
-# 2. 预览单个目录待左转图片及文件明细（默认非递归，不修改文件）
+# 2. 预览单个目录待生成左转新图及「原文件名 -> 新文件名」明细（默认非递归，不生成或修改文件）
 .venv\Scripts\python.exe vision_training\deduplicate_dataset.py --dir "vision_training/data_set/1m" --rotate-left -v --dry-run
 
-# 3. 递归将目标目录及全部子目录下的图片原地左转 90 度
+# 3. 递归将目标目录及全部子目录下的图片左转 90 度并保存为新文件
 .venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set" -r --rotate-left
 ```
