@@ -8,6 +8,7 @@ glare debounce, watch-mode rendering, and Riichi discard advice.
 
 import ast
 import ctypes
+import dataclasses
 import io
 import itertools
 import math
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from contextlib import redirect_stdout
 from functools import lru_cache
 from pathlib import Path
@@ -3799,6 +3801,470 @@ class TestMahjongRecognition(unittest.TestCase):
         rm.recommend_discard("1122334455667m", drawn="8m")
         cached_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(cached_ms, 5.0, f"Cached watch-frame lookup too slow: {cached_ms:.2f} ms")
+
+    def test_tile_dataset_default_paths_and_opt_out(self) -> None:
+        self.assertEqual(rm.DEFAULT_VISION_TRAINING_DIR, REPO_DIR / "vision_training")
+        self.assertEqual(rm.DEFAULT_TILE_DATASET_DIR, REPO_DIR / "vision_training" / "data_set")
+        self.assertTrue(rm.DEFAULT_TILE_DATASET_DIR.is_dir())
+
+        for cls in (rm.DetectedTile, rm.DiscardTile, rm.MeldTile):
+            flds = dataclasses.fields(cls)
+            last_f = flds[-1]
+            self.assertEqual(last_f.name, "crop_bgr", cls.__name__)
+            self.assertIsNone(last_f.default, cls.__name__)
+            self.assertFalse(last_f.repr, cls.__name__)
+            self.assertFalse(last_f.compare, cls.__name__)
+
+        # Default collect_tile_crops=False leaves crop_bgr=None everywhere
+        res_default = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+        self.assertTrue(res_default.mahjong_detected)
+        self.assertGreater(len(res_default.tiles), 0)
+        for t in res_default.tiles:
+            self.assertIsNone(t.crop_bgr)
+        if res_default.drawn_tile is not None:
+            self.assertIsNone(res_default.drawn_tile.crop_bgr)
+        for seat in rm.RIVER_SEAT_ORDER:
+            for dt in res_default.rivers[seat].tiles:
+                self.assertIsNone(dt.crop_bgr)
+            for grp in res_default.melds[seat].melds:
+                for mt in grp.tiles:
+                    self.assertIsNone(mt.crop_bgr)
+
+        with mock.patch.object(
+            rm, "capture_screen_buffer_bgr", return_value=(self.chipeng_full.copy(), (0, 0, 1920, 1080))
+        ):
+            _, res_scr_off = rm.capture_and_analyze_screen(classifier=self.clf)
+            _, res_scr_on = rm.capture_and_analyze_screen(classifier=self.clf, collect_tile_crops=True)
+        for t in res_scr_off.tiles:
+            self.assertIsNone(t.crop_bgr)
+        for t in res_scr_on.tiles:
+            self.assertIsNotNone(t.crop_bgr)
+
+        # CLI without --save-tiles writes nothing to --tile-dataset-dir and keeps last stdout line as 识别耗时
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = subprocess.run(
+                [sys.executable, script, "--image", str(chipeng_path), "--tile-dataset-dir", tmpdir],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(list(Path(tmpdir).rglob("*")), [])
+            self.assertNotIn("牌面切片已保存", proc.stdout)
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertRegex(lines[-1], r"^识别耗时: \d+\.\d ms$")
+
+    def test_tile_crop_dataset_export_real_images(self) -> None:
+        def _expected_visible_counts(image_name: str) -> Counter:
+            exp = EXPECTED_TEST_DATA[image_name]
+            counts: Counter = Counter(exp["hand_codes"])  # type: ignore[arg-type]
+            for seat in rm.RIVER_SEAT_ORDER:
+                counts.update(exp["rivers"][seat])  # type: ignore[index]
+            for seat in rm.RIVER_SEAT_ORDER:
+                for meld_type, mpsz, _ in exp["melds"][seat]:  # type: ignore[index]
+                    # Expand mpsz like "406p", "2222p", "3333z"
+                    suit = mpsz[-1]
+                    tiles = [f"{ch}{suit}" for ch in mpsz[:-1]]
+                    if meld_type == "ankan":
+                        # Only the 2 middle upright tiles are visible; outer 2 face-down backs are skipped
+                        tiles = tiles[1:3]
+                    counts.update(tiles)
+            return counts
+
+        def _assert_saved_pngs_valid(saved: List[Path], root_dir: Path, expected_counts: Counter) -> None:
+            all_pngs = sorted(root_dir.rglob("*.png"))
+            self.assertEqual(len(saved), sum(expected_counts.values()))
+            self.assertEqual(set(saved), set(all_pngs))
+            self.assertEqual(Counter(p.parent.name for p in saved), expected_counts)
+            for p in saved:
+                self.assertIn(p.parent.name, rm.TILE_CN_NAMES)
+                img = _read_bgr(p)
+                self.assertEqual(img.ndim, 3, p.name)
+                self.assertGreaterEqual(img.shape[0], 10, p.name)
+                self.assertGreaterEqual(img.shape[1], 10, p.name)
+                self.assertEqual(img.shape[2], 3, p.name)
+
+        # 1) 测试图_12.png: 58 saved PNGs (14 hand incl. 0m + drawn 4p, 39 river, 3 chi[406p] + 2 visible ankan[2222p])
+        img_12 = _read_bgr(TEST_DATA_DIR / "测试图_12.png")
+        res_12 = rm.analyze_mahjong_image(img_12, classifier=self.clf, collect_tile_crops=True)
+        self.assertTrue(res_12.mahjong_detected)
+        self.assertEqual(len(res_12.tiles), 14)
+        self.assertIsNotNone(res_12.drawn_tile)
+        for t in res_12.tiles:
+            self.assertIsNotNone(t.crop_bgr)
+        ankan_tiles = [
+            mt
+            for grp in res_12.melds["right"].melds
+            if grp.meld_type == "ankan"
+            for mt in grp.tiles
+        ]
+        self.assertEqual(len(ankan_tiles), 4)
+        self.assertEqual([mt.is_face_down for mt in ankan_tiles], [True, False, False, True])
+        self.assertIsNone(ankan_tiles[0].crop_bgr)
+        self.assertIsNotNone(ankan_tiles[1].crop_bgr)
+        self.assertIsNotNone(ankan_tiles[2].crop_bgr)
+        self.assertIsNone(ankan_tiles[3].crop_bgr)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            saved_12 = rm.save_tile_crops_dataset(res_12, dataset_dir=tmp_path, source_tag="测试图_12")
+            self.assertEqual(len(saved_12), 58)
+            _assert_saved_pngs_valid(saved_12, tmp_path, _expected_visible_counts("测试图_12.png"))
+            self.assertTrue(any("_hand_drawn_" in p.name for p in saved_12))
+            self.assertTrue(any("_hand_00." in p.name for p in saved_12))
+            self.assertTrue(any("_river_" in p.name for p in saved_12))
+            self.assertTrue(any("_meld_right_" in p.name for p in saved_12))
+
+        # 2) 下家&对家副露.png: 53 tiles across hand/drawn/4 rivers/chi/pon
+        res_cp = rm.analyze_mahjong_image(self.chipeng_full, classifier=self.clf, collect_tile_crops=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            saved_cp = rm.save_tile_crops_dataset(res_cp, dataset_dir=tmp_path, source_tag="chipeng")
+            self.assertEqual(len(saved_cp), 53)
+            _assert_saved_pngs_valid(saved_cp, tmp_path, _expected_visible_counts("下家&对家副露.png"))
+
+        # 3) 自家副露_明杆.png: 加杠[3333z] exports all 4 visible 3z crops including _kakan
+        res_mg = rm.analyze_mahjong_image(self.minggan_full, classifier=self.clf, collect_tile_crops=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            saved_mg = rm.save_tile_crops_dataset(res_mg, dataset_dir=tmp_path, source_tag="minggan")
+            self.assertEqual(len(saved_mg), 20)
+            _assert_saved_pngs_valid(saved_mg, tmp_path, _expected_visible_counts("自家副露_明杆.png"))
+            z3_files = sorted((tmp_path / "3z").glob("*.png"))
+            self.assertEqual(len(z3_files), 4)
+            self.assertTrue(any("_kakan" in p.name for p in z3_files))
+            self.assertTrue(any("_called" in p.name for p in z3_files))
+
+    def test_tile_crop_repair_ankan_non_game_and_sanitize(self) -> None:
+        quad = ((0, 0), (10, 0), (10, 10), (0, 10))
+
+        def _crop(val: int) -> np.ndarray:
+            return np.full((24, 18, 3), val, dtype=np.uint8)
+
+        def _mt(
+            code: str,
+            conf: float = 0.95,
+            called: bool = False,
+            added: bool = False,
+            face_down: bool = False,
+            crop: Optional[np.ndarray] = None,
+        ) -> rm.MeldTile:
+            return rm.MeldTile(
+                code=code, confidence=conf, bbox_stage=(0, 0, 10, 10),
+                quad_stage=quad, is_called=called, is_kakan_added=added,
+                is_face_down=face_down, crop_bgr=crop,
+            )
+
+        # 1) _repair_same_tile_group preserves crop_bgr and aka-5
+        c_aka, c_norm, c_bad = _crop(11), _crop(22), _crop(33)
+        repaired_pon = rm._repair_same_tile_group(
+            [_mt("0p", crop=c_aka), _mt("5p", crop=c_norm), _mt("8p", 0.60, crop=c_bad)],
+            "5p",
+        )
+        self.assertEqual([t.code for t in repaired_pon], ["0p", "5p", "5p"])
+        self.assertTrue(np.array_equal(repaired_pon[0].crop_bgr, c_aka))
+        self.assertTrue(np.array_equal(repaired_pon[1].crop_bgr, c_norm))
+        self.assertTrue(np.array_equal(repaired_pon[2].crop_bgr, c_bad))
+
+        # 2) Chi middle-tile repair in _classify_meld_window preserves crop_bgr
+        c_3m, c_mid, c_5m = _crop(41), _crop(52), _crop(63)
+        chi_grp = rm._classify_meld_window(
+            [
+                {"kind": "sideways", "tiles_classified": [_mt("3m", 0.96, called=True, crop=c_3m)]},
+                {"kind": "upright", "tiles_classified": [_mt("9s", 0.60, crop=c_mid)]},
+                {"kind": "upright", "tiles_classified": [_mt("5m", 0.95, crop=c_5m)]},
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(chi_grp)
+        assert chi_grp is not None
+        self.assertEqual((chi_grp.meld_type, chi_grp.mpsz), ("chi", "345m"))
+        self.assertEqual(chi_grp.tiles[1].code, "4m")
+        self.assertTrue(np.array_equal(chi_grp.tiles[0].crop_bgr, c_3m))
+        self.assertTrue(np.array_equal(chi_grp.tiles[1].crop_bgr, c_mid))
+        self.assertTrue(np.array_equal(chi_grp.tiles[2].crop_bgr, c_5m))
+
+        # 3) Face-down ankan tiles keep crop_bgr=None and are skipped by save_tile_crops_dataset
+        c_an1, c_an2 = _crop(71), _crop(82)
+        ankan_grp = rm._classify_meld_window(
+            [
+                {"kind": "back", "tiles_classified": [_mt("5z", 0.0, face_down=True, crop=None)]},
+                {"kind": "upright", "tiles_classified": [_mt("2p", 0.95, crop=c_an1)]},
+                {"kind": "upright", "tiles_classified": [_mt("2p", 0.95, crop=c_an2)]},
+                {"kind": "back", "tiles_classified": [_mt("5z", 0.0, face_down=True, crop=None)]},
+            ],
+            allow_open_fallback=True,
+        )
+        self.assertIsNotNone(ankan_grp)
+        assert ankan_grp is not None
+        self.assertEqual((ankan_grp.meld_type, ankan_grp.mpsz), ("ankan", "2222p"))
+        self.assertIsNone(ankan_grp.tiles[0].crop_bgr)
+        self.assertIsNone(ankan_grp.tiles[3].crop_bgr)
+        self.assertTrue(np.array_equal(ankan_grp.tiles[1].crop_bgr, c_an1))
+        self.assertTrue(np.array_equal(ankan_grp.tiles[2].crop_bgr, c_an2))
+
+        synth_ankan_res = rm.HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=(0, 0, 800, 600),
+            rivers={},
+            melds={
+                "right": rm.PlayerMeldsResult(
+                    seat="right",
+                    seat_cn=rm.RIVER_SEAT_CN["right"],
+                    melds=[ankan_grp],
+                    mpsz_list=[ankan_grp.mpsz],
+                )
+            },
+            mahjong_detected=True,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            saved_ankan = rm.save_tile_crops_dataset(synth_ankan_res, dataset_dir=tmp_path, source_tag="ankan")
+            self.assertEqual(len(saved_ankan), 2)
+            self.assertEqual(sorted(p.parent.name for p in saved_ankan), ["2p", "2p"])
+
+        # 4) Non-mahjong frame (mahjong_detected=False) saves 0 files and creates no class subfolders
+        blank_img = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        res_blank = rm.analyze_mahjong_image(blank_img, classifier=self.clf, collect_tile_crops=True)
+        self.assertFalse(res_blank.mahjong_detected)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            saved_blank = rm.save_tile_crops_dataset(res_blank, dataset_dir=tmp_path, source_tag="blank")
+            self.assertEqual(saved_blank, [])
+            self.assertEqual(list(tmp_path.rglob("*")), [])
+
+        # 5) _sanitize_tile_source_tag handles empty, ASCII, Chinese/special, and long inputs
+        self.assertEqual(rm._sanitize_tile_source_tag(""), "frame")
+        self.assertEqual(rm._sanitize_tile_source_tag("   "), "frame")
+        self.assertEqual(rm._sanitize_tile_source_tag("screen_01-ok"), "screen_01-ok")
+        cn_tag = rm._sanitize_tile_source_tag("测试图 12/副露")
+        self.assertRegex(cn_tag, r"^[A-Za-z0-9_-]+_[0-9a-f]{8}$")
+        long_tag = rm._sanitize_tile_source_tag("a" * 40)
+        self.assertRegex(long_tag, r"^a{24}_[0-9a-f]{8}$")
+
+    def test_tile_crop_cli_flags_append_chinese_path_and_timing(self) -> None:
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
+
+        # 1) Chinese --tile-dataset-dir + repeated runs append without overwriting (53 -> 106)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cn_dir = Path(tmpdir) / "雀魂切图_中文目录"
+            for run_idx in (1, 2):
+                proc = subprocess.run(
+                    [
+                        sys.executable, script,
+                        "--image", str(chipeng_path),
+                        "--save-tiles", "--tile-dataset-dir", str(cn_dir),
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("牌面切片已保存 (共 53 张) 至:", proc.stdout)
+                self.assertEqual(len(list(cn_dir.rglob("*.png"))), 53 * run_idx)
+            # Every PNG remains readable after repeated appends
+            for p in cn_dir.rglob("*.png"):
+                img = _read_bgr(p)
+                self.assertEqual(img.ndim, 3)
+
+        # 2) Region flag combinations: --no-hand, --no-rivers, --no-melds, and --save
+        region_cases = [
+            (["--no-rivers", "--no-melds"], 14),
+            (["--no-hand", "--no-melds"], 30),
+            (["--no-hand", "--no-rivers"], 9),
+        ]
+        for extra_flags, exp_count in region_cases:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tile_dir = Path(tmpdir) / "tiles"
+                proc = subprocess.run(
+                    [
+                        sys.executable, script,
+                        "--image", str(chipeng_path),
+                        "--save-tiles", "--tile-dataset-dir", str(tile_dir),
+                        *extra_flags,
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"{extra_flags}: {proc.stderr}")
+                self.assertIn(f"牌面切片已保存 (共 {exp_count} 张) 至:", proc.stdout)
+                self.assertEqual(len(list(tile_dir.rglob("*.png"))), exp_count)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir) / "dbg"
+            tile_dir = Path(tmpdir) / "tiles"
+            proc_both = subprocess.run(
+                [
+                    sys.executable, script,
+                    "--image", str(chipeng_path),
+                    "--save", "--debug-dir", str(dbg_dir),
+                    "--save-tiles", "--tile-dataset-dir", str(tile_dir),
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_both.returncode, 0, proc_both.stderr)
+            self.assertTrue((dbg_dir / "下家&对家副露_debug.png").exists())
+            self.assertEqual(len(list(tile_dir.rglob("*.png"))), 53)
+
+        # 3) Non-mahjong image via CLI --save-tiles creates 0 files and no class subfolders
+        with tempfile.TemporaryDirectory() as tmpdir:
+            blank_path = Path(tmpdir) / "blank.png"
+            tile_dir = Path(tmpdir) / "empty_tiles"
+            ok_enc, enc_buf = cv2.imencode(".png", np.full((720, 1280, 3), 32, dtype=np.uint8))
+            self.assertTrue(ok_enc)
+            blank_path.write_bytes(enc_buf.tobytes())
+            proc_blank = subprocess.run(
+                [
+                    sys.executable, script,
+                    "--image", str(blank_path),
+                    "--save-tiles", "--tile-dataset-dir", str(tile_dir),
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_blank.returncode, 0, proc_blank.stderr)
+            self.assertIn("牌面切片已保存 (共 0 张) 至:", proc_blank.stdout)
+            self.assertFalse(tile_dir.exists())
+
+        # 4) Verify recognition_time_ms excludes save_tile_crops_dataset disk I/O
+        clock = [200.0]
+        real_extract = rm.extract_active_stage
+        real_save_tiles = rm.save_tile_crops_dataset
+        real_save_debug = rm.save_debug_visualization
+        base_clf = self.clf
+
+        def _fast_clf_init(clf_self: rm.RiichiTileClassifier) -> None:
+            clock[0] += 5.0
+            clf_self.__dict__.update(base_clf.__dict__)
+
+        def _timed_extract(client_bgr: np.ndarray):
+            clock[0] += 0.0315  # 31.5 ms pure recognition
+            return real_extract(client_bgr)
+
+        def _slow_save_tiles(*args, **kwargs):
+            clock[0] += 4.0
+            return real_save_tiles(*args, **kwargs)
+
+        def _slow_save_debug(*args, **kwargs):
+            clock[0] += 3.0
+            return real_save_debug(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir) / "dbg"
+            tile_dir = Path(tmpdir) / "tiles"
+            buf = io.StringIO()
+            t0 = clock[0]
+            with (
+                mock.patch.object(rm.time, "perf_counter", side_effect=lambda: clock[0]),
+                mock.patch.object(rm.RiichiTileClassifier, "__init__", new=_fast_clf_init),
+                mock.patch.object(rm, "extract_active_stage", side_effect=_timed_extract),
+                mock.patch.object(rm, "save_tile_crops_dataset", side_effect=_slow_save_tiles),
+                mock.patch.object(rm, "save_debug_visualization", side_effect=_slow_save_debug),
+                redirect_stdout(buf),
+            ):
+                rc = rm.main([
+                    "--image", str(chipeng_path),
+                    "--save", "--debug-dir", str(dbg_dir),
+                    "--save-tiles", "--tile-dataset-dir", str(tile_dir),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertAlmostEqual(clock[0] - t0, 12.0315, places=4)
+            self.assertIn("识别耗时: 31.5 ms", buf.getvalue())
+            self.assertIn("牌面切片已保存 (共 53 张)", buf.getvalue())
+            self.assertEqual(len(list(tile_dir.rglob("*.png"))), 53)
+
+    def test_watch_loop_save_tiles_dedup_and_reset(self) -> None:
+        blank_desktop = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        # Sequence: valid A (53) -> identical A (skip) -> changed B (52) -> non-game (reset) -> valid A again (53)
+        seq_frames = [
+            self.chipeng_stage.copy(),
+            self.chipeng_stage.copy(),
+            self.chipeng_13_stage.copy(),
+            blank_desktop.copy(),
+            self.chipeng_stage.copy(),
+        ]
+        idx_box = [0]
+        clock = [500.0]
+        real_extract = rm.extract_active_stage
+        real_save_tiles = rm.save_tile_crops_dataset
+        recog_durations = iter([0.0211, 0.0222, 0.0233, 0.0111, 0.0244])
+
+        def _cap_seq(*args, **kwargs):
+            clock[0] += 1.0
+            frame = seq_frames[idx_box[0]]
+            idx_box[0] += 1
+            return frame
+
+        def _timed_extract(client_bgr: np.ndarray):
+            clock[0] += next(recog_durations)
+            return real_extract(client_bgr)
+
+        def _slow_save_tiles(*args, **kwargs):
+            clock[0] += 3.0
+            return real_save_tiles(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tile_dir = Path(tmpdir) / "watch_tiles"
+            buf = io.StringIO()
+            rend = rm.InPlaceTerminalRenderer(stream=buf, columns=140, lines=50)
+            with (
+                mock.patch.object(rm.time, "perf_counter", side_effect=lambda: clock[0]),
+                mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+                mock.patch.object(rm, "capture_window_client_bgr", side_effect=_cap_seq),
+                mock.patch.object(rm, "extract_active_stage", side_effect=_timed_extract),
+                mock.patch.object(rm, "save_tile_crops_dataset", side_effect=_slow_save_tiles) as m_save_tiles,
+                mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(800.0, 0.05)),
+            ):
+                rc = rm.run_watch_loop(
+                    from_screen=False,
+                    interval=0.5,
+                    save_tiles=True,
+                    tile_dataset_dir=tile_dir,
+                    classifier=self.clf,
+                    renderer=rend,
+                    sleep_fn=lambda _: None,
+                    max_iterations=len(seq_frames),
+                )
+            self.assertEqual(rc, 0)
+            # Called on frame 0 (53), frame 2 (52), and frame 4 (53) after non-game reset; skipped on frame 1 & frame 3
+            self.assertEqual(m_save_tiles.call_count, 3)
+            self.assertEqual(len(list(tile_dir.rglob("*.png"))), 53 + 52 + 53)
+
+            frames = buf.getvalue().split("\x1b[J")
+            self.assertEqual(len(frames), len(seq_frames) + 1)
+            self.assertIn("识别耗时: 21.1 ms", frames[0])
+            self.assertIn("牌面切片本次保存 53 张（累计 53 张）", frames[0])
+            self.assertIn("识别耗时: 22.2 ms", frames[1])
+            self.assertIn("牌面切片无变化（累计已保存 53 张）", frames[1])
+            self.assertIn("识别耗时: 23.3 ms", frames[2])
+            self.assertIn("牌面切片本次保存 52 张（累计 105 张）", frames[2])
+            self.assertIn("识别耗时: 11.1 ms", frames[3])
+            self.assertNotIn("牌面切片", frames[3])
+            self.assertIn("识别耗时: 24.4 ms", frames[4])
+            self.assertIn("牌面切片本次保存 53 张（累计 158 张）", frames[4])
+
+        # save_tiles=False writes nothing into tile_dataset_dir
+        with tempfile.TemporaryDirectory() as tmpdir:
+            no_save_dir = Path(tmpdir) / "no_tiles"
+            buf_off = io.StringIO()
+            rend_off = rm.InPlaceTerminalRenderer(stream=buf_off, columns=140, lines=50)
+            with (
+                mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+                mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()),
+                mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(900.0, 0.05)),
+            ):
+                rc_off = rm.run_watch_loop(
+                    from_screen=False,
+                    interval=0.5,
+                    save_tiles=False,
+                    tile_dataset_dir=no_save_dir,
+                    classifier=self.clf,
+                    renderer=rend_off,
+                    sleep_fn=lambda _: None,
+                    max_iterations=1,
+                )
+            self.assertEqual(rc_off, 0)
+            self.assertFalse(no_save_dir.exists())
 
 
 if __name__ == "__main__":

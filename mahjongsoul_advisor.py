@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from functools import lru_cache
+import hashlib
 import math
 import os
 import re
@@ -95,6 +96,8 @@ RIVER_SEAT_CN: Dict[str, str] = {
 
 DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES: int = 5
 DEFAULT_GLARE_DEBOUNCE_DELAY_SEC: float = 0.12
+DEFAULT_VISION_TRAINING_DIR: Path = Path(__file__).resolve().parent / "vision_training"
+DEFAULT_TILE_DATASET_DIR: Path = DEFAULT_VISION_TRAINING_DIR / "data_set"
 
 
 @dataclass
@@ -123,6 +126,7 @@ class DetectedTile:
     confidence: float             # 分类置信度 (0~1)
     bbox_stage: Tuple[int, int, int, int]  # 在 16:9 游戏舞台中的 (x1, y1, x2, y2)
     is_drawn_tile: bool = False   # 是否为右侧独立自摸牌（与主手牌存在明显间距）
+    crop_bgr: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -137,6 +141,7 @@ class DiscardTile:
     index_in_row: int
     is_riichi: bool = False
     is_tsumogiri: bool = False
+    crop_bgr: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -169,6 +174,7 @@ class MeldTile:
     is_called: bool = False
     is_kakan_added: bool = False
     is_face_down: bool = False
+    crop_bgr: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -3406,6 +3412,7 @@ def _repair_same_tile_group(tiles: Sequence[MeldTile], target_norm: str) -> List
                 MeldTile(
                     target_norm, t.confidence, t.bbox_stage, t.quad_stage,
                     is_called=t.is_called, is_kakan_added=t.is_kakan_added, is_face_down=t.is_face_down,
+                    crop_bgr=t.crop_bgr,
                 )
             )
     return repaired
@@ -3484,6 +3491,7 @@ def _classify_meld_window(
                             fixed[i_other] = MeldTile(
                                 mid_code, to.confidence, to.bbox_stage, to.quad_stage,
                                 is_called=to.is_called, is_kakan_added=to.is_kakan_added, is_face_down=to.is_face_down,
+                                crop_bgr=to.crop_bgr,
                             )
                             fixed_mpsz = format_mpsz([t.code for t in fixed], use_zero_for_aka=True, sort_tiles=True)
                             return MeldGroup("chi", MELD_TYPE_CN["chi"], fixed, fixed_mpsz, called_tile=fixed[called_idx].code)
@@ -5638,6 +5646,7 @@ def analyze_mahjong_image(
     prelocated_compass_quad: Optional[np.ndarray] = None,
     prelocated_compass_checked: bool = False,
     compute_advice: bool = True,
+    collect_tile_crops: bool = False,
 ) -> HandRecognitionResult:
     """输入窗口或屏幕缓冲区图像 (BGR)，输出下部手牌、四家牌河与四家副露完整识别结果"""
     if classifier is None:
@@ -5733,6 +5742,11 @@ def analyze_mahjong_image(
                         index_in_row=item["index_in_row"],
                         is_riichi=item["is_riichi"],
                         is_tsumogiri=is_tsumo,
+                        crop_bgr=(
+                            item["crop_bgr"].copy()
+                            if (collect_tile_crops and item.get("crop_bgr") is not None)
+                            else None
+                        ),
                     )
                 )
             seat_codes = [t.code for t in discard_tiles]
@@ -5759,6 +5773,7 @@ def analyze_mahjong_image(
                     confidence=conf,
                     bbox_stage=bbox,
                     is_drawn_tile=is_drawn,
+                    crop_bgr=(crop.copy() if collect_tile_crops else None),
                 )
             )
         if not has_compass and sum(1 for t in detected_tiles if t.code == "5z") > 4:
@@ -5795,6 +5810,15 @@ def analyze_mahjong_image(
                             is_called=bool(t_info["is_called"]),
                             is_kakan_added=bool(t_info["is_kakan_added"]),
                             is_face_down=bool(t_info["is_face_down"]),
+                            crop_bgr=(
+                                t_info["crop_bgr"].copy()
+                                if (
+                                    collect_tile_crops
+                                    and not t_info["is_face_down"]
+                                    and t_info["crop_bgr"] is not None
+                                )
+                                else None
+                            ),
                         )
                     )
                 slot["tiles_classified"] = classified_tiles
@@ -5850,6 +5874,7 @@ def capture_and_analyze_screen(
     glare_max_retries: int = DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
     glare_retry_delay: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
     compute_advice: bool = True,
+    collect_tile_crops: bool = False,
 ) -> Tuple[np.ndarray, HandRecognitionResult]:
     """
     直接从系统屏幕缓冲区截屏并识别画面中的雀魂麻将对局（若屏幕无雀魂窗口则返回 mahjong_detected=False）。
@@ -5876,6 +5901,7 @@ def capture_and_analyze_screen(
         prelocated_compass_quad=preloc.compass_quad,
         prelocated_compass_checked=preloc.compass_checked,
         compute_advice=compute_advice,
+        collect_tile_crops=collect_tile_crops,
     )
     return screen_bgr, result
 
@@ -6324,6 +6350,126 @@ def _save_debug_artifacts(
     return vis_out
 
 
+def _sanitize_tile_source_tag(source_tag: str) -> str:
+    """将来源标签清洗为纯 ASCII 安全文件名片段，含非 ASCII 或被裁剪字符时附加 8 位 SHA1 摘要。"""
+    raw = str(source_tag or "").strip()
+    if not raw:
+        return "frame"
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", raw)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    truncated = len(cleaned) > 24
+    ascii_part = cleaned[:24].rstrip("_")
+    if not truncated and ascii_part == raw:
+        return ascii_part
+    digest = hashlib.sha1(source_tag.encode("utf-8")).hexdigest()[:8]
+    prefix = ascii_part if ascii_part else "src"
+    return f"{prefix}_{digest}"
+
+
+def _tile_dataset_state_signature(result: HandRecognitionResult) -> Tuple:
+    """生成用于 watch 模式去重的当前牌桌可见牌状态签名。"""
+    return (
+        tuple((t.code, bool(t.is_drawn_tile)) for t in result.tiles),
+        tuple(
+            (seat, tuple(t.code for t in result.rivers[seat].tiles))
+            for seat in RIVER_SEAT_ORDER
+            if seat in result.rivers
+        ),
+        tuple(
+            (seat, tuple((g.meld_type, g.mpsz) for g in result.melds[seat].melds))
+            for seat in RIVER_SEAT_ORDER
+            if seat in result.melds
+        ),
+    )
+
+
+def save_tile_crops_dataset(
+    result: HandRecognitionResult,
+    dataset_dir: Path = DEFAULT_TILE_DATASET_DIR,
+    *,
+    source_tag: str = "frame",
+    client_bgr: Optional[np.ndarray] = None,
+) -> List[Path]:
+    """将手牌、四家牌河与四家副露可见牌面按日麻 MPSZ 标签分目录保存为 PNG 训练切片。"""
+    if not result.mahjong_detected:
+        return []
+
+    candidates: List[Tuple[str, Optional[np.ndarray], str]] = []
+
+    for idx, t in enumerate(result.tiles):
+        crop = t.crop_bgr
+        if crop is None and client_bgr is not None:
+            ch, cw = client_bgr.shape[:2]
+            sx1, sy1, _, _ = result.stage_rect
+            bx1, by1, bx2, by2 = t.bbox_stage
+            gx1 = max(0, min(cw, int(sx1 + bx1)))
+            gy1 = max(0, min(ch, int(sy1 + by1)))
+            gx2 = max(0, min(cw, int(sx1 + bx2)))
+            gy2 = max(0, min(ch, int(sy1 + by2)))
+            if gx2 > gx1 and gy2 > gy1:
+                crop = client_bgr[gy1:gy2, gx1:gx2]
+        region_tag = f"hand_drawn_{idx:02d}" if t.is_drawn_tile else f"hand_{idx:02d}"
+        candidates.append((t.code, crop, region_tag))
+
+    for seat in RIVER_SEAT_ORDER:
+        if seat not in result.rivers:
+            continue
+        for t in result.rivers[seat].tiles:
+            region_tag = f"river_{seat}_r{t.row}_{t.index_in_row:02d}" + ("_riichi" if t.is_riichi else "")
+            candidates.append((t.code, t.crop_bgr, region_tag))
+
+    for seat in RIVER_SEAT_ORDER:
+        if seat not in result.melds:
+            continue
+        for g_idx, grp in enumerate(result.melds[seat].melds):
+            for t_idx, t in enumerate(grp.tiles):
+                if t.is_face_down:
+                    continue
+                suffix = "_kakan" if t.is_kakan_added else ("_called" if t.is_called else "")
+                region_tag = f"meld_{seat}_g{g_idx:02d}_{grp.meld_type}_{t_idx:02d}{suffix}"
+                candidates.append((t.code, t.crop_bgr, region_tag))
+
+    dataset_root = Path(dataset_dir)
+    safe_tag = _sanitize_tile_source_tag(source_tag)
+    now_ts = time.time()
+    ts_ms = time.strftime("%Y%m%d_%H%M%S", time.localtime(now_ts)) + f"_{int((now_ts % 1.0) * 1000):03d}"
+
+    saved_paths: List[Path] = []
+    seq = 0
+    for code, crop, region_tag in candidates:
+        if code not in TILE_CN_NAMES:
+            continue
+        if (
+            crop is None
+            or not isinstance(crop, np.ndarray)
+            or crop.size == 0
+            or crop.ndim < 2
+            or crop.shape[0] < 2
+            or crop.shape[1] < 2
+        ):
+            continue
+        label_dir = dataset_root / code
+        label_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{safe_tag}_{ts_ms}_{seq:04d}_{region_tag}"
+        out_path = label_dir / f"{stem}.png"
+        if out_path.exists():
+            dup_idx = 1
+            while True:
+                cand_path = label_dir / f"{stem}_{dup_idx}.png"
+                if not cand_path.exists():
+                    out_path = cand_path
+                    break
+                dup_idx += 1
+        ok, encoded = cv2.imencode(".png", crop)
+        if not ok:
+            raise RuntimeError(f"无法将牌面切片编码为 PNG: {out_path}")
+        out_path.write_bytes(encoded.tobytes())
+        saved_paths.append(out_path)
+        seq += 1
+
+    return saved_paths
+
+
 # ============================================================================
 # [计划删除 / Deprecated]
 # 因为已经有了前置截屏高光防抖，这部分 watch 模式下的 3 帧多数投票防抖代码计划删除。
@@ -6415,6 +6561,8 @@ def run_watch_loop(
     show_cn: bool = False,
     save: bool = False,
     debug_dir: Path = Path("debug_output"),
+    save_tiles: bool = False,
+    tile_dataset_dir: Path = DEFAULT_TILE_DATASET_DIR,
     classifier: Optional[RiichiTileClassifier] = None,
     renderer: Optional[InPlaceTerminalRenderer] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
@@ -6435,9 +6583,12 @@ def run_watch_loop(
     rend = renderer if renderer is not None else InPlaceTerminalRenderer()
     sleeper = sleep_fn if sleep_fn is not None else time.sleep
     debug_path = Path(debug_dir)
+    tile_dataset_path = Path(tile_dataset_dir)
     # [计划删除] 因为已经有了前置防抖，3 帧多数投票防抖默认关闭，仅在附带 --watch-meld-debounce 参数时启用
     meld_stabilizer = _WatchMeldStabilizer(window_size=3) if (recognize_melds and watch_meld_debounce) else None
     last_valid_advice: Optional[DiscardAdviceResult] = None
+    last_saved_tile_sig: Optional[Tuple] = None
+    total_saved_tiles: int = 0
 
     count = 0
     try:
@@ -6478,6 +6629,7 @@ def run_watch_loop(
                     prelocated_compass_quad=preloc.compass_quad,
                     prelocated_compass_checked=preloc.compass_checked,
                     compute_advice=show_advice,
+                    collect_tile_crops=save_tiles,
                 )
                 # [计划删除] 仅在显式启用 --watch-meld-debounce 时执行 3 帧多数投票防抖
                 if meld_stabilizer is not None:
@@ -6503,6 +6655,29 @@ def run_watch_loop(
                         client_bgr, result, debug_path, from_screen=from_screen
                     )
                     frame_text += f"\n调试标注图已保存至: {vis_out.resolve()}"
+                if save_tiles:
+                    if not result.mahjong_detected:
+                        last_saved_tile_sig = None
+                    else:
+                        sig = _tile_dataset_state_signature(result)
+                        if sig != last_saved_tile_sig:
+                            saved_tile_paths = save_tile_crops_dataset(
+                                result,
+                                tile_dataset_path,
+                                source_tag=("screen" if from_screen else "window"),
+                                client_bgr=client_bgr,
+                            )
+                            last_saved_tile_sig = sig
+                            total_saved_tiles += len(saved_tile_paths)
+                            frame_text += (
+                                f"\n牌面切片本次保存 {len(saved_tile_paths)} 张"
+                                f"（累计 {total_saved_tiles} 张）至: {tile_dataset_path.resolve()}"
+                            )
+                        else:
+                            frame_text += (
+                                f"\n牌面切片无变化（累计已保存 {total_saved_tiles} 张）: "
+                                f"{tile_dataset_path.resolve()}"
+                            )
 
             now_ts = time.time()
             tenths = min(9, int((now_ts % 1.0) * 10))
@@ -6539,6 +6714,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--monitor", type=int, default=None, help="配合 --screen 使用：显示器编号（默认为主屏；0=全虚拟桌面；1,2,...=指定显示器）")
     parser.add_argument("--debug-dir", default="debug_output", help="保存截图与识别标注图的目录（默认：debug_output）")
     parser.add_argument("--save", action="store_true", help="保存截图与调试标注图（默认仅在内存中处理，不保存截图）")
+    parser.add_argument(
+        "--save-tiles",
+        action="store_true",
+        help="启用牌面截图保存：将手牌、四家牌河与四家副露可见牌面按日麻 MPSZ 标记分类保存到视觉识别训练数据集目录",
+    )
+    parser.add_argument(
+        "--tile-dataset-dir",
+        default=str(DEFAULT_TILE_DATASET_DIR),
+        help="配合 --save-tiles 使用：牌面训练切片输出根目录（默认：vision_training/data_set）",
+    )
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
     parser.add_argument("--no-melds", action="store_true", help="跳过四家副露识别")
@@ -6613,6 +6798,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     avoid_glare = not args.no_glare_debounce
     debug_dir = Path(args.debug_dir)
+    tile_dataset_dir = Path(args.tile_dataset_dir)
     if args.watch:
         return run_watch_loop(
             from_screen=args.screen,
@@ -6625,6 +6811,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             show_cn=args.show_cn,
             save=args.save,
             debug_dir=debug_dir,
+            save_tiles=args.save_tiles,
+            tile_dataset_dir=tile_dataset_dir,
             avoid_glare=avoid_glare,
             glare_max_retries=args.glare_retries,
             glare_retry_delay=args.glare_delay,
@@ -6675,6 +6863,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prelocated_compass_quad=preloc.compass_quad,
         prelocated_compass_checked=preloc.compass_checked,
         compute_advice=not args.no_advice,
+        collect_tile_crops=args.save_tiles,
     )
     print_recognition_report(
         result,
@@ -6690,6 +6879,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             client_bgr, result, debug_dir, from_screen=from_screen, img_path=img_path
         )
         print(f"调试标注图已保存至: {vis_out.resolve()}")
+
+    if args.save_tiles:
+        source_tag = img_path.stem if img_path is not None else ("screen" if from_screen else "window")
+        saved_tiles = save_tile_crops_dataset(
+            result,
+            tile_dataset_dir,
+            source_tag=source_tag,
+            client_bgr=client_bgr,
+        )
+        print(f"牌面切片已保存 (共 {len(saved_tiles)} 张) 至: {tile_dataset_dir.resolve()}")
 
     if from_screen and not result.mahjong_detected:
         return 3

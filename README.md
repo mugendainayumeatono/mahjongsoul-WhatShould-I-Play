@@ -82,6 +82,14 @@ pip install -r requirements.txt
 .venv\Scripts\python.exe mahjongsoul_advisor.py --window "雀魂麻将" --cn
 ```
 
+### 5. 导出牌面训练切片至 `vision_training/data_set/`
+
+```powershell
+.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --save-tiles
+```
+
+可将手牌、四家牌河与四家副露的可见正立 BGR 切片按 37 种 MPSZ 标签分类保存至 `vision_training/data_set/`（亦可配合 `--watch` 与 `--tile-dataset-dir` 使用，详见 [vision_training/README.md](vision_training/README.md)）。
+
 ---
 
 ## 命令行参数一览
@@ -102,6 +110,8 @@ pip install -r requirements.txt
 | `--no-melds` | 关闭 | 跳过四家副露识别 |
 | `--save` | 关闭 | 保存实时原图与检测框标注图（`*_debug.png`） |
 | `--debug-dir <目录>` | `debug_output` | 调试图像保存目录 |
+| `--save-tiles` | 关闭 | 将手牌、四家牌河与四家副露可见牌面按 MPSZ 分类导出为正立 BGR PNG 切片 |
+| `--tile-dataset-dir <目录>` | `vision_training/data_set` | 配合 `--save-tiles` 使用，牌面训练切片输出根目录 |
 | `--no-glare-debounce` | 关闭 | 关闭截屏高光遮挡检测与自动重截防抖（默认开启） |
 | `--glare-retries <次数>` | `5` | 检测到高光遮挡时的最大重截次数 |
 | `--glare-delay <秒>` | `0.12` | 高光防抖相邻两次重截的等待间隔 |
@@ -153,6 +163,9 @@ mahjongsoul-WhatShould-I-Play/
 ├── test_mahjongsoul_advisor.py   # 单元与回归测试套件（unittest，覆盖 CV、WGC、牌理等价性、性能与 CLI）
 ├── run_integration_tests.py      # 批量截图端到端 CLI 集成测试脚本（输出标注图与文本报告到 debug_output/）
 ├── test_data/                    # 基准实机截图（*.png）与对应 15 行基准真值文件（*_result.txt）
+├── vision_training/              # 视觉识别训练工作区（面向后续轻量级 CNN 牌面分类器）
+│   ├── README.md                 # 训练目录结构、切片命名规范与导出使用说明
+│   └── data_set/                 # 按 37 种 MPSZ 标签分目录存放的牌面训练切片根目录
 ├── pyproject.toml                # 项目元数据与依赖定义
 ├── requirements.txt              # pip 依赖清单
 ├── uv.lock                       # uv 依赖锁文件
