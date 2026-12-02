@@ -259,7 +259,7 @@ def analyze_folder_duplicates(
     *,
     executor: Optional[ThreadPoolExecutor] = None,
 ) -> FolderDedupPlan:
-    """在单个目录内部（不跨目录）执行按高分辨率优先的精确贪心去重规划。"""
+    """在单个目录内部（不跨目录）按文件名顺序执行精确贪心去重规划（不偏向高分辨率，兼顾清晰与模糊/低分辨率样本）。"""
     thresh = parse_similarity_threshold(threshold)
     folder_path = Path(folder)
     image_paths = sorted(
@@ -303,8 +303,8 @@ def analyze_folder_duplicates(
             unreadable_files=unreadable,
         )
 
-    # 优先保留分辨率更高的样本作为锚点，其次按文件名确定性排序
-    readable.sort(key=lambda f: (-f.area, f.path.name))
+    # 按文件名确定性排序（不偏向高分辨率，兼顾清晰与模糊/低分辨率训练样本）
+    readable.sort(key=lambda f: f.path.name)
     n = len(readable)
 
     pix_all = np.stack([f.pix for f in readable], axis=0)

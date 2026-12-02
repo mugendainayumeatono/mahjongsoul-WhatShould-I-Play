@@ -135,7 +135,7 @@ class TestDatasetDeduplicator(unittest.TestCase):
             pair_sim = dd.compute_image_similarity(a, b)
             self.assertLess(pair_sim, 960.0)
 
-    def test_threshold_extremes_and_resolution_priority(self) -> None:
+    def test_threshold_extremes_and_filename_order(self) -> None:
         base = _make_textured_tile(72, 48, seed=19)
         slightly_modified = base.copy()
         slightly_modified[10:22, 10:22] = (0, 0, 255)
@@ -174,20 +174,31 @@ class TestDatasetDeduplicator(unittest.TestCase):
             self.assertEqual(len(plan_0.kept_files), 1)
             self.assertEqual(len(plan_0.duplicate_candidates), 4)
 
-        # 3) High-res (72x96) vs low-res (36x48) near-identical pair keeps high-res anchor
+        # 3) Pure filename order (no high-res bias): low-res vs high-res keeps whichever sorts first by filename
+        hi = _make_textured_tile(96, 72, seed=55)
+        lo = cv2.resize(hi, (36, 48), interpolation=cv2.INTER_AREA)
+
         with tempfile.TemporaryDirectory() as tmpdir:
             folder = Path(tmpdir)
-            hi = _make_textured_tile(96, 72, seed=55)
-            lo = cv2.resize(hi, (36, 48), interpolation=cv2.INTER_AREA)
-            # Name low-res alphabetically earlier to verify (-area, name) priority
             p_lo = _write_png(folder / "aaa_low.png", lo)
             p_hi = _write_png(folder / "zzz_high.png", hi)
 
             plan_res = dd.analyze_folder_duplicates(folder, threshold=960.0)
-            self.assertEqual(plan_res.kept_files, [p_hi])
+            self.assertEqual(plan_res.kept_files, [p_lo])
             self.assertEqual(len(plan_res.duplicate_candidates), 1)
-            self.assertEqual(plan_res.duplicate_candidates[0].path, p_lo)
-            self.assertEqual(plan_res.duplicate_candidates[0].kept_match, p_hi)
+            self.assertEqual(plan_res.duplicate_candidates[0].path, p_hi)
+            self.assertEqual(plan_res.duplicate_candidates[0].kept_match, p_lo)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            p_hi = _write_png(folder / "aaa_high.png", hi)
+            p_lo = _write_png(folder / "zzz_low.png", lo)
+
+            plan_rev = dd.analyze_folder_duplicates(folder, threshold=960.0)
+            self.assertEqual(plan_rev.kept_files, [p_hi])
+            self.assertEqual(len(plan_rev.duplicate_candidates), 1)
+            self.assertEqual(plan_rev.duplicate_candidates[0].path, p_lo)
+            self.assertEqual(plan_rev.duplicate_candidates[0].kept_match, p_hi)
 
         # 4) Corrupt/unreadable PNG goes to unreadable_files and is NEVER marked for deletion
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -422,7 +433,7 @@ class TestDatasetDeduplicator(unittest.TestCase):
                 im = _read_bgr(p)
                 h, w = im.shape[:2]
                 decoded_entries.append((w * h, p.name, p, im))
-            decoded_entries.sort(key=lambda item: (-item[0], item[1]))
+            decoded_entries.sort(key=lambda item: item[1])
 
             for thr in (0.0, 700.0, 900.0, 960.0, 995.0, 1000.0):
                 plan = dd.analyze_folder_duplicates(folder, threshold=thr)
