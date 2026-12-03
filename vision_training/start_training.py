@@ -108,6 +108,7 @@ def build_training_bundle(
     repo_root: Path,
     data_dir: Path,
     build_dir: Path,
+    dataset_images: Optional[List[Tuple[Path, str]]] = None,
 ) -> Tuple[Path, int, int]:
     """Package code, dataset images, and sample screenshot into mahjong_cnn_bundle.zip."""
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -128,7 +129,7 @@ def build_training_bundle(
             raise FileNotFoundError(f"Missing required training pipeline file: {src_path}")
         code_files.append((src_path, f"vision_training/{rel_name}"))
 
-    dataset_images = collect_dataset_images(data_dir)
+    resolved_images = dataset_images if dataset_images is not None else collect_dataset_images(data_dir)
     sample_src = repo_root / "test_data" / "测试图_12.png"
 
     total_files = 0
@@ -137,7 +138,7 @@ def build_training_bundle(
             zf.write(src_path, arcname=arcname)
             total_files += 1
 
-        for img_path, arcname in dataset_images:
+        for img_path, arcname in resolved_images:
             zf.write(img_path, arcname=arcname)
             total_files += 1
 
@@ -145,7 +146,7 @@ def build_training_bundle(
             zf.write(sample_src, arcname="sample_screenshots/sample_game.png")
             total_files += 1
 
-    return bundle_path, total_files, len(dataset_images)
+    return bundle_path, total_files, len(resolved_images)
 
 
 def patch_colab_notebook(
@@ -339,12 +340,146 @@ def _token_from_credential_file(path: Path, timeout: float = 30.0) -> Optional[s
     return direct_token or None
 
 
+def _candidate_adc_files() -> List[Path]:
+    """Return candidate Google ADC and Colab CLI credential files in lookup order."""
+    candidates: List[Path] = []
+    gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if gac:
+        candidates.append(Path(gac).expanduser())
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
+    home = Path.home()
+    candidates.extend(
+        [
+            home / ".config" / "gcloud" / "application_default_credentials.json",
+            home / ".config" / "colab-cli" / "token.json",
+        ]
+    )
+    return candidates
+
+
+def _candidate_mcp_config_files() -> List[Path]:
+    """Return candidate Antigravity / Gemini MCP configuration files in lookup order."""
+    candidates: List[Path] = []
+    explicit = os.environ.get("COLAB_MCP_CONFIG", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    home = Path.home()
+    candidates.extend(
+        [
+            home / ".gemini" / "config" / "mcp_config.json",
+            home / ".gemini" / "antigravity-cli" / "mcp_config.json",
+            home / ".gemini" / "settings.json",
+            home / ".config" / "antigravity" / "mcp_config.json",
+        ]
+    )
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.extend(
+            [
+                Path(appdata) / "antigravity" / "mcp_config.json",
+                Path(appdata) / "gemini" / "mcp_config.json",
+            ]
+        )
+    return candidates
+
+
+def _find_colab_mcp_headers(path: Path) -> Dict[str, str]:
+    """Extract lowercase HTTP headers configured for the Colab MCP server, if present."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return {}
+
+    entries: List[Dict[str, Any]] = []
+    colab_entry = servers.get("colab")
+    if isinstance(colab_entry, dict):
+        entries.append(colab_entry)
+    for name, entry in servers.items():
+        if name == "colab" or not isinstance(entry, dict):
+            continue
+        url = str(entry.get("serverUrl") or entry.get("url") or entry.get("httpUrl") or "")
+        if "colaboratory.googleapis.com" in url:
+            entries.append(entry)
+
+    for entry in entries:
+        if entry.get("disabled") is True:
+            continue
+        raw_headers = entry.get("headers")
+        if not isinstance(raw_headers, dict):
+            continue
+        return {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw_headers.items()
+            if str(k).strip() and str(v).strip()
+        }
+    return {}
+
+
+def _quota_project_from_json_file(path: Path) -> Optional[str]:
+    """Read quota_project_id / quota_project from an ADC or token JSON file."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("quota_project_id", "quota_project", "x-goog-user-project"):
+        val = str(data.get(key) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def resolve_colab_quota_project(
+    quota_project: Optional[str] = None,
+    token_file: Optional[Path] = None,
+) -> Optional[str]:
+    """Resolve X-Goog-User-Project from CLI, env, ADC credential files, or Colab MCP config."""
+    if quota_project and quota_project.strip():
+        return quota_project.strip()
+
+    for env_name in ("COLAB_QUOTA_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_PROJECT"):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return env_val
+
+    if token_file is not None:
+        from_token = _quota_project_from_json_file(token_file)
+        if from_token:
+            return from_token
+
+    for cand in _candidate_adc_files():
+        from_adc = _quota_project_from_json_file(cand)
+        if from_adc:
+            return from_adc
+
+    for mcp_path in _candidate_mcp_config_files():
+        headers = _find_colab_mcp_headers(mcp_path)
+        proj = headers.get("x-goog-user-project", "").strip()
+        if proj:
+            return proj
+
+    return None
+
+
 def resolve_colab_access_token(
     access_token: Optional[str] = None,
     token_file: Optional[Path] = None,
     timeout: float = 30.0,
 ) -> str:
-    """Resolve an OAuth2 access token with the colaboratory scope from CLI, env, gcloud ADC, or token files."""
+    """Resolve an OAuth2 access token with the colaboratory scope from CLI, env, gcloud ADC, token files, or MCP config."""
     if access_token and access_token.strip():
         return access_token.strip()
 
@@ -376,28 +511,22 @@ def resolve_colab_access_token(
         except Exception:
             pass
 
-    candidate_files: List[Path] = []
-    gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-    if gac:
-        candidate_files.append(Path(gac))
-    appdata = os.environ.get("APPDATA", "").strip()
-    if appdata:
-        candidate_files.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
-    home = Path.home()
-    candidate_files.extend(
-        [
-            home / ".config" / "gcloud" / "application_default_credentials.json",
-            home / ".config" / "colab-cli" / "token.json",
-        ]
-    )
-    for cand in candidate_files:
+    for cand in _candidate_adc_files():
         resolved = _token_from_credential_file(cand, timeout=timeout)
         if resolved:
             return resolved
 
+    for mcp_path in _candidate_mcp_config_files():
+        headers = _find_colab_mcp_headers(mcp_path)
+        auth_header = headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            bearer_tok = auth_header[7:].strip()
+            if bearer_tok and not bearer_tok.startswith("${"):
+                return bearer_tok
+
     raise ColabApiError(
         "No Google Colab OAuth2 access token found.\n"
-        "Configure Application Default Credentials with the colaboratory scope:\n"
+        "Configure Application Default Credentials with the colaboratory scope (also used by Colab MCP):\n"
         "  gcloud services enable colaboratory.googleapis.com\n"
         "  gcloud auth application-default login \\\n"
         "    --scopes=openid,https://www.googleapis.com/auth/cloud-platform,"
@@ -1119,7 +1248,7 @@ class ColabJupyterClient:
                 return local_path
             except HTTPError as exc:
                 status, _ = _parse_http_error(exc)
-                if attempt == 0 and status in (401, 403) and self.runtime_name:
+                if attempt == 0 and status in (401, 403, 404) and self.runtime_name:
                     self.ensure_fresh_connection(force=True)
                     continue
                 if status in (403, 404, 405):
@@ -1261,8 +1390,12 @@ class ColabJupyterClient:
                     raise ColabApiError(f"Remote execution timed out after {timeout:.0f}s.")
                 try:
                     raw_msg = ws.recv_text(timeout=min(30.0, remaining))
-                except socket.timeout:
+                except (socket.timeout, TimeoutError):
                     continue
+                except (ConnectionError, ssl.SSLError, OSError) as exc:
+                    raise _WebSocketDisconnectedError(
+                        f"Kernel WebSocket connection dropped before execution completed: {exc}"
+                    ) from exc
 
                 if raw_msg is None:
                     raise _WebSocketDisconnectedError(
@@ -1327,12 +1460,14 @@ RUN_MODE = {mode!r}
 STAGE = {stage!r}
 SKIP_TESTS = {bool(skip_tests)!r}
 
+ROOT_DIR = Path("/content") if Path("/content").is_dir() else Path.cwd()
 BUNDLE_CANDIDATES = [
+    ROOT_DIR / "mahjong_cnn_bundle.zip",
     Path("/content/mahjong_cnn_bundle.zip"),
     Path.cwd() / "mahjong_cnn_bundle.zip",
 ]
-WORK_DIR = Path("/content/mahjong_cnn_work")
-OUTPUT_ZIP = Path("/content/mahjong_cnn_outputs.zip")
+WORK_DIR = ROOT_DIR / "mahjong_cnn_work"
+OUTPUT_ZIP = ROOT_DIR / "mahjong_cnn_outputs.zip"
 LOG_PATH = WORK_DIR / "train.log"
 STATUS_PATH = WORK_DIR / "train_status.json"
 
@@ -1514,6 +1649,26 @@ def print_runtime_specs(specs: List[Dict[str, Any]]) -> None:
         )
 
 
+def _create_rest_client(
+    *,
+    access_token: Optional[str] = None,
+    token_file: Optional[Path] = None,
+    quota_project: Optional[str] = None,
+    api_base_url: str = COLAB_API_BASE,
+) -> ColabRestClient:
+    """Create an authenticated ColabRestClient resolving credentials and quota project."""
+    token = resolve_colab_access_token(access_token=access_token, token_file=token_file)
+    resolved_quota_project = resolve_colab_quota_project(
+        quota_project=quota_project,
+        token_file=token_file,
+    )
+    return ColabRestClient(
+        access_token=token,
+        base_url=api_base_url,
+        quota_project=resolved_quota_project,
+    )
+
+
 def run_colab_rest_training(
     *,
     bundle_path: Path,
@@ -1535,11 +1690,11 @@ def run_colab_rest_training(
     timeout: float = 7200.0,
 ) -> int:
     """Provision/connect to a Colab runtime via REST API, train remotely, and download outputs."""
-    token = resolve_colab_access_token(access_token=access_token, token_file=token_file)
-    rest_client = ColabRestClient(
-        access_token=token,
-        base_url=api_base_url,
+    rest_client = _create_rest_client(
+        access_token=access_token,
+        token_file=token_file,
         quota_project=quota_project,
+        api_base_url=api_base_url,
     )
 
     created_by_us = False
@@ -1790,11 +1945,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.list_specs:
         try:
-            token = resolve_colab_access_token(access_token=args.access_token, token_file=token_file)
-            client = ColabRestClient(
-                access_token=token,
-                base_url=args.api_base_url,
+            client = _create_rest_client(
+                access_token=args.access_token,
+                token_file=token_file,
                 quota_project=args.quota_project,
+                api_base_url=args.api_base_url,
             )
             print_runtime_specs(client.list_runtime_specs())
             return 0
@@ -1807,10 +1962,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     build_dir = resolve_output_dir(args.build_dir, repo_root)
     output_dir = resolve_output_dir(args.output_dir, repo_root)
 
+    try:
+        dataset_images = collect_dataset_images(data_dir)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if not args.package_only and len(dataset_images) == 0:
+        print(
+            f"ERROR: No dataset images found in '{data_dir}'.\n"
+            "Training requires tile crops under '<data_dir>/<mpsz_class>/*.png' "
+            "(and optional '<data_dir>/bad/*.png').\n"
+            "Populate vision_training/data_set/ (or pass --data-dir <path>) before starting training.",
+            file=sys.stderr,
+        )
+        return 1
+
     bundle_path, total_files, image_count = build_training_bundle(
         repo_root=repo_root,
         data_dir=data_dir,
         build_dir=build_dir,
+        dataset_images=dataset_images,
     )
     notebook_path = patch_colab_notebook(
         template_path=repo_root / "vision_training" / "colab_train_cnn.ipynb",

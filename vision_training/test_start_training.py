@@ -647,6 +647,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         "GOOGLE_OAUTH_ACCESS_TOKEN": "",
                         "GOOGLE_APPLICATION_CREDENTIALS": "",
                         "APPDATA": "",
+                        "COLAB_MCP_CONFIG": "",
                     },
                     clear=False,
                 ), mock.patch("vision_training.start_training.shutil.which", return_value=None), mock.patch(
@@ -923,6 +924,251 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     self.assertEqual(rc_list, 0)
                     self.assertIn("VARIANT_GPU", out_buf.getvalue())
                     self.assertFalse((tmp / "unused_build").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_resolve_colab_quota_project_and_mcp_credentials(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_home = tmp / "home"
+                adc_path = fake_home / ".config" / "gcloud" / "application_default_credentials.json"
+                adc_path.parent.mkdir(parents=True)
+                adc_path.write_text(
+                    json.dumps(
+                        {
+                            "client_id": "cid",
+                            "client_secret": "csec",
+                            "refresh_token": "rtok",
+                            "quota_project_id": "adc-quota-proj",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                mcp_path = fake_home / ".gemini" / "config" / "mcp_config.json"
+                mcp_path.parent.mkdir(parents=True)
+                mcp_path.write_text(
+                    json.dumps(
+                        {
+                            "mcpServers": {
+                                "colab": {
+                                    "serverUrl": "https://colaboratory.googleapis.com/mcp",
+                                    "headers": {
+                                        "x-goog-user-project": "mcp-quota-proj",
+                                        "Authorization": "Bearer mcp-bearer-tok",
+                                    },
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                tok_file = tmp / "tok.json"
+                tok_file.write_text(
+                    json.dumps({"access_token": "tok-1", "quota_project_id": "tokfile-proj"}),
+                    encoding="utf-8",
+                )
+
+                clean_env = {
+                    "COLAB_QUOTA_PROJECT": "",
+                    "GOOGLE_CLOUD_QUOTA_PROJECT": "",
+                    "GOOGLE_CLOUD_PROJECT": "",
+                    "GOOGLE_APPLICATION_CREDENTIALS": "",
+                    "APPDATA": "",
+                    "COLAB_MCP_CONFIG": "",
+                    "COLAB_ACCESS_TOKEN": "",
+                    "GOOGLE_OAUTH_ACCESS_TOKEN": "",
+                }
+                with mock.patch.dict(os.environ, clean_env, clear=False), mock.patch(
+                    "vision_training.start_training.Path.home", return_value=fake_home
+                ), mock.patch("vision_training.start_training.shutil.which", return_value=None):
+                    self.assertEqual(
+                        start_training.resolve_colab_quota_project(
+                            quota_project="cli-proj", token_file=tok_file
+                        ),
+                        "cli-proj",
+                    )
+                    with mock.patch.dict(os.environ, {"COLAB_QUOTA_PROJECT": "env-proj"}, clear=False):
+                        self.assertEqual(
+                            start_training.resolve_colab_quota_project(token_file=tok_file),
+                            "env-proj",
+                        )
+                    self.assertEqual(
+                        start_training.resolve_colab_quota_project(token_file=tok_file),
+                        "tokfile-proj",
+                    )
+                    self.assertEqual(start_training.resolve_colab_quota_project(), "adc-quota-proj")
+
+                    # Without ADC file, falls back to Colab MCP config x-goog-user-project & Bearer
+                    adc_path.unlink()
+                    self.assertEqual(start_training.resolve_colab_quota_project(), "mcp-quota-proj")
+                    self.assertEqual(start_training.resolve_colab_access_token(), "mcp-bearer-tok")
+
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc = start_training.main(
+                            [
+                                "--list-specs",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    _, _, sent_hdrs = state.calls[-1]
+                    self.assertEqual(sent_hdrs.get("authorization"), "Bearer mcp-bearer-tok")
+                    self.assertEqual(sent_hdrs.get("x-goog-user-project"), "mcp-quota-proj")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_empty_dataset_rejected_before_remote_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            empty_data = tmp / "empty_data"
+            empty_data.mkdir()
+            build_dir = tmp / "build"
+
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf), mock.patch(
+                "vision_training.start_training.run_colab_rest_training"
+            ) as mock_colab:
+                rc = start_training.main(
+                    [
+                        "--data-dir",
+                        str(empty_data),
+                        "--build-dir",
+                        str(build_dir),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("No dataset images found", err_buf.getvalue())
+            mock_colab.assert_not_called()
+            self.assertFalse((build_dir / "mahjong_cnn_bundle.zip").exists())
+
+    def test_download_file_refreshes_on_404_expired_proxy_token(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-2")
+        state = _MockColabState(ws.port, initial_token="proxy-tok-1")
+        state.assembled_files["content/mahjong_cnn_outputs.zip"] = b"FRESH_OUT_ZIP"
+
+        class _Expired404Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                if parsed.path == "/v1beta/runtimes/rt-404":
+                    body = json.dumps(
+                        {
+                            "name": "runtimes/rt-404",
+                            "connectionInfo": {
+                                "url": f"http://127.0.0.1:{self.server.server_port}",
+                                "token": "proxy-tok-2",
+                                "expireTime": (
+                                    datetime.now(timezone.utc) + timedelta(hours=1)
+                                ).isoformat().replace("+00:00", "Z"),
+                            },
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if hdrs.get("x-colab-runtime-proxy-token") != "proxy-tok-2":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                raw = state.assembled_files["content/mahjong_cnn_outputs.zip"]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Expired404Handler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            rest = start_training.ColabRestClient(
+                access_token="oauth-abc",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+            )
+            runtime = {
+                "name": "runtimes/rt-404",
+                "connectionInfo": {
+                    "url": f"http://127.0.0.1:{srv.server_port}",
+                    "token": "proxy-tok-1",
+                    "expireTime": (datetime.now(timezone.utc) + timedelta(hours=1))
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                },
+            }
+            jupyter = start_training.ColabJupyterClient(rest_client=rest, runtime=runtime)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out = Path(tmpdir) / "out.zip"
+                jupyter.download_file("content/mahjong_cnn_outputs.zip", out)
+                self.assertEqual(out.read_bytes(), b"FRESH_OUT_ZIP")
+                self.assertEqual(jupyter.proxy_token, "proxy-tok-2")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_websocket_drop_triggers_poll_fallback(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        state.assembled_files["content/mahjong_cnn_work/train.log"] = b"Epoch 1/1\nDone\n"
+        state.assembled_files["content/mahjong_cnn_work/train_status.json"] = json.dumps(
+            {"done": True, "returncode": 0, "message": "ok"}
+        ).encode("utf-8")
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                bundle = tmp / "mahjong_cnn_bundle.zip"
+                with zipfile.ZipFile(bundle, "w") as zf:
+                    zf.writestr("vision_training/train_cnn.py", "print('ok')\n")
+                build_dir = tmp / "build"
+                build_dir.mkdir()
+                out_dir = tmp / "outputs"
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "execute_code",
+                    side_effect=start_training._WebSocketDisconnectedError("dropped"),
+                ):
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc = start_training.run_colab_rest_training(
+                            bundle_path=bundle,
+                            build_dir=build_dir,
+                            output_dir=out_dir,
+                            mode="smoke",
+                            stage="tile",
+                            access_token="tok-ok",
+                            api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                            timeout=10.0,
+                        )
+                self.assertEqual(rc, 0)
+                self.assertIn("Epoch 1/1", out_buf.getvalue())
+                self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
         finally:
             srv.shutdown()
             srv.server_close()

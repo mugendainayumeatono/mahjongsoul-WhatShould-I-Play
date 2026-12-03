@@ -199,7 +199,7 @@ gcloud auth application-default login \
   --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
 ```
 
-也可直接通过 `--access-token`、`--token-file <json>` 或环境变量 `COLAB_ACCESS_TOKEN` 传入 OAuth2 Token。
+也可直接通过 `--access-token`、`--token-file <json>` 或环境变量 `COLAB_ACCESS_TOKEN` 传入 OAuth2 Token；若已配置本地 ADC 或系统 Colab MCP（如 `~/.gemini/config/mcp_config.json` 中的 `x-goog-user-project` 与 ADC `quota_project_id`），`start_training.py` 会自动读取并附带 `X-Goog-User-Project` 配额项目头（亦可用 `--quota-project` 或 `COLAB_QUOTA_PROJECT` 显式覆盖）。
 
 #### 2.2 常用启动命令
 
