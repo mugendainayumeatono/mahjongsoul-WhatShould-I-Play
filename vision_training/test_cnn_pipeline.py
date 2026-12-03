@@ -446,7 +446,6 @@ class TestPackagingAndNotebook(unittest.TestCase):
             rc = start_training.main(
                 [
                     "--package-only",
-                    "--no-browser",
                     "--mode",
                     "smoke",
                     "--stage",

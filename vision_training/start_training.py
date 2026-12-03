@@ -2200,11 +2200,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Only build mahjong_cnn_bundle.zip and patched colab_train_cnn.ipynb without launching.",
     )
     parser.add_argument(
-        "--no-browser",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--variant",
         choices=("GPU", "CPU", "TPU"),
         default="GPU",
