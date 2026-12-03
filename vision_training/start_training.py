@@ -1552,7 +1552,7 @@ class ColabJupyterClient:
 def build_remote_training_script(
     mode: str,
     stage: str,
-    skip_tests: bool = False,
+    run_remote_tests: bool = False,
     drive_mount_method: str = "none",
     rclone_remote: str = DEFAULT_RCLONE_REMOTE,
     drive_data_dir: str = DEFAULT_DRIVE_DATA_DIR,
@@ -1575,7 +1575,7 @@ from pathlib import Path
 
 RUN_MODE = {mode!r}
 STAGE = {stage!r}
-SKIP_TESTS = {bool(skip_tests)!r}
+RUN_REMOTE_TESTS = {bool(run_remote_tests)!r}
 DRIVE_MOUNT_METHOD = {norm_mount!r}
 RCLONE_REMOTE = {norm_remote!r}
 DRIVE_DATA_DIR = {str(drive_data_dir).strip()!r}
@@ -1804,7 +1804,7 @@ try:
             log_fh.write(msg + "\\n")
             log_fh.flush()
 
-        _log(f"Configuration: RUN_MODE={{RUN_MODE}}, STAGE={{STAGE}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}")
+        _log(f"Configuration: RUN_MODE={{RUN_MODE}}, STAGE={{STAGE}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}, RUN_REMOTE_TESTS={{RUN_REMOTE_TESTS}}")
         if shutil.which("nvidia-smi"):
             smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=False)
             if smi.stdout:
@@ -1836,7 +1836,7 @@ try:
         if str(WORK_DIR) not in sys.path:
             sys.path.insert(0, str(WORK_DIR))
 
-        if not SKIP_TESTS:
+        if RUN_REMOTE_TESTS:
             _log("Running vision_training/test_cnn_pipeline.py...")
             rc_test = _run_and_log(
                 [sys.executable, "-u", "-m", "unittest", "-v", "vision_training/test_cnn_pipeline.py"],
@@ -1844,40 +1844,42 @@ try:
             )
             if rc_test != 0:
                 raise RuntimeError(f"test_cnn_pipeline.py failed with exit code {{rc_test}}")
+            _log("Remote tests passed; exiting without starting training.")
+            _write_status(True, 0, "tests_ok")
+        else:
+            cmd = [
+                sys.executable,
+                "-u",
+                "vision_training/train_cnn.py",
+                "--stage",
+                STAGE,
+                "--mode",
+                RUN_MODE,
+                "--data-dir",
+                "vision_training/data_set",
+                "--output-dir",
+                "vision_training/outputs",
+            ]
+            sample_screenshot = Path("sample_screenshots/sample_game.png")
+            if sample_screenshot.exists():
+                cmd.extend(["--sample-screenshot", str(sample_screenshot)])
 
-        cmd = [
-            sys.executable,
-            "-u",
-            "vision_training/train_cnn.py",
-            "--stage",
-            STAGE,
-            "--mode",
-            RUN_MODE,
-            "--data-dir",
-            "vision_training/data_set",
-            "--output-dir",
-            "vision_training/outputs",
-        ]
-        sample_screenshot = Path("sample_screenshots/sample_game.png")
-        if sample_screenshot.exists():
-            cmd.extend(["--sample-screenshot", str(sample_screenshot)])
+            _log("Running: " + " ".join(cmd))
+            rc_train = _run_and_log(cmd, log_fh)
+            if rc_train != 0:
+                raise RuntimeError(f"train_cnn.py failed with exit code {{rc_train}}")
 
-        _log("Running: " + " ".join(cmd))
-        rc_train = _run_and_log(cmd, log_fh)
-        if rc_train != 0:
-            raise RuntimeError(f"train_cnn.py failed with exit code {{rc_train}}")
-
-        output_dir = WORK_DIR / "vision_training" / "outputs"
-        if OUTPUT_ZIP.exists():
-            OUTPUT_ZIP.unlink()
-        with zipfile.ZipFile(OUTPUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            if output_dir.exists():
-                for file_path in sorted(output_dir.rglob("*")):
-                    if file_path.is_file():
-                        arcname = file_path.relative_to(output_dir.parent).as_posix()
-                        zf.write(file_path, arcname=arcname)
-        _log(f"Packaged outputs -> {{OUTPUT_ZIP}}")
-        _write_status(True, 0, "ok")
+            output_dir = WORK_DIR / "vision_training" / "outputs"
+            if OUTPUT_ZIP.exists():
+                OUTPUT_ZIP.unlink()
+            with zipfile.ZipFile(OUTPUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                if output_dir.exists():
+                    for file_path in sorted(output_dir.rglob("*")):
+                        if file_path.is_file():
+                            arcname = file_path.relative_to(output_dir.parent).as_posix()
+                            zf.write(file_path, arcname=arcname)
+            _log(f"Packaged outputs -> {{OUTPUT_ZIP}}")
+            _write_status(True, 0, "ok")
 except Exception as exc:
     tb = traceback.format_exc()
     print(tb, file=sys.stderr, flush=True)
@@ -1995,7 +1997,7 @@ def run_colab_rest_training(
     runtime_name: Optional[str] = None,
     runtime_id: Optional[str] = None,
     keep_runtime: bool = False,
-    skip_remote_tests: bool = False,
+    run_remote_tests: bool = False,
     timeout: float = 7200.0,
     drive_mount_method: str = "none",
     rclone_remote: str = DEFAULT_RCLONE_REMOTE,
@@ -2072,7 +2074,7 @@ def run_colab_rest_training(
         remote_script = build_remote_training_script(
             mode=mode,
             stage=stage,
-            skip_tests=skip_remote_tests,
+            run_remote_tests=run_remote_tests,
             drive_mount_method=norm_mount,
             rclone_remote=norm_remote,
             drive_data_dir=drive_data_dir,
@@ -2093,6 +2095,10 @@ def run_colab_rest_training(
                 log_remote_path=remote_log_path,
                 timeout=timeout,
             )
+
+        if run_remote_tests:
+            print("Remote tests passed; skipping training and output download.")
+            return 0
 
         local_outputs_zip = build_dir / "mahjong_cnn_outputs.zip"
         print(f"Downloading {remote_outputs_zip} -> {local_outputs_zip}...")
@@ -2256,9 +2262,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Query /v1beta/runtimespecs, print available runtime specs, and exit.",
     )
     parser.add_argument(
-        "--skip-remote-tests",
+        "--run-remote-tests",
         action="store_true",
-        help="Skip running test_cnn_pipeline.py inside the remote Colab runtime before training.",
+        help="Run test_cnn_pipeline.py inside the remote Colab runtime and exit without starting training.",
     )
     parser.add_argument(
         "--timeout",
@@ -2317,6 +2323,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ColabApiError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
+
+    if args.run_remote_tests and not args.package_only and args.target != "colab":
+        print(
+            "ERROR: --run-remote-tests requires --target colab.",
+            file=sys.stderr,
+        )
+        return 1
 
     repo_root = get_repo_root()
     data_dir = resolve_input_dir(args.data_dir, repo_root)
@@ -2401,7 +2414,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 runtime_name=args.runtime_name,
                 runtime_id=args.runtime_id,
                 keep_runtime=args.keep_runtime,
-                skip_remote_tests=args.skip_remote_tests,
+                run_remote_tests=args.run_remote_tests,
                 timeout=args.timeout,
                 drive_mount_method=effective_mount_method,
                 rclone_remote=args.rclone_remote,

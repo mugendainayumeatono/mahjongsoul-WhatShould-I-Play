@@ -187,7 +187,7 @@ vision_training/
 
 ### 2. 一键打包与 Colab REST API 自动化训练 (`start_training.py`)
 
-`vision_training/start_training.py` 默认通过 **Google Colaboratory REST API**（`https://colaboratory.googleapis.com/v1beta`）与运行时代理（Jupyter Contents / WebSocket Channels）实现全自动端到端云端训练：自动申请 Colab GPU 运行时、上传训练压缩包、流式执行单测与训练、下载并安全解压 `vision_training/outputs/`，并在结束或异常时自动销毁运行时（无需本地安装额外第三方依赖，亦无需打开浏览器）。
+`vision_training/start_training.py` 默认通过 **Google Colaboratory REST API**（`https://colaboratory.googleapis.com/v1beta`）与运行时代理（Jupyter Contents / WebSocket Channels）实现全自动端到端云端训练：自动申请 Colab GPU 运行时、上传训练压缩包、流式执行训练（默认直接训练；传入 `--run-remote-tests` 时则仅在远端执行 `test_cnn_pipeline.py` 单元测试后直接退出，不开始训练）、下载并安全解压 `vision_training/outputs/`，并在结束或异常时自动销毁运行时（无需本地安装额外第三方依赖，亦无需打开浏览器）。
 
 #### 2.1 首次认证准备（`colaboratory` OAuth2 Scope）
 
@@ -213,9 +213,10 @@ python vision_training/start_training.py
 # 3. 指定加速器型号 / 大内存规格（如 L4 / A100 / AUTO + --high-mem）
 python vision_training/start_training.py --variant GPU --accelerator L4 --high-mem
 
-# 4. 仅训练单牌分类器或全盘检测器，或跳过远端单测
+# 4. 仅训练单牌分类器或全盘检测器，或仅在远端执行单测后退出（不开始真正训练）
 python vision_training/start_training.py --stage tile
-python vision_training/start_training.py --stage detector --skip-remote-tests
+python vision_training/start_training.py --stage detector
+python vision_training/start_training.py --run-remote-tests
 
 # 5. 复用已有运行时或训练后保留运行时（--runtime-name / --keep-runtime）
 python vision_training/start_training.py --keep-runtime

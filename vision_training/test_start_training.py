@@ -1263,21 +1263,102 @@ class TestColabRestApiLauncher(unittest.TestCase):
             script = start_training.build_remote_training_script(
                 mode="smoke",
                 stage="tile",
-                skip_tests=True,
+                run_remote_tests=True,
                 drive_mount_method=method,
                 rclone_remote="gdrive:",
                 drive_data_dir="/content/drive/MyDrive/AI/data_set",
             )
             ast.parse(script, filename=f"remote_{method}.py")
             self.assertIn(f"DRIVE_MOUNT_METHOD = {method!r}", script)
-        rclone_script = start_training.build_remote_training_script(
+            self.assertIn("RUN_REMOTE_TESTS = True", script)
+        default_script = start_training.build_remote_training_script(
             mode="smoke",
             stage="tile",
             drive_mount_method="rclone",
             rclone_remote="gdrive",
         )
-        self.assertIn("rclone", rclone_script)
-        self.assertIn("drive.mount", rclone_script)
+        ast.parse(default_script, filename="remote_default.py")
+        self.assertIn("RUN_REMOTE_TESTS = False", default_script)
+        self.assertIn("rclone", default_script)
+        self.assertIn("drive.mount", default_script)
+
+    def test_run_remote_tests_flag_runs_tests_only_and_skips_training(self) -> None:
+        self.assertFalse(start_training.parse_args([]).run_remote_tests)
+        self.assertTrue(start_training.parse_args(["--run-remote-tests"]).run_remote_tests)
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                start_training.parse_args(["--skip-remote-tests"])
+
+        err_local = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_local):
+            rc_local = start_training.main(["--target", "local", "--run-remote-tests"])
+        self.assertEqual(rc_local, 1)
+        self.assertIn("--run-remote-tests", err_local.getvalue())
+
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Ran 14 tests\nOK\n")
+        state = _MockColabState(ws.port)
+        state.assembled_files.pop("content/mahjong_cnn_outputs.zip", None)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "tile_001.png").write_bytes(_build_minimal_png_bytes())
+                build_dir = tmp / "build"
+                out_dir = tmp / "outputs"
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc = start_training.main(
+                            [
+                                "--run-remote-tests",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(build_dir),
+                                "--output-dir",
+                                str(out_dir),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("RUN_REMOTE_TESTS = True", ws.received_code)
+                    self.assertIn("skipping training", out_buf.getvalue().lower())
+                    self.assertFalse((out_dir / "tile_cnn.onnx").exists())
+                    self.assertFalse((build_dir / "mahjong_cnn_outputs.zip").exists())
+                    self.assertIn("runtimes/rt-created", state.deleted_runtimes)
+
+                    state.deleted_runtimes.clear()
+                    state.op_polls = 0
+                    ws.fail_execution = True
+                    with self.assertRaises(start_training.ColabApiError):
+                        start_training.run_colab_rest_training(
+                            bundle_path=build_dir / "mahjong_cnn_bundle.zip",
+                            build_dir=build_dir,
+                            output_dir=out_dir,
+                            mode="full",
+                            stage="all",
+                            access_token="tok-ok",
+                            api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                            run_remote_tests=True,
+                            timeout=10.0,
+                        )
+                    self.assertEqual(state.deleted_runtimes, ["runtimes/rt-created"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
 
     def test_run_colab_rest_training_rclone_uploads_config_and_allows_empty_local_dataset(self) -> None:
         ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Mounted ok\n")
