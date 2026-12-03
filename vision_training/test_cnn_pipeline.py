@@ -446,8 +446,8 @@ class TestPackagingAndNotebook(unittest.TestCase):
             rc = start_training.main(
                 [
                     "--package-only",
-                    "--mode",
-                    "smoke",
+                    "--config",
+                    "vision_training/configs/smoke.json",
                     "--stage",
                     "tile",
                     "--build-dir",
@@ -467,6 +467,8 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test_cnn_pipeline.py", names)
+            self.assertIn("vision_training/configs/smoke.json", names)
+            self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
             self.assertIn("vision_training/cnn/models.py", names)
             self.assertTrue(any(n.startswith("vision_training/data_set/") for n in names))
@@ -480,8 +482,76 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 for c in patched_nb.get("cells", [])
                 if c.get("cell_type") == "code"
             )
-            self.assertIn('RUN_MODE = "smoke"', code_blob)
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
+
+    def test_train_cnn_config_loading_cli_override_and_missing_param_errors(self) -> None:
+        from vision_training import train_cnn
+
+        parser = train_cnn._build_arg_parser()
+        # --mode flag must no longer exist
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--mode", "smoke"])
+
+        # Missing required training parameters without config must error
+        args_empty = parser.parse_args([])
+        with self.assertRaises(ValueError) as missing_ctx:
+            train_cnn.resolve_training_params(args_empty)
+        self.assertIn("Missing required training parameter", str(missing_ctx.exception))
+        self.assertEqual(train_cnn.main([]), 1)
+
+        # Both built-in smoke.json and full.json must resolve cleanly
+        for cfg_name in ("smoke.json", "full.json"):
+            cfg_path = VISION_DIR / "configs" / cfg_name
+            args_cfg = parser.parse_args(["--config", str(cfg_path)])
+            params, resolved_path = train_cnn.resolve_training_params(args_cfg)
+            self.assertEqual(resolved_path, cfg_path.resolve())
+            for key in train_cnn.ALL_TRAINING_PARAMS:
+                self.assertIn(key, params)
+
+        # CLI arguments override values loaded from config file
+        smoke_cfg = VISION_DIR / "configs" / "smoke.json"
+        args_override = parser.parse_args(
+            [
+                "--config",
+                str(smoke_cfg),
+                "--epochs-tile",
+                "12",
+                "--lr",
+                "0.0005",
+                "--num-workers",
+                "4",
+                "--no-onnx",
+            ]
+        )
+        overridden, _ = train_cnn.resolve_training_params(args_override)
+        self.assertEqual(overridden["epochs_tile"], 12)
+        self.assertAlmostEqual(overridden["lr"], 0.0005)
+        self.assertEqual(overridden["num_workers"], 4)
+        self.assertFalse(overridden["export_onnx"])
+        self.assertEqual(overridden["epochs_detector"], 3)
+
+        # Partial config missing a parameter fails unless supplied via CLI
+        with tempfile.TemporaryDirectory() as tmpdir:
+            partial_cfg = Path(tmpdir) / "partial.json"
+            partial_data = json.loads(smoke_cfg.read_text(encoding="utf-8"))
+            del partial_data["lr"]
+            partial_cfg.write_text(json.dumps(partial_data), encoding="utf-8")
+
+            with self.assertRaises(ValueError) as partial_ctx:
+                train_cnn.resolve_training_params(parser.parse_args(["--config", str(partial_cfg)]))
+            self.assertIn("lr", str(partial_ctx.exception))
+
+            fixed, _ = train_cnn.resolve_training_params(
+                parser.parse_args(["--config", str(partial_cfg), "--lr", "0.002"])
+            )
+            self.assertAlmostEqual(fixed["lr"], 0.002)
+
+            bad_key_cfg = Path(tmpdir) / "bad_key.json"
+            bad_key_cfg.write_text(json.dumps({"unknown_opt": 1}), encoding="utf-8")
+            with self.assertRaises(ValueError) as bad_ctx:
+                train_cnn.resolve_training_params(parser.parse_args(["--config", str(bad_key_cfg)]))
+            self.assertIn("Unknown training parameter", str(bad_ctx.exception))
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")

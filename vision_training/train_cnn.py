@@ -712,21 +712,179 @@ def _run_sample_screenshot_inference(
     return outputs
 
 
+COMMON_TRAINING_PARAMS: Tuple[str, ...] = (
+    "lr",
+    "seed",
+    "device",
+    "num_workers",
+    "export_onnx",
+)
+TILE_TRAINING_PARAMS: Tuple[str, ...] = (
+    "epochs_tile",
+    "batch_size",
+)
+DETECTOR_TRAINING_PARAMS: Tuple[str, ...] = (
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "detector_batch_size",
+)
+ALL_TRAINING_PARAMS: Tuple[str, ...] = (
+    "epochs_tile",
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "batch_size",
+    "detector_batch_size",
+    "lr",
+    "seed",
+    "device",
+    "num_workers",
+    "export_onnx",
+)
+_POSITIVE_INT_PARAMS = {
+    "epochs_tile",
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "batch_size",
+    "detector_batch_size",
+}
+
+
+def required_training_params_for_stage(stage: str) -> Tuple[str, ...]:
+    """Return the required training parameter keys for the given training stage."""
+    if stage not in ("all", "tile", "detector"):
+        raise ValueError(f"Unsupported stage: {stage!r} (expected 'all', 'tile', or 'detector').")
+    required: List[str] = []
+    if stage in ("all", "tile"):
+        required.extend(TILE_TRAINING_PARAMS)
+    if stage in ("all", "detector"):
+        required.extend(DETECTOR_TRAINING_PARAMS)
+    required.extend(COMMON_TRAINING_PARAMS)
+    return tuple(required)
+
+
+def validate_training_params(
+    params: Dict[str, Any],
+    *,
+    stage: str,
+    check_required: bool = True,
+) -> Dict[str, Any]:
+    """Validate training parameter keys, types, ranges, and required completeness."""
+    if not isinstance(params, dict):
+        raise ValueError("Training config must be a JSON object mapping parameter names to values.")
+
+    unknown = sorted(set(params.keys()) - set(ALL_TRAINING_PARAMS))
+    if unknown:
+        raise ValueError(
+            f"Unknown training parameter(s): {', '.join(unknown)}. "
+            f"Allowed keys: {', '.join(ALL_TRAINING_PARAMS)}."
+        )
+
+    required_keys = required_training_params_for_stage(stage)
+    if check_required:
+        missing = [k for k in required_keys if params.get(k) is None]
+        if missing:
+            raise ValueError(
+                f"Missing required training parameter(s) for stage '{stage}': "
+                f"{', '.join(missing)}. Provide them via --config <json> and/or CLI arguments."
+            )
+
+    normalized: Dict[str, Any] = {}
+    for key, val in params.items():
+        if val is None:
+            continue
+        if key in _POSITIVE_INT_PARAMS:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"Training parameter '{key}' must be an integer >= 1 (got {val!r}).")
+            normalized[key] = int(val)
+        elif key == "seed":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"Training parameter 'seed' must be an integer (got {val!r}).")
+            normalized[key] = int(val)
+        elif key == "num_workers":
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"Training parameter 'num_workers' must be an integer >= 0 (got {val!r}).")
+            normalized[key] = int(val)
+        elif key == "lr":
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+                raise ValueError(f"Training parameter 'lr' must be a number > 0 (got {val!r}).")
+            normalized[key] = float(val)
+        elif key == "device":
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Training parameter 'device' must be a non-empty string (got {val!r}).")
+            normalized[key] = val.strip()
+        elif key == "export_onnx":
+            if not isinstance(val, bool):
+                raise ValueError(f"Training parameter 'export_onnx' must be a boolean (got {val!r}).")
+            normalized[key] = bool(val)
+
+    return normalized
+
+
+def _resolve_config_path(raw_path: str) -> Path:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        return candidate
+    cwd_candidate = (Path.cwd() / candidate).resolve()
+    if cwd_candidate.is_file():
+        return cwd_candidate
+    repo_candidate = (_REPO_ROOT / candidate).resolve()
+    if repo_candidate.is_file():
+        return repo_candidate
+    return cwd_candidate
+
+
+def load_training_config(config_path: Path) -> Dict[str, Any]:
+    """Load and validate a JSON training parameter config file (without enforcing required keys yet)."""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Training config file not found: {config_path}")
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in training config '{config_path}': {exc}") from exc
+    return validate_training_params(raw, stage="all", check_required=False)
+
+
+def resolve_training_params(args: argparse.Namespace) -> Tuple[Dict[str, Any], Optional[Path]]:
+    """Merge optional JSON config file with CLI overrides and enforce all required training parameters."""
+    merged: Dict[str, Any] = {}
+    resolved_config_path: Optional[Path] = None
+    if args.config:
+        resolved_config_path = _resolve_config_path(args.config)
+        merged.update(load_training_config(resolved_config_path))
+
+    for key in ALL_TRAINING_PARAMS:
+        cli_val = getattr(args, key, None)
+        if cli_val is not None:
+            merged[key] = cli_val
+
+    validated = validate_training_params(merged, stage=args.stage, check_required=True)
+    return validated, resolved_config_path
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train Mahjong Soul Tile & Board CNNs strictly from scratch."
+        description=(
+            "Train Mahjong Soul Tile & Board CNNs strictly from scratch. "
+            "Training hyperparameters have no built-in defaults and must be supplied via --config and/or CLI flags."
+        )
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Path to JSON training parameter config file "
+            "(e.g. vision_training/configs/full.json or vision_training/configs/smoke.json). "
+            "Explicit CLI arguments override values from this file."
+        ),
     )
     parser.add_argument(
         "--stage",
         choices=["all", "tile", "detector"],
         default="all",
         help="Training stage to run (default: all).",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["smoke", "full"],
-        default="full",
-        help="Preset scale: 'smoke' for quick check, 'full' for complete training.",
     )
     parser.add_argument(
         "--data-dir",
@@ -743,26 +901,45 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional screenshot path to run post-training inference & annotation.",
     )
-    parser.add_argument("--epochs-tile", type=int, default=None, help="Override tile CNN epochs.")
-    parser.add_argument("--epochs-detector", type=int, default=None, help="Override detector epochs.")
-    parser.add_argument("--boards-per-epoch", type=int, default=None, help="Synthetic training boards per epoch.")
-    parser.add_argument("--val-boards", type=int, default=None, help="Synthetic validation boards.")
-    parser.add_argument("--batch-size", type=int, default=64, help="Tile classifier batch size (default: 64).")
+    parser.add_argument("--epochs-tile", type=int, default=None, help="Tile CNN epochs (overrides config).")
+    parser.add_argument("--epochs-detector", type=int, default=None, help="Detector epochs (overrides config).")
+    parser.add_argument(
+        "--boards-per-epoch",
+        type=int,
+        default=None,
+        help="Synthetic training boards per epoch (overrides config).",
+    )
+    parser.add_argument("--val-boards", type=int, default=None, help="Synthetic validation boards (overrides config).")
+    parser.add_argument("--batch-size", type=int, default=None, help="Tile classifier batch size (overrides config).")
     parser.add_argument(
         "--detector-batch-size",
         type=int,
         default=None,
-        help="Detector batch size (default: min(8, batch_size)).",
+        help="Detector batch size (overrides config).",
     )
-    parser.add_argument("--lr", type=float, default=1e-3, help="Initial AdamW learning rate (default: 1e-3).")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
-    parser.add_argument("--device", default="auto", help="Compute device ('auto', 'cuda', 'cpu').")
-    parser.add_argument("--no-onnx", action="store_true", help="Skip ONNX export and OpenCV DNN parity check.")
+    parser.add_argument("--lr", type=float, default=None, help="Initial AdamW learning rate (overrides config).")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config).")
+    parser.add_argument("--device", default=None, help="Compute device ('auto', 'cuda', 'cpu'; overrides config).")
     parser.add_argument(
         "--num-workers",
         type=int,
         default=None,
-        help="DataLoader worker count (default: 0 on Windows, 2 on POSIX).",
+        help="DataLoader worker count (overrides config).",
+    )
+    onnx_group = parser.add_mutually_exclusive_group()
+    onnx_group.add_argument(
+        "--export-onnx",
+        dest="export_onnx",
+        action="store_true",
+        default=None,
+        help="Enable ONNX export and OpenCV DNN parity check (overrides config).",
+    )
+    onnx_group.add_argument(
+        "--no-onnx",
+        dest="export_onnx",
+        action="store_false",
+        default=None,
+        help="Skip ONNX export and OpenCV DNN parity check (overrides config).",
     )
     return parser
 
@@ -778,24 +955,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    is_smoke = args.mode == "smoke"
-    epochs_tile = args.epochs_tile if args.epochs_tile is not None else (5 if is_smoke else 60)
-    epochs_detector = args.epochs_detector if args.epochs_detector is not None else (3 if is_smoke else 40)
-    boards_per_epoch = args.boards_per_epoch if args.boards_per_epoch is not None else (64 if is_smoke else 400)
-    val_boards = args.val_boards if args.val_boards is not None else (16 if is_smoke else 60)
-    det_batch_size = (
-        args.detector_batch_size
-        if args.detector_batch_size is not None
-        else min(8, int(args.batch_size))
-    )
-    num_workers = args.num_workers if args.num_workers is not None else (0 if os.name == "nt" else 2)
+    try:
+        training_params, resolved_config_path = resolve_training_params(args)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    seed = int(training_params["seed"])
+    lr = float(training_params["lr"])
+    device_name = str(training_params["device"])
+    num_workers = int(training_params["num_workers"])
+    export_onnx = bool(training_params["export_onnx"])
 
     data_dir = Path(args.data_dir)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    _seed_everything(args.seed)
-    device = _resolve_device(args.device)
+    _seed_everything(seed)
+    device = _resolve_device(device_name)
 
     samples = scan_tile_dataset(data_dir)
     if not samples:
@@ -803,7 +980,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     dataset_summary = summarize_dataset(samples)
     train_samples, val_samples = stratified_group_split(
-        samples, val_ratio=0.15, seed=args.seed
+        samples, val_ratio=0.15, seed=seed
     )
     print(
         f"Scanned {len(samples)} crops from {data_dir} -> "
@@ -818,17 +995,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     tile_res: Optional[Dict[str, Any]] = None
     det_res: Optional[Dict[str, Any]] = None
-    export_onnx = not args.no_onnx
 
     if args.stage in ("all", "tile"):
         tile_res = _train_tile_stage(
             train_samples,
             val_samples,
             output_dir,
-            epochs=epochs_tile,
-            batch_size=int(args.batch_size),
-            lr=float(args.lr),
-            seed=int(args.seed),
+            epochs=int(training_params["epochs_tile"]),
+            batch_size=int(training_params["batch_size"]),
+            lr=lr,
+            seed=seed,
             device=device,
             num_workers=num_workers,
             export_onnx=export_onnx,
@@ -839,12 +1015,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             train_samples,
             val_samples,
             output_dir,
-            epochs=epochs_detector,
-            boards_per_epoch=boards_per_epoch,
-            val_boards=val_boards,
-            batch_size=det_batch_size,
-            lr=float(args.lr),
-            seed=int(args.seed),
+            epochs=int(training_params["epochs_detector"]),
+            boards_per_epoch=int(training_params["boards_per_epoch"]),
+            val_boards=int(training_params["val_boards"]),
+            batch_size=int(training_params["detector_batch_size"]),
+            lr=lr,
+            seed=seed,
             device=device,
             num_workers=num_workers,
             export_onnx=export_onnx,
@@ -862,9 +1038,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary_payload = {
         "from_scratch": True,
         "stage": args.stage,
-        "mode": args.mode,
+        "config": str(resolved_config_path) if resolved_config_path else None,
+        "training_params": training_params,
         "device": str(device),
-        "seed": int(args.seed),
+        "seed": seed,
         "data_dir": str(data_dir),
         "output_dir": str(output_dir),
         "dataset_summary": dataset_summary,

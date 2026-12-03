@@ -65,7 +65,7 @@ vision_training/
 
 | 文件 | 大小 / 行数 | Git 状态 | 核心用途 |
 |---|---:|---|---|
-| [train_cnn.py](train_cnn.py) | 30.7 KB / 887 行 | 已追踪 | 两阶段训练与导出管线：支持 `--stage all/tile/detector` 与 `--mode smoke/full`（`smoke`: 单牌 5ep + 检测 3ep×64 图；`full`: 单牌 60ep + 检测 40ep×400 图），CUDA AMP 混合精度训练、导出 `opset=13` 的 `tile_cnn.onnx` & `board_detector.onnx` 并校验 `cv2.dnn` 误差 `< 1e-3`、绘制训练曲线、跑示例图检测并输出 `training_summary.json` |
+| [train_cnn.py](train_cnn.py) | — | 已追踪 | 两阶段训练与导出管线：支持 `--stage all/tile/detector` 与 `--config <json>`（内置 `configs/smoke.json` 与 `configs/full.json`，无内置超参默认值，命令行参数可覆盖配置文件，缺参直接报错），CUDA AMP 混合精度训练、导出 `opset=13` 的 `tile_cnn.onnx` & `board_detector.onnx` 并校验 `cv2.dnn` 误差 `< 1e-3`、绘制训练曲线、跑示例图检测并输出 `training_summary.json` |
 | [infer_screenshot.py](infer_screenshot.py) | 26.3 KB / 684 行 | 已追踪 | 推理引擎与独立 CLI：提供 `TileCnnBackend`（支持 `.onnx` 无 PyTorch 推理与 `.pt` 推理，已作为 `classify_tile` 替代器接入 [mahjongsoul_advisor.py](../mahjongsoul_advisor.py#L6810-L6812) 的 `--cnn-model`）和 `BoardDetectorBackend`（CenterNet 解码 + NMS + 可选单牌精修），CLI 支持 `--mode detector` 与 `--mode hybrid` |
 | [test_cnn_pipeline.py](test_cnn_pipeline.py) | 32.4 KB / 701 行 | 已追踪 | CNN 管线测试套件（14 项）：覆盖真实数据扫描与分组防泄露、letterbox、合成棋盘编码、AST 零预训练审计、CenterNet 解码/NMS、中文路径读写、打包与 Notebook 语法校验，以及在有 PyTorch/ONNX 环境下自动执行的 4 项模型前反向、FP16 AMP 数值稳定性与 ONNX/`cv2.dnn` 一致性测试 |
 

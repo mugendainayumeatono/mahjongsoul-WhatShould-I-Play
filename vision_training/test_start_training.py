@@ -546,8 +546,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             rc = start_training.main(
                 [
                     "--package-only",
-                    "--mode",
-                    "smoke",
+                    "--config",
+                    "vision_training/configs/smoke.json",
                     "--stage",
                     "tile",
                     "--data-dir",
@@ -565,6 +565,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             with zipfile.ZipFile(bundle, "r") as zf:
                 names = set(zf.namelist())
             self.assertIn("vision_training/train_cnn.py", names)
+            self.assertIn("vision_training/configs/smoke.json", names)
+            self.assertIn("vision_training/configs/full.json", names)
             self.assertIn("vision_training/data_set/1m/tile_001.png", names)
 
             patched_nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -573,7 +575,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 for c in patched_nb.get("cells", [])
                 if c.get("cell_type") == "code"
             )
-            self.assertIn('RUN_MODE = "smoke"', code_blob)
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
 
     def test_resolve_colab_access_token_precedence_and_refresh(self) -> None:
@@ -820,7 +822,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=bundle,
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            mode="smoke",
+                            config_path="vision_training/configs/smoke.json",
                             stage="tile",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -865,7 +867,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=bundle,
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            mode="smoke",
+                            config_path="vision_training/configs/smoke.json",
                             stage="all",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -882,7 +884,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         bundle_path=bundle,
                         build_dir=build_dir,
                         output_dir=out_dir,
-                        mode="smoke",
+                        config_path="vision_training/configs/smoke.json",
                         stage="all",
                         access_token="tok-ok",
                         api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -898,7 +900,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         bundle_path=bundle,
                         build_dir=build_dir,
                         output_dir=out_dir,
-                        mode="smoke",
+                        config_path="vision_training/configs/smoke.json",
                         stage="all",
                         access_token="tok-ok",
                         api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1043,6 +1045,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             ) as mock_colab:
                 rc = start_training.main(
                     [
+                        "--config",
+                        "vision_training/configs/smoke.json",
                         "--data-dir",
                         str(empty_data),
                         "--build-dir",
@@ -1161,7 +1165,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=bundle,
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            mode="smoke",
+                            config_path="vision_training/configs/smoke.json",
                             stage="tile",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1192,20 +1196,26 @@ class TestColabRestApiLauncher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             default_nb = tmp / "default.ipynb"
-            start_training.patch_colab_notebook(template, default_nb, mode="smoke", stage="tile")
+            start_training.patch_colab_notebook(
+                template,
+                default_nb,
+                config_path="vision_training/configs/smoke.json",
+                stage="tile",
+            )
             default_parsed = json.loads(default_nb.read_text(encoding="utf-8"))
             default_blob = "\n".join(
                 "".join(c.get("source", []))
                 for c in default_parsed.get("cells", [])
                 if c.get("cell_type") == "code"
             )
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', default_blob)
             self.assertIn('DRIVE_MOUNT_METHOD = "drive_mount"', default_blob)
 
             rclone_nb = tmp / "rclone.ipynb"
             start_training.patch_colab_notebook(
                 template,
                 rclone_nb,
-                mode="full",
+                config_path="vision_training/configs/full.json",
                 stage="all",
                 drive_mount_method="rclone",
                 rclone_remote="my_gd:",
@@ -1261,7 +1271,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
     def test_build_remote_training_script_drive_mount_modes_ast(self) -> None:
         for method in ("none", "drive_mount", "rclone"):
             script = start_training.build_remote_training_script(
-                mode="smoke",
+                config_path="vision_training/configs/smoke.json",
                 stage="tile",
                 run_remote_tests=True,
                 drive_mount_method=method,
@@ -1272,15 +1282,19 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn(f"DRIVE_MOUNT_METHOD = {method!r}", script)
             self.assertIn("RUN_REMOTE_TESTS = True", script)
         default_script = start_training.build_remote_training_script(
-            mode="smoke",
+            config_path="vision_training/configs/full.json",
             stage="tile",
             drive_mount_method="rclone",
             rclone_remote="gdrive",
         )
         ast.parse(default_script, filename="remote_default.py")
         self.assertIn("RUN_REMOTE_TESTS = False", default_script)
+        self.assertIn("TRAIN_CONFIG = 'vision_training/configs/full.json'", default_script)
+        self.assertIn("--config", default_script)
         self.assertIn("rclone", default_script)
         self.assertIn("drive.mount", default_script)
+        with self.assertRaises(ValueError):
+            start_training.build_remote_training_script(config_path=None, stage="all", run_remote_tests=False)
 
     def test_run_remote_tests_flag_runs_tests_only_and_skips_training(self) -> None:
         self.assertFalse(start_training.parse_args([]).run_remote_tests)
@@ -1347,7 +1361,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=build_dir / "mahjong_cnn_bundle.zip",
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            mode="full",
+                            config_path=None,
                             stage="all",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1382,8 +1396,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 with mock.patch.object(sys, "stderr", err_buf):
                     rc_bad = start_training.main(
                         [
-                            "--mode",
-                            "smoke",
+                            "--config",
+                            "vision_training/configs/smoke.json",
                             "--stage",
                             "tile",
                             "--data-dir",
@@ -1416,8 +1430,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 ):
                     rc_ok = start_training.main(
                         [
-                            "--mode",
-                            "smoke",
+                            "--config",
+                            "vision_training/configs/smoke.json",
                             "--stage",
                             "tile",
                             "--data-dir",
@@ -1445,12 +1459,119 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertIn("DRIVE_MOUNT_METHOD = 'rclone'", ws.received_code)
                 self.assertIn("RCLONE_REMOTE = 'gdrive'", ws.received_code)
                 self.assertIn("DRIVE_DATA_DIR = 'AI/data_set'", ws.received_code)
+                self.assertIn("TRAIN_CONFIG = 'vision_training/configs/smoke.json'", ws.received_code)
                 self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
                 self.assertIn("runtimes/rt-created", state.deleted_runtimes)
         finally:
             srv.shutdown()
             srv.server_close()
             ws.close()
+
+    def test_config_required_validation_and_external_config_passthrough(self) -> None:
+        # --mode flag must no longer exist
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                start_training.parse_args(["--mode", "smoke"])
+
+        # Missing --config fails fast for normal launch, --package-only, and --target local
+        for argv in ([], ["--package-only"], ["--target", "local"]):
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf):
+                rc = start_training.main(argv)
+            self.assertEqual(rc, 1)
+            self.assertIn("--config", err_buf.getvalue())
+
+        # Built-in smoke and full configs must both validate for all stages
+        for cfg_name in ("smoke.json", "full.json"):
+            cfg_path = VISION_DIR / "configs" / cfg_name
+            for stage in ("all", "tile", "detector"):
+                start_training.validate_training_config(cfg_path, stage=stage)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            data_dir = tmp / "data_set"
+            (data_dir / "1m").mkdir(parents=True)
+            (data_dir / "1m" / "tile_001.png").write_bytes(_build_minimal_png_bytes())
+            build_dir = tmp / "build"
+
+            # Incomplete config fails fast with missing parameter error
+            incomplete_cfg = tmp / "incomplete.json"
+            incomplete_cfg.write_text(json.dumps({"epochs_tile": 2}), encoding="utf-8")
+            err_bad = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_bad):
+                rc_bad = start_training.main(
+                    [
+                        "--package-only",
+                        "--config",
+                        str(incomplete_cfg),
+                        "--data-dir",
+                        str(data_dir),
+                        "--build-dir",
+                        str(build_dir),
+                    ]
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("Missing required parameter", err_bad.getvalue())
+
+            # External custom config is bundled as _selected_config.json and patched into notebook
+            custom_cfg = tmp / "custom_exp.json"
+            custom_payload = json.loads((VISION_DIR / "configs" / "smoke.json").read_text(encoding="utf-8"))
+            custom_payload["epochs_tile"] = 12
+            custom_cfg.write_text(json.dumps(custom_payload), encoding="utf-8")
+
+            rc_ext = start_training.main(
+                [
+                    "--package-only",
+                    "--config",
+                    str(custom_cfg),
+                    "--stage",
+                    "all",
+                    "--data-dir",
+                    str(data_dir),
+                    "--build-dir",
+                    str(build_dir),
+                ]
+            )
+            self.assertEqual(rc_ext, 0)
+            with zipfile.ZipFile(build_dir / "mahjong_cnn_bundle.zip", "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn(start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME, names)
+                packed_custom = json.loads(zf.read(start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME).decode("utf-8"))
+                self.assertEqual(packed_custom["epochs_tile"], 12)
+            nb_blob = "\n".join(
+                "".join(c.get("source", []))
+                for c in json.loads((build_dir / "colab_train_cnn.ipynb").read_text(encoding="utf-8")).get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            self.assertIn(
+                f'TRAIN_CONFIG = "{start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME}"',
+                nb_blob,
+            )
+
+            # Local training forwards --config directly to train_cnn.py
+            with mock.patch("vision_training.start_training.importlib.util.find_spec", return_value=object()), mock.patch(
+                "vision_training.start_training.subprocess.run"
+            ) as mock_run:
+                mock_run.return_value = mock.Mock(returncode=0)
+                rc_loc = start_training.main(
+                    [
+                        "--target",
+                        "local",
+                        "--config",
+                        str(custom_cfg),
+                        "--stage",
+                        "tile",
+                        "--data-dir",
+                        str(data_dir),
+                        "--build-dir",
+                        str(build_dir),
+                    ]
+                )
+            self.assertEqual(rc_loc, 0)
+            called_cmd = mock_run.call_args[0][0]
+            self.assertIn("--config", called_cmd)
+            self.assertEqual(called_cmd[called_cmd.index("--config") + 1], str(custom_cfg))
+            self.assertNotIn("--mode", called_cmd)
 
 
 if __name__ == "__main__":

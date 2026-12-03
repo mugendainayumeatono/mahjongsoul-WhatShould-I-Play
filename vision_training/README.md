@@ -207,35 +207,45 @@ gcloud auth application-default login \
 # 1. 查询当前账号可用的 Colab 硬件规格（/v1beta/runtimespecs）
 python vision_training/start_training.py --list-specs
 
-# 2. 默认通过 Colab REST API 一键训练（GPU T4，完整训练 full + all，结束后自动回传并释放运行时）
-python vision_training/start_training.py
+# 2. 通过 Colab REST API 一键训练（必须通过 --config 指定训练参数配置文件，无默认值）
+python vision_training/start_training.py --config vision_training/configs/full.json
+python vision_training/start_training.py --config vision_training/configs/smoke.json
 
 # 3. 指定加速器型号 / 大内存规格（如 L4 / A100 / AUTO + --high-mem）
-python vision_training/start_training.py --variant GPU --accelerator L4 --high-mem
+python vision_training/start_training.py --config vision_training/configs/full.json --variant GPU --accelerator L4 --high-mem
 
 # 4. 仅训练单牌分类器或全盘检测器，或仅在远端执行单测后退出（不开始真正训练）
-python vision_training/start_training.py --stage tile
-python vision_training/start_training.py --stage detector
+python vision_training/start_training.py --config vision_training/configs/full.json --stage tile
+python vision_training/start_training.py --config vision_training/configs/full.json --stage detector
 python vision_training/start_training.py --run-remote-tests
 
 # 5. 复用已有运行时或训练后保留运行时（--runtime-name / --keep-runtime）
-python vision_training/start_training.py --keep-runtime
-python vision_training/start_training.py --runtime-name runtimes/<id>
+python vision_training/start_training.py --config vision_training/configs/full.json --keep-runtime
+python vision_training/start_training.py --config vision_training/configs/full.json --runtime-name runtimes/<id>
 
 # 6. 仅构建压缩包与配置后的 Notebook（不调用远程 API）
-python vision_training/start_training.py --mode smoke --package-only
+python vision_training/start_training.py --config vision_training/configs/smoke.json --package-only
 
 # 7. 本地无数据集，通过 rclone 挂载 Google Drive 读取 AI/data_set 训练（无头 REST API 推荐）
-python vision_training/start_training.py --drive-mount-method rclone --rclone-remote gdrive --drive-data-dir /content/drive/MyDrive/AI/data_set
+python vision_training/start_training.py --config vision_training/configs/full.json --drive-mount-method rclone --rclone-remote gdrive --drive-data-dir /content/drive/MyDrive/AI/data_set
 
-# 8. 本地训练（需当前 Python 环境已安装 PyTorch）
-python vision_training/start_training.py --target local --mode smoke --output-dir vision_training/outputs
+# 8. 本地训练（需当前 Python 环境已安装 PyTorch；直接调用 train_cnn.py 时命令行参数可覆盖 --config 中的字段）
+python vision_training/start_training.py --target local --config vision_training/configs/smoke.json --output-dir vision_training/outputs
+python vision_training/train_cnn.py --config vision_training/configs/full.json --epochs-tile 80 --lr 0.0005
 ```
 
+#### 2.2.1 训练参数配置文件（`vision_training/configs/`）
+
+`train_cnn.py` 已移除 `--mode` 与全部训练超参数内置默认值，改为通过 JSON 配置文件 + 命令行覆盖的方式提供参数，**缺少任意必需训练参数将直接报错退出**：
+
+- `vision_training/configs/smoke.json`：冒烟验证配置（单牌 5 epoch、检测器 3 epoch × 64 合成图/轮、验证 16 图、`batch_size=64`、`detector_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=0`、`export_onnx=true`）。
+- `vision_training/configs/full.json`：完整训练配置（单牌 60 epoch、检测器 40 epoch × 400 合成图/轮、验证 60 图、`batch_size=64`、`detector_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=2`、`export_onnx=true`）。
+- **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 的 `--config` 会先在本地校验配置文件完整性，并将配置打包透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
+
 打包及下载产物路径（均已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：包含 `vision_training/cnn/*.py`、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`data_set/` 全部类别图片以及示例截图 `sample_screenshots/sample_game.png`。
-- `vision_training/build/colab_train_cnn.ipynb`：按 `--mode` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
-- `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json` 等）。
+- `vision_training/build/mahjong_cnn_bundle.zip`：包含 `vision_training/cnn/*.py`、`vision_training/configs/*.json`、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`data_set/` 全部类别图片以及示例截图 `sample_screenshots/sample_game.png`。
+- `vision_training/build/colab_train_cnn.ipynb`：按 `--config` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
+- `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json`、`training_summary.json` 等）。
 
 #### 2.3 Google Drive 挂载方式选择（`drive.mount()` vs `rclone`）与 `rclone` 配置说明
 
@@ -300,6 +310,7 @@ python vision_training/start_training.py --target local --mode smoke --output-di
    - 执行一键云端训练：
      ```bash
      python vision_training/start_training.py \
+       --config vision_training/configs/full.json \
        --drive-mount-method rclone \
        --rclone-remote gdrive \
        --rclone-config ~/.config/rclone/rclone.conf \
@@ -310,7 +321,7 @@ python vision_training/start_training.py --target local --mode smoke --output-di
 
 1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `A100`）**。
 2. 按顺序运行 Cell 2 – Cell 6：
-   - **Cell 2**：配置 `RUN_MODE` / `STAGE` / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU 与 `torch.cuda.is_available()`、安装 `onnx`。
+   - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE` / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU 与 `torch.cuda.is_available()`、安装 `onnx`。
    - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载训练包——优先读取 `/content/mahjong_cnn_bundle.zip`，其次读取 `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip`，否则弹出 `files.upload()` 手动上传并解压至 `/content/mahjong_cnn_work/`；若包内 `vision_training/data_set/` 为空，则自动从 `DRIVE_DATA_DIR`（默认 `/content/drive/MyDrive/AI/data_set`）同步切片数据。
    - **Cell 4**：运行 `vision_training/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
    - **Cell 5**：实时流式执行 `vision_training/train_cnn.py` 完成训练与 ONNX 导出。

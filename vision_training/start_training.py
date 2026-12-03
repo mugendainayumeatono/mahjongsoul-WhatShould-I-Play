@@ -108,13 +108,129 @@ def collect_dataset_images(data_dir: Path) -> List[Tuple[Path, str]]:
     return collected
 
 
+_COMMON_TRAINING_PARAMS = ("lr", "seed", "device", "num_workers", "export_onnx")
+_TILE_TRAINING_PARAMS = ("epochs_tile", "batch_size")
+_DETECTOR_TRAINING_PARAMS = (
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "detector_batch_size",
+)
+_ALL_TRAINING_PARAMS = (
+    "epochs_tile",
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "batch_size",
+    "detector_batch_size",
+    "lr",
+    "seed",
+    "device",
+    "num_workers",
+    "export_onnx",
+)
+_POSITIVE_INT_TRAINING_PARAMS = {
+    "epochs_tile",
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "batch_size",
+    "detector_batch_size",
+}
+EXTERNAL_BUNDLE_CONFIG_ARCNAME = "vision_training/configs/_selected_config.json"
+
+
+def resolve_input_file(raw_path: str, repo_root: Path) -> Path:
+    """Resolve an input file path relative to CWD first, then repo root."""
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    cwd_candidate = (Path.cwd() / candidate).resolve()
+    if cwd_candidate.is_file():
+        return cwd_candidate
+    repo_candidate = (repo_root / candidate).resolve()
+    if repo_candidate.is_file():
+        return repo_candidate
+    return cwd_candidate
+
+
+def validate_training_config(config_path: Path, stage: str = "all") -> Dict[str, Any]:
+    """Validate a training parameter JSON config file locally before launching."""
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Training config file not found: {config_path}")
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in training config '{config_path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Training config '{config_path}' must be a JSON object.")
+
+    unknown = sorted(set(data.keys()) - set(_ALL_TRAINING_PARAMS))
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in training config '{config_path}': {', '.join(unknown)}. "
+            f"Allowed keys: {', '.join(_ALL_TRAINING_PARAMS)}."
+        )
+
+    required: List[str] = []
+    if stage in ("all", "tile"):
+        required.extend(_TILE_TRAINING_PARAMS)
+    if stage in ("all", "detector"):
+        required.extend(_DETECTOR_TRAINING_PARAMS)
+    required.extend(_COMMON_TRAINING_PARAMS)
+
+    missing = [k for k in required if data.get(k) is None]
+    if missing:
+        raise ValueError(
+            f"Missing required parameter(s) in training config '{config_path}' "
+            f"for stage '{stage}': {', '.join(missing)}."
+        )
+
+    for key, val in data.items():
+        if val is None:
+            continue
+        if key in _POSITIVE_INT_TRAINING_PARAMS:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"Training config '{key}' must be an integer >= 1 (got {val!r}).")
+        elif key == "seed":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"Training config 'seed' must be an integer (got {val!r}).")
+        elif key == "num_workers":
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"Training config 'num_workers' must be an integer >= 0 (got {val!r}).")
+        elif key == "lr":
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+                raise ValueError(f"Training config 'lr' must be a number > 0 (got {val!r}).")
+        elif key == "device":
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Training config 'device' must be a non-empty string (got {val!r}).")
+        elif key == "export_onnx":
+            if not isinstance(val, bool):
+                raise ValueError(f"Training config 'export_onnx' must be a boolean (got {val!r}).")
+    return data
+
+
+def resolve_bundle_config_arcname(config_path: Path, repo_root: Path) -> str:
+    """Return the archive path inside mahjong_cnn_bundle.zip for a resolved config file."""
+    configs_dir = (repo_root / "vision_training" / "configs").resolve()
+    resolved = config_path.resolve()
+    try:
+        rel = resolved.relative_to(configs_dir)
+        if len(rel.parts) == 1 and resolved.suffix.lower() == ".json":
+            return f"vision_training/configs/{rel.as_posix()}"
+    except ValueError:
+        pass
+    return EXTERNAL_BUNDLE_CONFIG_ARCNAME
+
+
 def build_training_bundle(
     repo_root: Path,
     data_dir: Path,
     build_dir: Path,
     dataset_images: Optional[List[Tuple[Path, str]]] = None,
+    config_path: Optional[Path] = None,
 ) -> Tuple[Path, int, int]:
-    """Package code, dataset images, and sample screenshot into mahjong_cnn_bundle.zip."""
+    """Package code, configs, dataset images, and sample screenshot into mahjong_cnn_bundle.zip."""
     build_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = build_dir / "mahjong_cnn_bundle.zip"
 
@@ -124,14 +240,33 @@ def build_training_bundle(
         raise FileNotFoundError(f"Missing CNN package directory: {cnn_dir}")
 
     code_files: List[Tuple[Path, str]] = []
+    seen_arcnames = set()
     for py_file in sorted(cnn_dir.glob("*.py")):
-        code_files.append((py_file, f"vision_training/cnn/{py_file.name}"))
+        arcname = f"vision_training/cnn/{py_file.name}"
+        code_files.append((py_file, arcname))
+        seen_arcnames.add(arcname)
 
     for rel_name in ("train_cnn.py", "infer_screenshot.py", "test_cnn_pipeline.py"):
         src_path = vision_dir / rel_name
         if not src_path.is_file():
             raise FileNotFoundError(f"Missing required training pipeline file: {src_path}")
-        code_files.append((src_path, f"vision_training/{rel_name}"))
+        arcname = f"vision_training/{rel_name}"
+        code_files.append((src_path, arcname))
+        seen_arcnames.add(arcname)
+
+    configs_dir = vision_dir / "configs"
+    if configs_dir.is_dir():
+        for cfg_file in sorted(configs_dir.glob("*.json")):
+            if cfg_file.is_file():
+                arcname = f"vision_training/configs/{cfg_file.name}"
+                code_files.append((cfg_file, arcname))
+                seen_arcnames.add(arcname)
+
+    if config_path is not None:
+        cfg_arcname = resolve_bundle_config_arcname(config_path, repo_root)
+        if cfg_arcname not in seen_arcnames:
+            code_files.append((config_path, cfg_arcname))
+            seen_arcnames.add(cfg_arcname)
 
     resolved_images = dataset_images if dataset_images is not None else collect_dataset_images(data_dir)
     sample_src = repo_root / "test_data" / "测试图_12.png"
@@ -230,7 +365,7 @@ def validate_rclone_config(config_path: Path, remote_name: str) -> None:
 def patch_colab_notebook(
     template_path: Path,
     dest_path: Path,
-    mode: str,
+    config_path: Optional[str],
     stage: str,
     drive_mount_method: Optional[str] = None,
     rclone_remote: Optional[str] = None,
@@ -243,9 +378,12 @@ def patch_colab_notebook(
 
     nb = json.loads(template_path.read_text(encoding="utf-8"))
     replacements: List[Tuple[re.Pattern[str], str]] = [
-        (re.compile(r'^(RUN_MODE\s*=\s*)"[^"]*"(.*)$'), mode),
         (re.compile(r'^(STAGE\s*=\s*)"[^"]*"(.*)$'), stage),
     ]
+    if config_path is not None:
+        replacements.append(
+            (re.compile(r'^(TRAIN_CONFIG\s*=\s*)"[^"]*"(.*)$'), str(config_path).strip())
+        )
     if drive_mount_method is not None:
         replacements.append(
             (
@@ -1550,7 +1688,7 @@ class ColabJupyterClient:
 
 
 def build_remote_training_script(
-    mode: str,
+    config_path: Optional[str],
     stage: str,
     run_remote_tests: bool = False,
     drive_mount_method: str = "none",
@@ -1559,8 +1697,11 @@ def build_remote_training_script(
     drive_project_dir: str = DEFAULT_DRIVE_PROJECT_DIR,
 ) -> str:
     """Generate the self-contained Python script executed inside the Colab kernel."""
+    if not run_remote_tests and not (config_path and str(config_path).strip()):
+        raise ValueError("config_path is required when run_remote_tests is False.")
     norm_mount = normalize_drive_mount_method(drive_mount_method)
     norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
+    norm_config = str(config_path).strip() if config_path else ""
     return f'''
 import configparser
 import json
@@ -1573,7 +1714,7 @@ import traceback
 import zipfile
 from pathlib import Path
 
-RUN_MODE = {mode!r}
+TRAIN_CONFIG = {norm_config!r}
 STAGE = {stage!r}
 RUN_REMOTE_TESTS = {bool(run_remote_tests)!r}
 DRIVE_MOUNT_METHOD = {norm_mount!r}
@@ -1804,7 +1945,7 @@ try:
             log_fh.write(msg + "\\n")
             log_fh.flush()
 
-        _log(f"Configuration: RUN_MODE={{RUN_MODE}}, STAGE={{STAGE}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}, RUN_REMOTE_TESTS={{RUN_REMOTE_TESTS}}")
+        _log(f"Configuration: TRAIN_CONFIG={{TRAIN_CONFIG}}, STAGE={{STAGE}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}, RUN_REMOTE_TESTS={{RUN_REMOTE_TESTS}}")
         if shutil.which("nvidia-smi"):
             smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=False)
             if smi.stdout:
@@ -1851,10 +1992,10 @@ try:
                 sys.executable,
                 "-u",
                 "vision_training/train_cnn.py",
+                "--config",
+                TRAIN_CONFIG,
                 "--stage",
                 STAGE,
-                "--mode",
-                RUN_MODE,
                 "--data-dir",
                 "vision_training/data_set",
                 "--output-dir",
@@ -1985,7 +2126,7 @@ def run_colab_rest_training(
     bundle_path: Path,
     build_dir: Path,
     output_dir: Path,
-    mode: str,
+    config_path: Optional[str] = None,
     stage: str,
     variant: str = "GPU",
     accelerator: str = "T4",
@@ -2006,6 +2147,8 @@ def run_colab_rest_training(
     drive_project_dir: str = DEFAULT_DRIVE_PROJECT_DIR,
 ) -> int:
     """Provision/connect to a Colab runtime via REST API, train remotely, and download outputs."""
+    if not run_remote_tests and not (config_path and str(config_path).strip()):
+        raise ValueError("config_path is required when run_remote_tests is False.")
     norm_mount = normalize_drive_mount_method(drive_mount_method)
     norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
     rclone_config_path: Optional[Path] = None
@@ -2072,7 +2215,7 @@ def run_colab_rest_training(
         print(f"Started remote Jupyter session={session_id}, kernel={kernel_id}")
 
         remote_script = build_remote_training_script(
-            mode=mode,
+            config_path=config_path,
             stage=stage,
             run_remote_tests=run_remote_tests,
             drive_mount_method=norm_mount,
@@ -2124,7 +2267,7 @@ def run_colab_rest_training(
 def run_local_training(
     repo_root: Path,
     data_dir: Path,
-    mode: str,
+    config_path: Path,
     stage: str,
     output_dir: Optional[Path] = None,
 ) -> int:
@@ -2134,7 +2277,7 @@ def run_local_training(
             "ERROR: PyTorch ('torch') is not installed in the current Python environment.\n"
             "Local CNN training requires PyTorch (with CUDA recommended).\n"
             "Options:\n"
-            "  - Use Colab REST API GPU training (recommended): python vision_training/start_training.py --target colab\n"
+            "  - Use Colab REST API GPU training (recommended): python vision_training/start_training.py --target colab --config vision_training/configs/full.json\n"
             "  - Or install PyTorch locally in this environment and re-run with --target local.",
             file=sys.stderr,
         )
@@ -2144,10 +2287,10 @@ def run_local_training(
     cmd = [
         sys.executable,
         str(repo_root / "vision_training" / "train_cnn.py"),
+        "--config",
+        str(config_path),
         "--stage",
         stage,
-        "--mode",
-        mode,
         "--data-dir",
         str(data_dir),
         "--output-dir",
@@ -2174,10 +2317,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Training target: 'colab' (default, via Colab REST API) or 'local'.",
     )
     parser.add_argument(
-        "--mode",
-        choices=("full", "smoke"),
-        default="full",
-        help="Training mode: 'full' (default) or 'smoke'.",
+        "--config",
+        default=None,
+        help=(
+            "Path to JSON training parameter config file passed through to train_cnn.py "
+            "(e.g. vision_training/configs/full.json or vision_training/configs/smoke.json; "
+            "no default, required unless --list-specs or --run-remote-tests is used)."
+        ),
     )
     parser.add_argument(
         "--stage",
@@ -2332,6 +2478,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     repo_root = get_repo_root()
+    resolved_config_path: Optional[Path] = None
+    remote_config_arcname: Optional[str] = None
+    if args.config:
+        resolved_config_path = resolve_input_file(args.config, repo_root)
+        try:
+            validate_training_config(resolved_config_path, stage=args.stage)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        remote_config_arcname = resolve_bundle_config_arcname(resolved_config_path, repo_root)
+    elif not args.run_remote_tests:
+        print(
+            "ERROR: Missing required --config argument.\n"
+            "Pass a training parameter config JSON file, e.g.:\n"
+            "  --config vision_training/configs/full.json\n"
+            "  --config vision_training/configs/smoke.json",
+            file=sys.stderr,
+        )
+        return 1
+
     data_dir = resolve_input_dir(args.data_dir, repo_root)
     build_dir = resolve_output_dir(args.build_dir, repo_root)
     output_dir = resolve_output_dir(args.output_dir, repo_root)
@@ -2374,11 +2540,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         data_dir=data_dir,
         build_dir=build_dir,
         dataset_images=dataset_images,
+        config_path=resolved_config_path,
     )
     notebook_path = patch_colab_notebook(
         template_path=repo_root / "vision_training" / "colab_train_cnn.ipynb",
         dest_path=build_dir / "colab_train_cnn.ipynb",
-        mode=args.mode,
+        config_path=remote_config_arcname,
         stage=args.stage,
         drive_mount_method=args.drive_mount_method,
         rclone_remote=args.rclone_remote,
@@ -2402,7 +2569,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bundle_path=bundle_path,
                 build_dir=build_dir,
                 output_dir=output_dir,
-                mode=args.mode,
+                config_path=remote_config_arcname,
                 stage=args.stage,
                 variant=args.variant,
                 accelerator=args.accelerator,
@@ -2426,10 +2593,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
+    assert resolved_config_path is not None
     return run_local_training(
         repo_root=repo_root,
         data_dir=data_dir,
-        mode=args.mode,
+        config_path=resolved_config_path,
         stage=args.stage,
         output_dir=output_dir,
     )
