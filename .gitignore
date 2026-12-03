@@ -6,3 +6,5 @@ vision_training/data_set/*
 !vision_training/data_set/.gitkeep
 vision_training/build/
 vision_training/outputs/
+rclone.conf
+*.rclone.conf

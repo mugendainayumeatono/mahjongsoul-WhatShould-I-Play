@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -1169,6 +1170,202 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertIn("Epoch 1/1", out_buf.getvalue())
                 self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_drive_mount_method_normalization_and_notebook_patching(self) -> None:
+        self.assertEqual(start_training.normalize_drive_mount_method("none"), "none")
+        self.assertEqual(start_training.normalize_drive_mount_method("drive_mount"), "drive_mount")
+        self.assertEqual(start_training.normalize_drive_mount_method("drive.mount"), "drive_mount")
+        self.assertEqual(start_training.normalize_drive_mount_method("drive.mount()"), "drive_mount")
+        self.assertEqual(start_training.normalize_drive_mount_method("rclone"), "rclone")
+        with self.assertRaises(ValueError):
+            start_training.normalize_drive_mount_method("invalid-method")
+
+        self.assertEqual(start_training.normalize_rclone_remote("gdrive:"), "gdrive")
+        with self.assertRaises(ValueError):
+            start_training.normalize_rclone_remote("bad/remote")
+
+        template = Path(__file__).resolve().parent / "colab_train_cnn.ipynb"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            default_nb = tmp / "default.ipynb"
+            start_training.patch_colab_notebook(template, default_nb, mode="smoke", stage="tile")
+            default_parsed = json.loads(default_nb.read_text(encoding="utf-8"))
+            default_blob = "\n".join(
+                "".join(c.get("source", []))
+                for c in default_parsed.get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            self.assertIn('DRIVE_MOUNT_METHOD = "drive_mount"', default_blob)
+
+            rclone_nb = tmp / "rclone.ipynb"
+            start_training.patch_colab_notebook(
+                template,
+                rclone_nb,
+                mode="full",
+                stage="all",
+                drive_mount_method="rclone",
+                rclone_remote="my_gd:",
+                drive_data_dir="/content/drive/MyDrive/AI/custom_data",
+            )
+            rclone_parsed = json.loads(rclone_nb.read_text(encoding="utf-8"))
+            rclone_blob = "\n".join(
+                "".join(c.get("source", []))
+                for c in rclone_parsed.get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            self.assertIn('DRIVE_MOUNT_METHOD = "rclone"', rclone_blob)
+            self.assertIn('RCLONE_REMOTE = "my_gd"', rclone_blob)
+            self.assertIn('DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/custom_data"', rclone_blob)
+            for idx, cell in enumerate(rclone_parsed.get("cells", [])):
+                if cell.get("cell_type") == "code":
+                    src = "".join(cell.get("source", []))
+                    ast.parse(src, filename=f"patched_cell_{idx}")
+
+    def test_rclone_config_resolution_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_home = tmp / "home"
+            xdg_cfg = fake_home / ".config" / "rclone" / "rclone.conf"
+            xdg_cfg.parent.mkdir(parents=True)
+            xdg_cfg.write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+
+            env_cfg = tmp / "env_rclone.conf"
+            env_cfg.write_text("[other]\ntype = s3\n", encoding="utf-8")
+
+            explicit_cfg = tmp / "explicit_rclone.conf"
+            explicit_cfg.write_text("[my_drive]\ntype = drive\ntoken = {}\n", encoding="utf-8")
+
+            clean_env = {"RCLONE_CONFIG": "", "APPDATA": ""}
+            with mock.patch.dict(os.environ, clean_env, clear=False), mock.patch(
+                "vision_training.start_training.Path.home", return_value=fake_home
+            ):
+                self.assertEqual(start_training.resolve_rclone_config_path(explicit_cfg), explicit_cfg)
+                with mock.patch.dict(os.environ, {"RCLONE_CONFIG": str(env_cfg)}, clear=False):
+                    self.assertEqual(start_training.resolve_rclone_config_path(), env_cfg)
+                self.assertEqual(start_training.resolve_rclone_config_path(), xdg_cfg)
+
+                start_training.validate_rclone_config(explicit_cfg, "my_drive")
+                with self.assertRaises(start_training.ColabApiError) as ctx:
+                    start_training.validate_rclone_config(explicit_cfg, "gdrive")
+                self.assertIn("my_drive", str(ctx.exception))
+
+                xdg_cfg.unlink()
+                with self.assertRaises(start_training.ColabApiError) as missing_ctx:
+                    start_training.resolve_rclone_config_path()
+                self.assertIn("rclone config", str(missing_ctx.exception))
+
+    def test_build_remote_training_script_drive_mount_modes_ast(self) -> None:
+        for method in ("none", "drive_mount", "rclone"):
+            script = start_training.build_remote_training_script(
+                mode="smoke",
+                stage="tile",
+                skip_tests=True,
+                drive_mount_method=method,
+                rclone_remote="gdrive:",
+                drive_data_dir="/content/drive/MyDrive/AI/data_set",
+            )
+            ast.parse(script, filename=f"remote_{method}.py")
+            self.assertIn(f"DRIVE_MOUNT_METHOD = {method!r}", script)
+        rclone_script = start_training.build_remote_training_script(
+            mode="smoke",
+            stage="tile",
+            drive_mount_method="rclone",
+            rclone_remote="gdrive",
+        )
+        self.assertIn("rclone", rclone_script)
+        self.assertIn("drive.mount", rclone_script)
+
+    def test_run_colab_rest_training_rclone_uploads_config_and_allows_empty_local_dataset(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Mounted ok\n")
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                empty_data = tmp / "empty_data"
+                empty_data.mkdir()
+                build_dir = tmp / "build"
+                out_dir = tmp / "outputs"
+                rclone_cfg = tmp / "rclone.conf"
+                rclone_bytes = b"[gdrive]\ntype = drive\nscope = drive\ntoken = {\"access_token\":\"x\"}\n"
+                rclone_cfg.write_bytes(rclone_bytes)
+
+                # Invalid remote name inside rclone.conf fails fast before provisioning runtime
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf):
+                    rc_bad = start_training.main(
+                        [
+                            "--mode",
+                            "smoke",
+                            "--stage",
+                            "tile",
+                            "--data-dir",
+                            str(empty_data),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--drive-mount-method",
+                            "rclone",
+                            "--rclone-remote",
+                            "missing_remote",
+                            "--rclone-config",
+                            str(rclone_cfg),
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("missing_remote", err_buf.getvalue())
+                self.assertEqual(state.created_runtimes, [])
+
+                # Valid rclone.conf allows empty local dataset, uploads rclone.conf, and patches script
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    rc_ok = start_training.main(
+                        [
+                            "--mode",
+                            "smoke",
+                            "--stage",
+                            "tile",
+                            "--data-dir",
+                            str(empty_data),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--drive-mount-method",
+                            "rclone",
+                            "--rclone-remote",
+                            "gdrive",
+                            "--rclone-config",
+                            str(rclone_cfg),
+                            "--drive-data-dir",
+                            "AI/data_set",
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(state.assembled_files.get("content/rclone.conf"), rclone_bytes)
+                self.assertIn("DRIVE_MOUNT_METHOD = 'rclone'", ws.received_code)
+                self.assertIn("RCLONE_REMOTE = 'gdrive'", ws.received_code)
+                self.assertIn("DRIVE_DATA_DIR = 'AI/data_set'", ws.received_code)
+                self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
+                self.assertIn("runtimes/rt-created", state.deleted_runtimes)
         finally:
             srv.shutdown()
             srv.server_close()

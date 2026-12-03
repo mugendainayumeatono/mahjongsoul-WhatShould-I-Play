@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import configparser
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -35,6 +36,9 @@ OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 COLAB_CLIENT_AGENT = "mahjongsoul-vision-training/1.0"
 DEFAULT_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 TOKEN_REFRESH_MARGIN_SECONDS = 300
+DEFAULT_RCLONE_REMOTE = "gdrive"
+DEFAULT_DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"
+DEFAULT_DRIVE_PROJECT_DIR = "/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 _VARIANT_MAP = {
@@ -149,19 +153,124 @@ def build_training_bundle(
     return bundle_path, total_files, len(resolved_images)
 
 
+def normalize_drive_mount_method(raw: Optional[str]) -> str:
+    """Normalize Google Drive mount method ('none', 'drive_mount', or 'rclone')."""
+    val = str(raw if raw is not None else "none").strip().lower()
+    if val in ("none", "off", ""):
+        return "none"
+    if val in ("drive_mount", "drive.mount", "drive.mount()", "colab"):
+        return "drive_mount"
+    if val == "rclone":
+        return "rclone"
+    raise ValueError(
+        f"Unsupported --drive-mount-method: {raw!r} (expected 'none', 'drive_mount', or 'rclone')."
+    )
+
+
+def normalize_rclone_remote(raw: str) -> str:
+    """Validate and normalize an rclone remote name (strip trailing ':')."""
+    cleaned = str(raw or "").strip().rstrip(":")
+    if not cleaned or any(ch.isspace() or ch in ":/\\" for ch in cleaned):
+        raise ValueError(f"Invalid rclone remote name: {raw!r}")
+    return cleaned
+
+
+def _candidate_rclone_configs() -> List[Path]:
+    """Return candidate local rclone.conf locations in lookup order."""
+    candidates: List[Path] = []
+    env_cfg = os.environ.get("RCLONE_CONFIG", "").strip()
+    if env_cfg:
+        candidates.append(Path(env_cfg).expanduser())
+    home = Path.home()
+    candidates.append(home / ".config" / "rclone" / "rclone.conf")
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "rclone" / "rclone.conf")
+    candidates.append(home / ".rclone.conf")
+    return candidates
+
+
+def resolve_rclone_config_path(rclone_config: Optional[Path] = None) -> Path:
+    """Locate an existing rclone.conf file from explicit path, env, or standard locations."""
+    if rclone_config is not None:
+        explicit = Path(rclone_config).expanduser()
+        if not explicit.is_file():
+            raise ColabApiError(f"rclone config file not found: {explicit}")
+        return explicit
+
+    for cand in _candidate_rclone_configs():
+        if cand.is_file():
+            return cand
+
+    raise ColabApiError(
+        "No rclone.conf found for --drive-mount-method rclone.\n"
+        "Configure a Google Drive remote locally first with 'rclone config', "
+        "or pass --rclone-config <path> / set RCLONE_CONFIG."
+    )
+
+
+def validate_rclone_config(config_path: Path, remote_name: str) -> None:
+    """Verify that rclone.conf is readable INI and defines the requested remote section."""
+    parser = configparser.RawConfigParser()
+    try:
+        loaded = parser.read(config_path, encoding="utf-8")
+    except Exception as exc:
+        raise ColabApiError(f"Failed to parse rclone config '{config_path}': {exc}") from exc
+    if not loaded:
+        raise ColabApiError(f"Failed to read rclone config '{config_path}'.")
+    if not parser.has_section(remote_name):
+        available = ", ".join(parser.sections()) if parser.sections() else "none"
+        raise ColabApiError(
+            f"rclone remote '[{remote_name}]' not found in '{config_path}'. "
+            f"Available remotes: {available}. "
+            "Pass --rclone-remote <name> or configure a Google Drive remote via 'rclone config'."
+        )
+
+
 def patch_colab_notebook(
     template_path: Path,
     dest_path: Path,
     mode: str,
     stage: str,
+    drive_mount_method: Optional[str] = None,
+    rclone_remote: Optional[str] = None,
+    drive_data_dir: Optional[str] = None,
+    drive_project_dir: Optional[str] = None,
 ) -> Path:
-    """Write a copy of colab_train_cnn.ipynb with RUN_MODE and STAGE patched."""
+    """Write a copy of colab_train_cnn.ipynb with configuration variables patched."""
     if not template_path.is_file():
         raise FileNotFoundError(f"Notebook template not found: {template_path}")
 
     nb = json.loads(template_path.read_text(encoding="utf-8"))
-    run_mode_re = re.compile(r'^(RUN_MODE\s*=\s*)"[^"]*"(.*)$')
-    stage_re = re.compile(r'^(STAGE\s*=\s*)"[^"]*"(.*)$')
+    replacements: List[Tuple[re.Pattern[str], str]] = [
+        (re.compile(r'^(RUN_MODE\s*=\s*)"[^"]*"(.*)$'), mode),
+        (re.compile(r'^(STAGE\s*=\s*)"[^"]*"(.*)$'), stage),
+    ]
+    if drive_mount_method is not None:
+        replacements.append(
+            (
+                re.compile(r'^(DRIVE_MOUNT_METHOD\s*=\s*)"[^"]*"(.*)$'),
+                normalize_drive_mount_method(drive_mount_method),
+            )
+        )
+    if rclone_remote is not None:
+        replacements.append(
+            (
+                re.compile(r'^(RCLONE_REMOTE\s*=\s*)"[^"]*"(.*)$'),
+                normalize_rclone_remote(rclone_remote),
+            )
+        )
+    if drive_data_dir is not None:
+        replacements.append(
+            (re.compile(r'^(DRIVE_DATA_DIR\s*=\s*)"[^"]*"(.*)$'), str(drive_data_dir).strip())
+        )
+    if drive_project_dir is not None:
+        replacements.append(
+            (
+                re.compile(r'^(DRIVE_PROJECT_DIR\s*=\s*)"[^"]*"(.*)$'),
+                str(drive_project_dir).strip(),
+            )
+        )
 
     for cell in nb.get("cells", []):
         if cell.get("cell_type") != "code":
@@ -170,8 +279,8 @@ def patch_colab_notebook(
         lines = source.splitlines(keepends=True) if isinstance(source, str) else list(source)
         patched_lines = []
         for line in lines:
-            line = run_mode_re.sub(rf'\1"{mode}"\2', line)
-            line = stage_re.sub(rf'\1"{stage}"\2', line)
+            for pattern, value in replacements:
+                line = pattern.sub(lambda m, v=value: f"{m.group(1)}{json.dumps(v)}{m.group(2)}", line)
             patched_lines.append(line)
         cell["source"] = patched_lines
 
@@ -1444,14 +1553,22 @@ def build_remote_training_script(
     mode: str,
     stage: str,
     skip_tests: bool = False,
+    drive_mount_method: str = "none",
+    rclone_remote: str = DEFAULT_RCLONE_REMOTE,
+    drive_data_dir: str = DEFAULT_DRIVE_DATA_DIR,
+    drive_project_dir: str = DEFAULT_DRIVE_PROJECT_DIR,
 ) -> str:
     """Generate the self-contained Python script executed inside the Colab kernel."""
+    norm_mount = normalize_drive_mount_method(drive_mount_method)
+    norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
     return f'''
+import configparser
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 import zipfile
 from pathlib import Path
@@ -1459,6 +1576,11 @@ from pathlib import Path
 RUN_MODE = {mode!r}
 STAGE = {stage!r}
 SKIP_TESTS = {bool(skip_tests)!r}
+DRIVE_MOUNT_METHOD = {norm_mount!r}
+RCLONE_REMOTE = {norm_remote!r}
+DRIVE_DATA_DIR = {str(drive_data_dir).strip()!r}
+DRIVE_PROJECT_DIR = {str(drive_project_dir).strip()!r}
+IMAGE_EXTENSIONS = {{".png", ".jpg", ".jpeg", ".bmp", ".webp"}}
 
 ROOT_DIR = Path("/content") if Path("/content").is_dir() else Path.cwd()
 BUNDLE_CANDIDATES = [
@@ -1466,10 +1588,20 @@ BUNDLE_CANDIDATES = [
     Path("/content/mahjong_cnn_bundle.zip"),
     Path.cwd() / "mahjong_cnn_bundle.zip",
 ]
+RCLONE_CONF_CANDIDATES = [
+    ROOT_DIR / "rclone.conf",
+    Path("/content/rclone.conf"),
+    Path.home() / ".config" / "rclone" / "rclone.conf",
+]
 WORK_DIR = ROOT_DIR / "mahjong_cnn_work"
 OUTPUT_ZIP = ROOT_DIR / "mahjong_cnn_outputs.zip"
 LOG_PATH = WORK_DIR / "train.log"
 STATUS_PATH = WORK_DIR / "train_status.json"
+DRIVE_MOUNT_ROOT = Path("/content/drive")
+MYDRIVE_ROOT = DRIVE_MOUNT_ROOT / "MyDrive"
+_mounted_rclone_here = False
+_rclone_mount_proc = None
+_staged_rclone_conf = None
 
 
 def _write_status(done: bool, returncode: int, message: str = "") -> None:
@@ -1501,6 +1633,165 @@ def _run_and_log(cmd, log_fh) -> int:
     return int(proc.wait())
 
 
+def _count_dataset_images(root: Path) -> int:
+    if not root.is_dir():
+        return 0
+    return sum(1 for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+
+
+def _resolve_drive_path(raw_path: str) -> Path:
+    cleaned = str(raw_path).strip()
+    if cleaned.startswith("/"):
+        return Path(cleaned)
+    return MYDRIVE_ROOT / cleaned.lstrip("/")
+
+
+def _mount_google_drive(_log, log_fh):
+    global _mounted_rclone_here, _rclone_mount_proc, _staged_rclone_conf
+    if DRIVE_MOUNT_METHOD == "none":
+        return None
+    if DRIVE_MOUNT_METHOD == "drive_mount":
+        if not MYDRIVE_ROOT.exists():
+            from google.colab import drive
+
+            _log("[drive.mount] Mounting Google Drive at /content/drive...")
+            drive.mount(str(DRIVE_MOUNT_ROOT))
+        return None
+
+    # rclone mount mode
+    if not shutil.which("rclone"):
+        _log("[rclone] Installing rclone...")
+        rc_apt = _run_and_log(
+            ["bash", "-lc", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone"],
+            log_fh,
+        )
+        if rc_apt != 0 or not shutil.which("rclone"):
+            rc_sh = _run_and_log(["bash", "-lc", "curl -fsSL https://rclone.org/install.sh | bash"], log_fh)
+            if rc_sh != 0 or not shutil.which("rclone"):
+                raise RuntimeError("Failed to install rclone in Colab runtime.")
+
+    src_cfg = next((p for p in RCLONE_CONF_CANDIDATES if p.is_file()), None)
+    if src_cfg is None:
+        raise FileNotFoundError("rclone.conf not found in Colab runtime.")
+
+    dest_cfg = Path.home() / ".config" / "rclone" / "rclone.conf"
+    dest_cfg.parent.mkdir(parents=True, exist_ok=True)
+    if src_cfg.resolve() != dest_cfg.resolve():
+        shutil.copy2(src_cfg, dest_cfg)
+        _staged_rclone_conf = dest_cfg
+    os.chmod(dest_cfg, 0o600)
+
+    parser = configparser.RawConfigParser()
+    parser.read(dest_cfg, encoding="utf-8")
+    if not parser.has_section(RCLONE_REMOTE):
+        raise KeyError(f"rclone remote [{{RCLONE_REMOTE}}] missing from {{dest_cfg}}")
+
+    if MYDRIVE_ROOT.exists() and os.path.ismount(str(MYDRIVE_ROOT)):
+        _log(f"[rclone] Reusing existing mount at {{MYDRIVE_ROOT}}")
+        return dest_cfg
+
+    if os.path.ismount(str(MYDRIVE_ROOT)):
+        subprocess.run(["fusermount", "-uz", str(MYDRIVE_ROOT)], check=False)
+    MYDRIVE_ROOT.mkdir(parents=True, exist_ok=True)
+
+    rclone_log = WORK_DIR / "rclone_mount.log"
+    mount_cmd = [
+        "rclone",
+        "mount",
+        f"{{RCLONE_REMOTE}}:",
+        str(MYDRIVE_ROOT),
+        "--config",
+        str(dest_cfg),
+        "--vfs-cache-mode",
+        "writes",
+        "--vfs-read-chunk-size",
+        "64M",
+        "--dir-cache-time",
+        "30s",
+        "--log-file",
+        str(rclone_log),
+        "--log-level",
+        "INFO",
+    ]
+    _log(f"[rclone] Mounting {{RCLONE_REMOTE}}: -> {{MYDRIVE_ROOT}}...")
+    mount_proc = subprocess.Popen(
+        mount_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    for _ in range(40):
+        if mount_proc.poll() is not None:
+            tail = rclone_log.read_text(encoding="utf-8", errors="replace")[-1500:] if rclone_log.is_file() else ""
+            raise RuntimeError(f"rclone mount failed (rc={{mount_proc.returncode}}):\\n{{tail}}")
+        if os.path.ismount(str(MYDRIVE_ROOT)):
+            try:
+                os.listdir(MYDRIVE_ROOT)
+                _mounted_rclone_here = True
+                _rclone_mount_proc = mount_proc
+                _log(f"[rclone] Mounted {{RCLONE_REMOTE}}: at {{MYDRIVE_ROOT}}")
+                return dest_cfg
+            except OSError:
+                pass
+        time.sleep(0.5)
+    if mount_proc.poll() is None:
+        mount_proc.terminate()
+    tail = rclone_log.read_text(encoding="utf-8", errors="replace")[-1500:] if rclone_log.is_file() else ""
+    raise RuntimeError(f"Timed out waiting for rclone mount at {{MYDRIVE_ROOT}}.\\n{{tail}}")
+
+
+def _sync_drive_dataset_if_needed(rclone_cfg, _log, log_fh) -> None:
+    local_data_dir = WORK_DIR / "vision_training" / "data_set"
+    if _count_dataset_images(local_data_dir) > 0:
+        return
+    if DRIVE_MOUNT_METHOD == "none":
+        return
+
+    candidates = [
+        _resolve_drive_path(DRIVE_DATA_DIR),
+        _resolve_drive_path(DRIVE_PROJECT_DIR) / "data_set",
+    ]
+    src_dir = next((p for p in candidates if _count_dataset_images(p) > 0), None)
+    if src_dir is None:
+        raise FileNotFoundError(
+            "No dataset images in bundle or mounted Google Drive paths: "
+            + ", ".join(str(p) for p in candidates)
+        )
+
+    _log(f"Syncing dataset from Google Drive: {{src_dir}} -> {{local_data_dir}}")
+    local_data_dir.mkdir(parents=True, exist_ok=True)
+    copied_fast = False
+    if DRIVE_MOUNT_METHOD == "rclone" and rclone_cfg is not None:
+        try:
+            rel_drive = src_dir.relative_to(MYDRIVE_ROOT).as_posix()
+            rc_copy = _run_and_log(
+                [
+                    "rclone",
+                    "copy",
+                    f"{{RCLONE_REMOTE}}:{{rel_drive}}",
+                    str(local_data_dir),
+                    "--config",
+                    str(rclone_cfg),
+                    "--transfers",
+                    "16",
+                    "--checkers",
+                    "16",
+                    "--stats",
+                    "5s",
+                    "--stats-one-line",
+                ],
+                log_fh,
+            )
+            copied_fast = (rc_copy == 0)
+        except ValueError:
+            copied_fast = False
+    if not copied_fast:
+        shutil.copytree(src_dir, local_data_dir, dirs_exist_ok=True)
+    _log(f"Synced {{_count_dataset_images(local_data_dir)}} dataset images to {{local_data_dir}}")
+
+
 try:
     if WORK_DIR.exists():
         shutil.rmtree(WORK_DIR)
@@ -1513,7 +1804,7 @@ try:
             log_fh.write(msg + "\\n")
             log_fh.flush()
 
-        _log(f"Configuration: RUN_MODE={{RUN_MODE}}, STAGE={{STAGE}}")
+        _log(f"Configuration: RUN_MODE={{RUN_MODE}}, STAGE={{STAGE}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}")
         if shutil.which("nvidia-smi"):
             smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=False)
             if smi.stdout:
@@ -1537,6 +1828,9 @@ try:
         _log(f"Extracting {{bundle_path}} -> {{WORK_DIR}}")
         with zipfile.ZipFile(bundle_path, "r") as zf:
             zf.extractall(WORK_DIR)
+
+        rclone_cfg = _mount_google_drive(_log, log_fh)
+        _sync_drive_dataset_if_needed(rclone_cfg, _log, log_fh)
 
         os.chdir(WORK_DIR)
         if str(WORK_DIR) not in sys.path:
@@ -1591,6 +1885,21 @@ except Exception as exc:
         log_fh.write(tb + "\\n")
     _write_status(True, 1, str(exc))
     raise
+finally:
+    if _mounted_rclone_here and os.path.ismount(str(MYDRIVE_ROOT)):
+        subprocess.run(["fusermount", "-uz", str(MYDRIVE_ROOT)], check=False)
+    if _rclone_mount_proc is not None and _rclone_mount_proc.poll() is None:
+        _rclone_mount_proc.terminate()
+        try:
+            _rclone_mount_proc.wait(timeout=5)
+        except Exception:
+            _rclone_mount_proc.kill()
+    for _cfg_p in (ROOT_DIR / "rclone.conf", Path("/content/rclone.conf"), _staged_rclone_conf):
+        if _cfg_p is not None and _cfg_p.is_file():
+            try:
+                _cfg_p.unlink()
+            except OSError:
+                pass
 '''.strip()
 
 
@@ -1688,8 +1997,27 @@ def run_colab_rest_training(
     keep_runtime: bool = False,
     skip_remote_tests: bool = False,
     timeout: float = 7200.0,
+    drive_mount_method: str = "none",
+    rclone_remote: str = DEFAULT_RCLONE_REMOTE,
+    rclone_config: Optional[Path] = None,
+    drive_data_dir: str = DEFAULT_DRIVE_DATA_DIR,
+    drive_project_dir: str = DEFAULT_DRIVE_PROJECT_DIR,
 ) -> int:
     """Provision/connect to a Colab runtime via REST API, train remotely, and download outputs."""
+    norm_mount = normalize_drive_mount_method(drive_mount_method)
+    norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
+    rclone_config_path: Optional[Path] = None
+    if norm_mount == "rclone":
+        rclone_config_path = resolve_rclone_config_path(rclone_config)
+        validate_rclone_config(rclone_config_path, norm_remote)
+    elif norm_mount == "drive_mount":
+        print(
+            "WARNING: --drive-mount-method drive_mount calls google.colab.drive.mount(), "
+            "which requires an interactive Colab browser UI and usually fails in headless REST API runtimes "
+            "(prefer --drive-mount-method rclone for headless runs).",
+            file=sys.stderr,
+        )
+
     rest_client = _create_rest_client(
         access_token=access_token,
         token_file=token_file,
@@ -1726,6 +2054,7 @@ def run_colab_rest_training(
         prefix = jupyter.detect_content_prefix()
 
         remote_bundle_path = _join_remote_path(prefix, "mahjong_cnn_bundle.zip")
+        remote_rclone_path = _join_remote_path(prefix, "rclone.conf")
         remote_outputs_zip = _join_remote_path(prefix, "mahjong_cnn_outputs.zip")
         remote_status_path = _join_remote_path(prefix, "mahjong_cnn_work/train_status.json")
         remote_log_path = _join_remote_path(prefix, "mahjong_cnn_work/train.log")
@@ -1733,6 +2062,9 @@ def run_colab_rest_training(
         size_mb = bundle_path.stat().st_size / (1024 * 1024)
         print(f"Uploading {bundle_path.name} ({size_mb:.2f} MB) -> {remote_bundle_path}...")
         jupyter.upload_file(bundle_path, remote_bundle_path)
+        if rclone_config_path is not None:
+            print(f"Uploading rclone config ({rclone_config_path}) -> {remote_rclone_path}...")
+            jupyter.upload_file(rclone_config_path, remote_rclone_path)
 
         session_id, kernel_id = jupyter.create_session()
         print(f"Started remote Jupyter session={session_id}, kernel={kernel_id}")
@@ -1741,6 +2073,10 @@ def run_colab_rest_training(
             mode=mode,
             stage=stage,
             skip_tests=skip_remote_tests,
+            drive_mount_method=norm_mount,
+            rclone_remote=norm_remote,
+            drive_data_dir=drive_data_dir,
+            drive_project_dir=drive_project_dir,
         )
         try:
             jupyter.execute_code(kernel_id, session_id, remote_script, timeout=timeout)
@@ -1935,6 +2271,36 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=7200.0,
         help="Remote execution timeout in seconds (default: 7200).",
     )
+    parser.add_argument(
+        "--drive-mount-method",
+        choices=("none", "drive_mount", "rclone"),
+        default=None,
+        help=(
+            "Google Drive mount method inside Colab: 'none' (default for REST launcher), "
+            "'drive_mount' (google.colab.drive.mount() for browser notebooks), or "
+            "'rclone' (headless rclone mount using rclone.conf)."
+        ),
+    )
+    parser.add_argument(
+        "--rclone-remote",
+        default=DEFAULT_RCLONE_REMOTE,
+        help=f"rclone Google Drive remote name when using --drive-mount-method rclone (default: {DEFAULT_RCLONE_REMOTE}).",
+    )
+    parser.add_argument(
+        "--rclone-config",
+        default=None,
+        help="Path to local rclone.conf file (default: $RCLONE_CONFIG or ~/.config/rclone/rclone.conf).",
+    )
+    parser.add_argument(
+        "--drive-data-dir",
+        default=DEFAULT_DRIVE_DATA_DIR,
+        help=f"Dataset directory on mounted Google Drive when local data_set is empty (default: {DEFAULT_DRIVE_DATA_DIR}).",
+    )
+    parser.add_argument(
+        "--drive-project-dir",
+        default=DEFAULT_DRIVE_PROJECT_DIR,
+        help=f"Project directory on mounted Google Drive (default: {DEFAULT_DRIVE_PROJECT_DIR}).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1961,6 +2327,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     data_dir = resolve_input_dir(args.data_dir, repo_root)
     build_dir = resolve_output_dir(args.build_dir, repo_root)
     output_dir = resolve_output_dir(args.output_dir, repo_root)
+    effective_mount_method = normalize_drive_mount_method(args.drive_mount_method or "none")
+    rclone_config = Path(args.rclone_config).expanduser() if args.rclone_config else None
 
     try:
         dataset_images = collect_dataset_images(data_dir)
@@ -1969,13 +2337,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     if not args.package_only and len(dataset_images) == 0:
-        print(
-            f"ERROR: No dataset images found in '{data_dir}'.\n"
-            "Training requires tile crops under '<data_dir>/<mpsz_class>/*.png' "
-            "(and optional '<data_dir>/bad/*.png').\n"
-            "Populate vision_training/data_set/ (or pass --data-dir <path>) before starting training.",
-            file=sys.stderr,
+        if args.target == "local" or effective_mount_method == "none":
+            print(
+                f"ERROR: No dataset images found in '{data_dir}'.\n"
+                "Training requires tile crops under '<data_dir>/<mpsz_class>/*.png' "
+                "(and optional '<data_dir>/bad/*.png').\n"
+                "Populate vision_training/data_set/ (or pass --data-dir <path>, "
+                "or mount Google Drive with --drive-mount-method rclone).",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        norm_remote = (
+            normalize_rclone_remote(args.rclone_remote)
+            if effective_mount_method == "rclone"
+            else str(args.rclone_remote).strip().rstrip(":")
         )
+        if not args.package_only and args.target == "colab" and effective_mount_method == "rclone":
+            cfg_path = resolve_rclone_config_path(rclone_config)
+            validate_rclone_config(cfg_path, norm_remote)
+    except (ColabApiError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     bundle_path, total_files, image_count = build_training_bundle(
@@ -1989,6 +2372,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         dest_path=build_dir / "colab_train_cnn.ipynb",
         mode=args.mode,
         stage=args.stage,
+        drive_mount_method=args.drive_mount_method,
+        rclone_remote=args.rclone_remote,
+        drive_data_dir=args.drive_data_dir,
+        drive_project_dir=args.drive_project_dir,
     )
 
     size_mb = bundle_path.stat().st_size / (1024 * 1024)
@@ -2021,8 +2408,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 keep_runtime=args.keep_runtime,
                 skip_remote_tests=args.skip_remote_tests,
                 timeout=args.timeout,
+                drive_mount_method=effective_mount_method,
+                rclone_remote=args.rclone_remote,
+                rclone_config=rclone_config,
+                drive_data_dir=args.drive_data_dir,
+                drive_project_dir=args.drive_project_dir,
             )
-        except ColabApiError as exc:
+        except (ColabApiError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
