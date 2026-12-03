@@ -14,8 +14,8 @@ vision_training/
 ├── test_deduplicate_dataset.py      # deduplicate_dataset.py 单元与 CLI 测试（7 项）
 ├── train_cnn.py                     # 从零训练主脚本（单牌分类 + 全盘检测 + ONNX 导出与校验）
 ├── infer_screenshot.py              # ONNX / PyTorch 推理后端与独立截图推理 CLI
-├── start_training.py                # 一键打包 bundle + 配置 Colab Notebook + 启动训练
-├── start_training.ps1               # Windows PowerShell 一键启动封装脚本
+├── start_training.py                # 一键打包 bundle + Colab REST API 自动训练 / 本地训练启动器
+├── test_start_training.py           # start_training.py Colab REST API 与 WebSocket 离线单元测试
 ├── colab_train_cnn.ipynb            # Google Colab GPU 训练模板 Notebook（6 个 Cell）
 ├── test_cnn_pipeline.py             # CNN 全链路测试（数据/合成/防预训练审计/PyTorch+ONNX，14 项）
 ├── cnn/                             # 从零 CNN 核心 Python 包
@@ -40,8 +40,8 @@ vision_training/
 |---|---:|---|---|
 | [README.md](README.md) | 17.6 KB / 249 行 | 已追踪 | 完整说明文档：37 种 MPSZ 标签定义、`--save-tiles` 命名规范、相似度去重/左转用法、CNN 架构与 Colab/本地推理命令 |
 | [DIRECTORY_REPORT.md](DIRECTORY_REPORT.md) | — | 已追踪 | 本目录结构、文件清单、数据集统计与模块数据流报告 |
-| [start_training.ps1](start_training.ps1) | 0.4 KB / 12 行 | 已追踪 | PowerShell 快捷封装：自动优先用 `..\.venv\Scripts\python.exe` 调用 `start_training.py` 并透传全部参数 |
-| [start_training.py](start_training.py) | 12.2 KB / 343 行 | 已追踪 | 一键打包与启动器：打包代码 + `data_set/` + 示例图生成 `build/mahjong_cnn_bundle.zip`，按 `--mode`/`--stage` 改写 `build/colab_train_cnn.ipynb`，支持自动同步本地 Google Drive 或 `--target local` 本地训练 |
+| [start_training.py](start_training.py) | — | 已追踪 | 一键打包与 Colab REST API 启动器：打包代码 + `data_set/` + 示例图生成 `build/mahjong_cnn_bundle.zip`，默认通过 `colaboratory.googleapis.com/v1beta` 与 Jupyter 代理自动申请 GPU 运行时、上传、执行训练、回传 `outputs/` 并释放运行时；亦支持 `--package-only` 与 `--target local` |
+| [test_start_training.py](test_start_training.py) | — | 已追踪 | `start_training.py` 离线单元测试套件：基于本地 `ThreadingHTTPServer` 与回环 WebSocket 服务端验证 Token 解析、REST 运行时生命周期、分片上传下载、安全解压与失败清理逻辑 |
 | [colab_train_cnn.ipynb](colab_train_cnn.ipynb) | 12.7 KB / 311 行 | 已追踪 | Google Colab GPU 训练模板：依次执行环境检查与装 `onnx`（Cell 2）→ 三路自动加载压缩包（Cell 3）→ 跑单测与合成棋盘预览（Cell 4）→ 流式训练与 ONNX 导出（Cell 5）→ 曲线预览与产物打包下载/回传 Drive（Cell 6） |
 
 ### 2. 数据集清洗与测试
@@ -98,7 +98,7 @@ mahjongsoul_advisor.py --save-tiles
   data_set/<38类>/ ──▶ deduplicate_dataset.py（相似度去重 / --rotate-left）
         │
         ▼
-  start_training.ps1 / start_training.py（打包至 build/）
+  start_training.py（打包至 build/ 并通过 Colab REST API 自动调度训练）
         │
         ▼
   colab_train_cnn.ipynb / train_cnn.py（依赖 cnn/constants, dataset, models, synthetic_board）

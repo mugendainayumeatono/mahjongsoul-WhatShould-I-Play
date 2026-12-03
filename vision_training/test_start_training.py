@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Offline unit tests for vision_training/start_training.py (Colab REST API & Jupyter proxy)."""
+
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlparse
+import zipfile
+
+VISION_DIR = Path(__file__).resolve().parent
+REPO_ROOT = VISION_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from vision_training import start_training
+
+
+def _build_minimal_png_bytes() -> bytes:
+    """Return minimal valid 1x1 PNG bytes without external imaging libraries."""
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01\xf6\x178U"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+
+def _ws_recv_exact(sock: socket.socket, n: int, buf: bytearray) -> bytes:
+    while len(buf) < n:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise EOFError("Unexpected EOF on loopback WebSocket socket")
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _ws_read_client_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
+    b1, b2 = _ws_recv_exact(sock, 2, buf)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _ws_recv_exact(sock, 2, buf))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _ws_recv_exact(sock, 8, buf))[0]
+    mask_key = _ws_recv_exact(sock, 4, buf) if masked else None
+    payload = _ws_recv_exact(sock, length, buf) if length else b""
+    if mask_key is not None:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_send_server_frame(sock: socket.socket, opcode: int, payload: bytes, fin: bool = True) -> None:
+    b1 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    length = len(payload)
+    header = bytearray([b1])
+    if length < 126:
+        header.append(length)
+    elif length < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", length))
+    sock.sendall(bytes(header) + payload)
+
+
+class _LoopbackKernelWsServer:
+    """In-process RFC 6455 WebSocket server simulating Jupyter /api/kernels/<id>/channels."""
+
+    def __init__(
+        self,
+        expected_token: str,
+        *,
+        fail_execution: bool = False,
+        stdout_text: str = "Training epoch 1/1\n",
+    ) -> None:
+        self.expected_token = expected_token
+        self.fail_execution = fail_execution
+        self.stdout_text = stdout_text
+        self.received_headers: dict[str, str] = {}
+        self.received_code: str = ""
+        self.pong_payloads: list[bytes] = []
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self.port = int(self._srv.getsockname()[1])
+        self._stop = False
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+
+    def _serve_loop(self) -> None:
+        self._srv.settimeout(0.5)
+        while not self._stop:
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self._handle_client(conn)
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(5.0)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            sep = buf.index(b"\r\n\r\n")
+            raw_headers = bytes(buf[:sep]).decode("iso-8859-1")
+            del buf[: sep + 4]
+
+            lines = raw_headers.split("\r\n")
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            self.received_headers = headers
+
+            if headers.get("x-colab-runtime-proxy-token") != self.expected_token:
+                conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                return
+
+            ws_key = headers.get("sec-websocket-key", "")
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + start_training._WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            conn.sendall(resp.encode("ascii"))
+
+            opcode, payload = _ws_read_client_frame(conn, buf)
+            if opcode != 0x1:
+                return
+            req_msg = json.loads(payload.decode("utf-8"))
+            msg_id = req_msg["header"]["msg_id"]
+            self.received_code = req_msg["content"]["code"]
+
+            # 1) Send a PING to verify client automatically replies with PONG
+            _ws_send_server_frame(conn, 0x9, b"hb")
+            pong_op, pong_payload = _ws_read_client_frame(conn, buf)
+            if pong_op == 0xA:
+                self.pong_payloads.append(pong_payload)
+
+            # 2) Send fragmented stream message (fin=0 then fin=1 continuation)
+            stream_msg = json.dumps(
+                {
+                    "header": {"msg_id": "srv-1", "msg_type": "stream"},
+                    "parent_header": {"msg_id": msg_id},
+                    "content": {"name": "stdout", "text": self.stdout_text},
+                }
+            ).encode("utf-8")
+            mid = max(1, len(stream_msg) // 2)
+            _ws_send_server_frame(conn, 0x1, stream_msg[:mid], fin=False)
+            _ws_send_server_frame(conn, 0x0, stream_msg[mid:], fin=True)
+
+            # 3) Send execute_reply (or error) and idle status
+            if self.fail_execution:
+                err_msg = json.dumps(
+                    {
+                        "header": {"msg_id": "srv-2", "msg_type": "error"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {
+                            "ename": "RuntimeError",
+                            "evalue": "boom",
+                            "traceback": ["Traceback: boom"],
+                        },
+                    }
+                ).encode("utf-8")
+                _ws_send_server_frame(conn, 0x1, err_msg, fin=True)
+            else:
+                reply_msg = json.dumps(
+                    {
+                        "header": {"msg_id": "srv-2", "msg_type": "execute_reply"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"status": "ok"},
+                    }
+                ).encode("utf-8")
+                _ws_send_server_frame(conn, 0x1, reply_msg, fin=True)
+
+                idle_msg = json.dumps(
+                    {
+                        "header": {"msg_id": "srv-3", "msg_type": "status"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"execution_state": "idle"},
+                    }
+                ).encode("utf-8")
+                _ws_send_server_frame(conn, 0x1, idle_msg, fin=True)
+
+            # Drain optional CLOSE frame from client
+            try:
+                _ws_read_client_frame(conn, buf)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._stop = True
+        try:
+            self._srv.close()
+        except Exception:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+class _MockColabState:
+    """Shared state for local HTTP mock mimicking Colab REST + Jupyter proxy."""
+
+    def __init__(self, ws_port: int, *, initial_token: str = "proxy-tok-1") -> None:
+        self.ws_port = ws_port
+        self.proxy_token = initial_token
+        self.refreshed_token = "proxy-tok-2"
+        self.calls: list[tuple[str, str, dict[str, str]]] = []
+        self.created_runtimes: list[str] = []
+        self.deleted_runtimes: list[str] = []
+        self.deleted_sessions: list[str] = []
+        self.upload_chunks: dict[str, list[tuple[int | None, bytes]]] = {}
+        self.assembled_files: dict[str, bytes] = {}
+        self.op_polls = 0
+        self.use_files_endpoint = True
+        self.require_token_refresh_once = False
+        self.specs_payload = [
+            {
+                "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+                "eligible": True,
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+                "eligible": True,
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"},
+                "eligible": True,
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+                "eligible": True,
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
+                "eligible": False,
+            },
+        ]
+        # Build a sample mahjong_cnn_outputs.zip stored remotely
+        out_buf = io.BytesIO()
+        with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("outputs/labels.json", json.dumps({"tile_classes": ["1m"]}))
+            zf.writestr("outputs/tile_cnn.onnx", b"FAKE_ONNX_MODEL")
+        self.assembled_files["content/mahjong_cnn_outputs.zip"] = out_buf.getvalue()
+
+
+def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            return self.rfile.read(length) if length > 0 else b""
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            state.calls.append(("GET", parsed.path, hdrs))
+
+            if parsed.path == "/v1beta/subscription":
+                self._send_json(200, {"name": "subscription", "subscriptionTier": "SUBSCRIPTION_TIER_PRO"})
+                return
+
+            if parsed.path == "/v1beta/runtimespecs":
+                page = (qs.get("pageToken") or [""])[0]
+                if not page:
+                    self._send_json(
+                        200,
+                        {"runtimeSpecs": state.specs_payload[:2], "nextPageToken": "page2"},
+                    )
+                else:
+                    self._send_json(200, {"runtimeSpecs": state.specs_payload[2:]})
+                return
+
+            if parsed.path == "/v1beta/runtimes":
+                self._send_json(
+                    200,
+                    {
+                        "runtimes": [
+                            {
+                                "name": "runtimes/rt-existing",
+                                "connectionInfo": {
+                                    "url": f"http://127.0.0.1:{state.ws_port}",
+                                    "token": state.proxy_token,
+                                    "expireTime": (
+                                        datetime.now(timezone.utc) + timedelta(hours=1)
+                                    ).isoformat().replace("+00:00", "Z"),
+                                },
+                            }
+                        ]
+                    },
+                )
+                return
+
+            if parsed.path.startswith("/v1beta/runtimes/"):
+                rt_name = parsed.path[len("/v1beta/") :]
+                tok = state.refreshed_token if state.require_token_refresh_once else state.proxy_token
+                state.proxy_token = tok
+                self._send_json(
+                    200,
+                    {
+                        "name": rt_name,
+                        "connectionInfo": {
+                            "url": f"http://127.0.0.1:{self.server.server_port}",
+                            "proxyWsUrl": f"ws://127.0.0.1:{state.ws_port}",
+                            "token": tok,
+                            "expireTime": (
+                                datetime.now(timezone.utc) + timedelta(hours=1)
+                            ).isoformat().replace("+00:00", "Z"),
+                        },
+                    },
+                )
+                return
+
+            if parsed.path == "/v1/operations/op-123:wait":
+                state.op_polls += 1
+                if state.op_polls == 1:
+                    self._send_json(200, {"name": "operations/op-123", "done": False})
+                else:
+                    self._send_json(
+                        200,
+                        {
+                            "name": "operations/op-123",
+                            "done": True,
+                            "response": {
+                                "name": "runtimes/rt-created",
+                                "connectionInfo": {
+                                    "url": f"http://127.0.0.1:{self.server.server_port}",
+                                    "token": state.proxy_token,
+                                    "expireTime": (
+                                        datetime.now(timezone.utc) + timedelta(hours=1)
+                                    ).isoformat().replace("+00:00", "Z"),
+                                },
+                            },
+                        },
+                    )
+                return
+
+            if parsed.path == "/v1/operations/op-nowait:wait":
+                self._send_json(405, {"error": {"code": 405, "message": "wait unsupported"}})
+                return
+
+            if parsed.path == "/v1/operations/op-nowait":
+                self._send_json(
+                    200,
+                    {
+                        "name": "operations/op-nowait",
+                        "done": True,
+                        "response": {"name": "runtimes/rt-nowait"},
+                    },
+                )
+                return
+
+            # Jupyter proxy endpoints require X-Colab-Runtime-Proxy-Token
+            if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                self._send_json(401, {"error": {"message": "proxy token expired"}})
+                return
+            if state.require_token_refresh_once and hdrs.get("x-colab-runtime-proxy-token") == "proxy-tok-1":
+                self._send_json(401, {"error": {"message": "force refresh"}})
+                return
+
+            if parsed.path == "/api/contents":
+                self._send_json(
+                    200,
+                    {"type": "directory", "content": [{"name": "content", "type": "directory"}]},
+                )
+                return
+
+            if parsed.path.startswith("/files/"):
+                rel = parsed.path[len("/files/") :]
+                if not state.use_files_endpoint or rel not in state.assembled_files:
+                    self._send_json(404, {"error": {"message": "not found"}})
+                    return
+                raw = state.assembled_files[rel]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path.startswith("/api/contents/"):
+                rel = parsed.path[len("/api/contents/") :]
+                if rel not in state.assembled_files:
+                    self._send_json(404, {"error": {"message": "not found"}})
+                    return
+                raw = state.assembled_files[rel]
+                self._send_json(
+                    200,
+                    {
+                        "name": Path(rel).name,
+                        "path": rel,
+                        "type": "file",
+                        "format": "base64",
+                        "content": base64.b64encode(raw).decode("ascii"),
+                    },
+                )
+                return
+
+            self._send_json(404, {"error": {"message": f"Unhandled GET {parsed.path}"}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            body = self._read_body()
+            state.calls.append(("POST", parsed.path, hdrs))
+
+            if parsed.path == "/oauth2/token":
+                self._send_json(200, {"access_token": "refreshed-oauth-tok", "expires_in": 3600})
+                return
+
+            if parsed.path == "/v1beta/runtimes":
+                state.created_runtimes.append("runtimes/rt-created")
+                self._send_json(200, {"name": "operations/op-123", "done": False})
+                return
+
+            if parsed.path == "/api/sessions":
+                if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                    self._send_json(401, {"error": {"message": "unauthorized"}})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "id": "sess-1",
+                        "kernel": {"id": "kern-1"},
+                        "req": json.loads(body.decode("utf-8")),
+                    },
+                )
+                return
+
+            self._send_json(404, {"error": {"message": f"Unhandled POST {parsed.path}"}})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            body = json.loads(self._read_body().decode("utf-8"))
+            state.calls.append(("PUT", parsed.path, hdrs))
+
+            if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                self._send_json(401, {"error": {"message": "unauthorized"}})
+                return
+
+            if parsed.path.startswith("/api/contents/"):
+                rel = parsed.path[len("/api/contents/") :]
+                raw = base64.b64decode(body["content"])
+                chunk = body.get("chunk")
+                entries = state.upload_chunks.setdefault(rel, [])
+                entries.append((chunk, raw))
+                if chunk is None or chunk == -1:
+                    state.assembled_files[rel] = b"".join(part for _, part in entries)
+                self._send_json(200, {"path": rel, "type": "file"})
+                return
+
+            self._send_json(404, {"error": {"message": f"Unhandled PUT {parsed.path}"}})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            state.calls.append(("DELETE", parsed.path, hdrs))
+
+            if parsed.path.startswith("/v1beta/runtimes/"):
+                state.deleted_runtimes.append(parsed.path[len("/v1beta/") :])
+                self._send_json(200, {})
+                return
+
+            if parsed.path.startswith("/api/sessions/"):
+                state.deleted_sessions.append(parsed.path[len("/api/sessions/") :])
+                self._send_json(204, {})
+                return
+
+            self._send_json(404, {"error": {"message": f"Unhandled DELETE {parsed.path}"}})
+
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+class TestColabRestApiLauncher(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+
+    def test_start_training_ps1_is_deleted(self) -> None:
+        self.assertFalse((VISION_DIR / "start_training.ps1").exists())
+
+    def test_package_only_with_synthetic_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            data_dir = tmp / "data_set"
+            (data_dir / "1m").mkdir(parents=True)
+            (data_dir / "1m" / "tile_001.png").write_bytes(_build_minimal_png_bytes())
+            build_dir = tmp / "build"
+
+            rc = start_training.main(
+                [
+                    "--package-only",
+                    "--mode",
+                    "smoke",
+                    "--stage",
+                    "tile",
+                    "--data-dir",
+                    str(data_dir),
+                    "--build-dir",
+                    str(build_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            bundle = build_dir / "mahjong_cnn_bundle.zip"
+            nb_path = build_dir / "colab_train_cnn.ipynb"
+            self.assertTrue(bundle.is_file())
+            self.assertTrue(nb_path.is_file())
+
+            with zipfile.ZipFile(bundle, "r") as zf:
+                names = set(zf.namelist())
+            self.assertIn("vision_training/train_cnn.py", names)
+            self.assertIn("vision_training/data_set/1m/tile_001.png", names)
+
+            patched_nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            code_blob = "\n".join(
+                "".join(c.get("source", []))
+                for c in patched_nb.get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            self.assertIn('RUN_MODE = "smoke"', code_blob)
+            self.assertIn('STAGE = "tile"', code_blob)
+
+    def test_resolve_colab_access_token_precedence_and_refresh(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                direct_tok_file = tmp / "direct.json"
+                direct_tok_file.write_text(
+                    json.dumps(
+                        {
+                            "access_token": "file-direct-tok",
+                            "expiry": (datetime.now(timezone.utc) + timedelta(hours=1))
+                            .isoformat()
+                            .replace("+00:00", "Z"),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                refresh_tok_file = tmp / "refresh.json"
+                refresh_tok_file.write_text(
+                    json.dumps(
+                        {
+                            "access_token": "expired-tok",
+                            "expiry": "2020-01-01T00:00:00Z",
+                            "refresh_token": "rtok-1",
+                            "client_id": "cid",
+                            "client_secret": "csec",
+                            "token_uri": f"http://127.0.0.1:{srv.server_port}/oauth2/token",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                with mock.patch.dict(os.environ, {"COLAB_ACCESS_TOKEN": "env-tok"}, clear=False):
+                    self.assertEqual(
+                        start_training.resolve_colab_access_token(
+                            access_token="cli-tok", token_file=direct_tok_file
+                        ),
+                        "cli-tok",
+                    )
+                    self.assertEqual(
+                        start_training.resolve_colab_access_token(token_file=direct_tok_file),
+                        "env-tok",
+                    )
+
+                with mock.patch.dict(
+                    os.environ,
+                    {"COLAB_ACCESS_TOKEN": "", "GOOGLE_OAUTH_ACCESS_TOKEN": ""},
+                    clear=False,
+                ):
+                    self.assertEqual(
+                        start_training.resolve_colab_access_token(token_file=direct_tok_file),
+                        "file-direct-tok",
+                    )
+                    self.assertEqual(
+                        start_training.resolve_colab_access_token(token_file=refresh_tok_file),
+                        "refreshed-oauth-tok",
+                    )
+
+                # Missing everywhere raises actionable ColabApiError
+                empty_home = tmp / "empty_home"
+                empty_home.mkdir()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "COLAB_ACCESS_TOKEN": "",
+                        "GOOGLE_OAUTH_ACCESS_TOKEN": "",
+                        "GOOGLE_APPLICATION_CREDENTIALS": "",
+                        "APPDATA": "",
+                    },
+                    clear=False,
+                ), mock.patch("vision_training.start_training.shutil.which", return_value=None), mock.patch(
+                    "vision_training.start_training.Path.home", return_value=empty_home
+                ):
+                    with self.assertRaises(start_training.ColabApiError) as ctx:
+                        start_training.resolve_colab_access_token()
+                    self.assertIn("colaboratory.googleapis.com", str(ctx.exception))
+                    self.assertIn(start_training.COLAB_OAUTH_SCOPE, str(ctx.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_rest_client_specs_and_lifecycle(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            client = start_training.ColabRestClient(
+                access_token="oauth-abc",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+                quota_project="my-gcp-proj",
+            )
+            sub = client.get_subscription()
+            self.assertEqual(sub["subscriptionTier"], "SUBSCRIPTION_TIER_PRO")
+
+            self.assertEqual(
+                client.select_runtime_spec(variant="GPU", accelerator="T4", high_mem=False),
+                {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+            )
+            self.assertEqual(
+                client.select_runtime_spec(variant="GPU", accelerator="T4", high_mem=True),
+                {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"},
+            )
+            self.assertEqual(
+                client.select_runtime_spec(variant="GPU", accelerator="AUTO"),
+                {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+            )
+            self.assertEqual(
+                client.select_runtime_spec(variant="CPU", accelerator="T4"),
+                {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+            )
+            with self.assertRaises(start_training.ColabApiError) as ctx:
+                client.select_runtime_spec(variant="GPU", accelerator="A100")
+            self.assertIn("eligible=False", str(ctx.exception))
+
+            rt = client.create_runtime(
+                {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}
+            )
+            self.assertEqual(rt["name"], "runtimes/rt-created")
+            self.assertIn("connectionInfo", rt)
+            self.assertEqual(state.op_polls, 2)
+
+            # Fallback from :wait 405 -> GET operation -> get_runtime
+            rt_nowait = client.wait_operation("operations/op-nowait", poll_interval=0.05)
+            self.assertEqual(rt_nowait["name"], "runtimes/rt-nowait")
+
+            client.delete_runtime("rt-created")
+            self.assertIn("runtimes/rt-created", state.deleted_runtimes)
+
+            # Verify headers on REST calls
+            _, _, first_hdrs = state.calls[0]
+            self.assertEqual(first_hdrs.get("authorization"), "Bearer oauth-abc")
+            self.assertEqual(first_hdrs.get("x-colab-client-agent"), start_training.COLAB_CLIENT_AGENT)
+            self.assertEqual(first_hdrs.get("x-goog-user-project"), "my-gcp-proj")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_jupyter_chunked_upload_download_fallback_and_zip_slip(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-2")
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            rest = start_training.ColabRestClient(
+                access_token="oauth-abc",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+            )
+            # Trigger token refresh on near-expiry expireTime
+            runtime = {
+                "name": "runtimes/rt-1",
+                "connectionInfo": {
+                    "url": f"http://127.0.0.1:{srv.server_port}",
+                    "token": "stale-tok",
+                    "expireTime": (datetime.now(timezone.utc) + timedelta(seconds=60))
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                },
+            }
+            state.proxy_token = "proxy-tok-2"
+            jupyter = start_training.ColabJupyterClient(rest_client=rest, runtime=runtime)
+
+            self.assertEqual(jupyter.detect_content_prefix(), "content")
+            self.assertEqual(jupyter.proxy_token, "proxy-tok-2")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                src = tmp / "payload.bin"
+                payload_bytes = b"0123456789ABCDEF" * 300  # 4800 bytes
+                src.write_bytes(payload_bytes)
+
+                jupyter.upload_file(src, "content/payload.bin", chunk_bytes=1500)
+                chunks = state.upload_chunks["content/payload.bin"]
+                self.assertEqual([c for c, _ in chunks], [1, 2, 3, -1])
+                self.assertEqual(state.assembled_files["content/payload.bin"], payload_bytes)
+
+                # Direct /files download
+                dl1 = tmp / "dl1.bin"
+                jupyter.download_file("content/payload.bin", dl1)
+                self.assertEqual(dl1.read_bytes(), payload_bytes)
+
+                # Fallback /api/contents base64 download
+                state.use_files_endpoint = False
+                dl2 = tmp / "dl2.bin"
+                jupyter.download_file("content/payload.bin", dl2)
+                self.assertEqual(dl2.read_bytes(), payload_bytes)
+
+                # Zip extraction prefix stripping + Zip Slip rejection
+                good_zip = tmp / "good_out.zip"
+                with zipfile.ZipFile(good_zip, "w") as zf:
+                    zf.writestr("vision_training/outputs/tile_cnn.onnx", b"ONNX1")
+                    zf.writestr("outputs/nested/labels.json", b"{}")
+                out_dir = tmp / "extracted"
+                extracted = start_training.extract_outputs_zip(good_zip, out_dir)
+                self.assertEqual(len(extracted), 2)
+                self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"ONNX1")
+                self.assertEqual((out_dir / "nested" / "labels.json").read_bytes(), b"{}")
+
+                bad_zip = tmp / "evil.zip"
+                with zipfile.ZipFile(bad_zip, "w") as zf:
+                    zf.writestr("../escape.txt", b"evil")
+                with self.assertRaises(ValueError):
+                    start_training.extract_outputs_zip(bad_zip, out_dir)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_websocket_execute_code_and_run_colab_rest_cleanup(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Epoch 1 done\n")
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                bundle = tmp / "mahjong_cnn_bundle.zip"
+                with zipfile.ZipFile(bundle, "w") as zf:
+                    zf.writestr("vision_training/train_cnn.py", "print('ok')\n")
+                build_dir = tmp / "build"
+                build_dir.mkdir()
+                out_dir = tmp / "outputs"
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    stdout_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", stdout_buf):
+                        rc = start_training.run_colab_rest_training(
+                            bundle_path=bundle,
+                            build_dir=build_dir,
+                            output_dir=out_dir,
+                            mode="smoke",
+                            stage="tile",
+                            access_token="tok-ok",
+                            api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                            keep_runtime=False,
+                            timeout=10.0,
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("Epoch 1 done", stdout_buf.getvalue())
+                    self.assertEqual(ws.pong_payloads, [b"hb"])
+                    self.assertEqual(ws.received_headers.get("x-colab-runtime-proxy-token"), "proxy-tok-1")
+                    self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
+                    self.assertIn("runtimes/rt-created", state.deleted_runtimes)
+                    self.assertIn("sess-1", state.deleted_sessions)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_run_colab_rest_training_deletes_runtime_on_failure_and_respects_keep_flags(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=True)
+        state = _MockColabState(ws.port)
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                bundle = tmp / "mahjong_cnn_bundle.zip"
+                with zipfile.ZipFile(bundle, "w") as zf:
+                    zf.writestr("vision_training/train_cnn.py", "print('ok')\n")
+                build_dir = tmp / "build"
+                build_dir.mkdir()
+                out_dir = tmp / "outputs"
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    with self.assertRaises(start_training.ColabApiError):
+                        start_training.run_colab_rest_training(
+                            bundle_path=bundle,
+                            build_dir=build_dir,
+                            output_dir=out_dir,
+                            mode="smoke",
+                            stage="all",
+                            access_token="tok-ok",
+                            api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                            keep_runtime=False,
+                            timeout=10.0,
+                        )
+                    self.assertEqual(state.deleted_runtimes, ["runtimes/rt-created"])
+
+                    # When keep_runtime=True, runtime must NOT be deleted
+                    state.deleted_runtimes.clear()
+                    state.op_polls = 0
+                    ws.fail_execution = False
+                    rc = start_training.run_colab_rest_training(
+                        bundle_path=bundle,
+                        build_dir=build_dir,
+                        output_dir=out_dir,
+                        mode="smoke",
+                        stage="all",
+                        access_token="tok-ok",
+                        api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                        keep_runtime=True,
+                        timeout=10.0,
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(state.deleted_runtimes, [])
+
+                    # Reusing --runtime-name must NOT delete the pre-existing runtime
+                    state.deleted_runtimes.clear()
+                    rc_reuse = start_training.run_colab_rest_training(
+                        bundle_path=bundle,
+                        build_dir=build_dir,
+                        output_dir=out_dir,
+                        mode="smoke",
+                        stage="all",
+                        access_token="tok-ok",
+                        api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                        runtime_name="runtimes/rt-existing",
+                        keep_runtime=False,
+                    )
+                    self.assertEqual(rc_reuse, 0)
+                    self.assertEqual(state.deleted_runtimes, [])
+
+                    # --list-specs exits 0 without creating bundle
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc_list = start_training.main(
+                            [
+                                "--list-specs",
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                                "--build-dir",
+                                str(tmp / "unused_build"),
+                            ]
+                        )
+                    self.assertEqual(rc_list, 0)
+                    self.assertIn("VARIANT_GPU", out_buf.getvalue())
+                    self.assertFalse((tmp / "unused_build").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

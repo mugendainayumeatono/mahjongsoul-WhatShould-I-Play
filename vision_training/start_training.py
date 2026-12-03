@@ -1,24 +1,66 @@
 #!/usr/bin/env python3
-"""One-click packager and training launcher for Mahjong Soul from-scratch CNNs."""
+"""One-click packager and Colab REST API / local training launcher for Mahjong Soul CNNs."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
+import os
+from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
-import string
+import socket
+import ssl
+import struct
 import subprocess
 import sys
-import webbrowser
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, unquote, urlencode, urlparse
+from urllib.request import Request, getproxies, proxy_bypass, urlopen
+import uuid
 import zipfile
-from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
-COLAB_URL = "https://colab.research.google.com/?authuser=1"
-DRIVE_SUBPATH = Path("AI") / "mahjongsoul-WhatShould-I-Play"
+
+COLAB_API_BASE = "https://colaboratory.googleapis.com"
+COLAB_OAUTH_SCOPE = "https://www.googleapis.com/auth/colaboratory"
+OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+COLAB_CLIENT_AGENT = "mahjongsoul-vision-training/1.0"
+DEFAULT_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
+TOKEN_REFRESH_MARGIN_SECONDS = 300
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+_VARIANT_MAP = {
+    "CPU": "VARIANT_CPU",
+    "GPU": "VARIANT_GPU",
+    "TPU": "VARIANT_TPU",
+}
+_AUTO_ACCELERATOR_PRIORITY = ("L4", "T4", "A100", "H100")
+
+
+class ColabApiError(RuntimeError):
+    """Raised when a Google Colaboratory REST or runtime proxy operation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class _WebSocketDisconnectedError(ColabApiError):
+    """Raised when the kernel WebSocket drops before execution finishes."""
 
 
 def get_repo_root() -> Path:
@@ -38,12 +80,13 @@ def resolve_input_dir(raw_path: str, repo_root: Path) -> Path:
 
 
 def resolve_output_dir(raw_path: str, repo_root: Path) -> Path:
-    """Resolve an output directory, anchoring the default path under repo root."""
+    """Resolve an output directory, anchoring default paths under repo root."""
     candidate = Path(raw_path)
     if candidate.is_absolute():
         return candidate
-    if raw_path.replace("\\", "/").rstrip("/") == "vision_training/build":
-        return (repo_root / "vision_training" / "build").resolve()
+    normalized = raw_path.replace("\\", "/").rstrip("/")
+    if normalized in ("vision_training/build", "vision_training/outputs"):
+        return (repo_root / normalized).resolve()
     return (Path.cwd() / candidate).resolve()
 
 
@@ -136,66 +179,1449 @@ def patch_colab_notebook(
     return dest_path
 
 
-def find_google_drive_project_dir(extra_roots: Optional[Iterable[Path]] = None) -> Optional[Path]:
-    """Find an existing local Google Drive sync directory for the project."""
+def extract_outputs_zip(zip_path: Path, output_dir: Path) -> List[Path]:
+    """Safely extract mahjong_cnn_outputs.zip into output_dir with Zip Slip protection."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = output_dir.resolve()
+    extracted: List[Path] = []
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise ValueError(f"Unsafe archive member path: {info.filename}")
+
+            parts = [p for p in PurePosixPath(raw_name).parts if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Unsafe parent traversal in archive member: {info.filename}")
+
+            if info.is_dir():
+                continue
+
+            if len(parts) >= 2 and parts[0] == "vision_training" and parts[1] == "outputs":
+                rel_parts = parts[2:]
+            elif len(parts) >= 1 and parts[0] == "outputs":
+                rel_parts = parts[1:]
+            else:
+                rel_parts = parts
+
+            if not rel_parts:
+                continue
+
+            dest_path = (resolved_root / Path(*rel_parts)).resolve()
+            try:
+                dest_path.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(f"Archive member escapes output directory: {info.filename}") from exc
+
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_fh, dest_path.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+            extracted.append(dest_path)
+
+    return extracted
+
+
+def _parse_rfc3339(timestamp: str) -> datetime:
+    """Parse an RFC 3339 timestamp string safely on Python >= 3.10."""
+    normalized = timestamp.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _parse_http_error(exc: HTTPError) -> Tuple[int, str]:
+    """Extract HTTP status code and readable error text from urllib HTTPError."""
+    status = int(getattr(exc, "code", 0) or 0)
+    raw = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+    except Exception:
+        raw = str(exc)
+
+    detail = raw.strip()
+    if detail:
+        try:
+            payload = json.loads(detail)
+            if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                err = payload["error"]
+                msg = err.get("message") or detail
+                err_status = err.get("status")
+                detail = f"{err_status}: {msg}" if err_status else str(msg)
+        except Exception:
+            pass
+    return status, detail or str(exc)
+
+
+def refresh_oauth_token(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    token_url: str = OAUTH_TOKEN_URL,
+    timeout: float = 30.0,
+) -> str:
+    """Exchange an OAuth2 refresh_token for a fresh access_token."""
+    body = urlencode(
+        {
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+        }
+    ).encode("utf-8")
+    req = Request(
+        token_url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as exc:
+        status, detail = _parse_http_error(exc)
+        raise ColabApiError(
+            f"Failed to refresh OAuth2 token (HTTP {status}): {detail}",
+            status_code=status,
+            detail=detail,
+        ) from exc
+    except URLError as exc:
+        raise ColabApiError(f"Network error while refreshing OAuth2 token: {exc}") from exc
+
+    token = str(payload.get("access_token") or "").strip()
+    if not token:
+        raise ColabApiError("OAuth2 token refresh response did not contain 'access_token'.")
+    return token
+
+
+def _token_from_credential_file(path: Path, timeout: float = 30.0) -> Optional[str]:
+    """Read or refresh an access token from an ADC or OAuth token JSON file."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ColabApiError(f"Failed to parse credential file '{path}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        return None
+
+    direct_token = str(data.get("access_token") or data.get("token") or "").strip()
+    if direct_token:
+        expiry_raw = data.get("expiry") or data.get("expires_at") or data.get("expireTime")
+        expired = False
+        if isinstance(expiry_raw, (int, float)):
+            expired = time.time() >= float(expiry_raw) - 60.0
+        elif isinstance(expiry_raw, str) and expiry_raw.strip():
+            try:
+                expired = datetime.now(timezone.utc).timestamp() >= _parse_rfc3339(expiry_raw).timestamp() - 60.0
+            except ValueError:
+                expired = False
+        if not expired:
+            return direct_token
+
+    refresh_tok = str(data.get("refresh_token") or "").strip()
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret = str(data.get("client_secret") or "").strip()
+    token_uri = str(data.get("token_uri") or OAUTH_TOKEN_URL).strip() or OAUTH_TOKEN_URL
+    if refresh_tok and client_id and client_secret:
+        return refresh_oauth_token(
+            client_id=client_id,
+            client_secret=client_secret,
+            refresh_token=refresh_tok,
+            token_url=token_uri,
+            timeout=timeout,
+        )
+
+    return direct_token or None
+
+
+def resolve_colab_access_token(
+    access_token: Optional[str] = None,
+    token_file: Optional[Path] = None,
+    timeout: float = 30.0,
+) -> str:
+    """Resolve an OAuth2 access token with the colaboratory scope from CLI, env, gcloud ADC, or token files."""
+    if access_token and access_token.strip():
+        return access_token.strip()
+
+    for env_name in ("COLAB_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return env_val
+
+    if token_file is not None:
+        if not token_file.is_file():
+            raise ColabApiError(f"Token file not found: {token_file}")
+        resolved = _token_from_credential_file(token_file, timeout=timeout)
+        if not resolved:
+            raise ColabApiError(f"Token file '{token_file}' did not contain usable OAuth credentials.")
+        return resolved
+
+    gcloud_bin = shutil.which("gcloud") or shutil.which("gcloud.cmd")
+    if gcloud_bin:
+        try:
+            proc = subprocess.run(
+                [gcloud_bin, "auth", "application-default", "print-access-token"],
+                capture_output=True,
+                text=True,
+                timeout=min(15.0, timeout),
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            pass
+
+    candidate_files: List[Path] = []
+    gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if gac:
+        candidate_files.append(Path(gac))
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidate_files.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
     home = Path.home()
-    direct_candidates: List[Path] = [
-        Path(r"G:\My Drive") / DRIVE_SUBPATH,
-        Path(r"G:\我的云端硬盘") / DRIVE_SUBPATH,
-        home / "Google Drive" / "My Drive" / DRIVE_SUBPATH,
-        home / "My Drive" / DRIVE_SUBPATH,
-    ]
-    if extra_roots:
-        direct_candidates.extend(extra_roots)
+    candidate_files.extend(
+        [
+            home / ".config" / "gcloud" / "application_default_credentials.json",
+            home / ".config" / "colab-cli" / "token.json",
+        ]
+    )
+    for cand in candidate_files:
+        resolved = _token_from_credential_file(cand, timeout=timeout)
+        if resolved:
+            return resolved
 
-    for candidate in direct_candidates:
-        if candidate.is_dir():
-            return candidate
-
-    drive_roots: List[Path] = [
-        home / "Google Drive" / "My Drive",
-        home / "My Drive",
-    ]
-    for letter in string.ascii_uppercase:
-        if letter in ("A", "B", "C"):
-            continue
-        drive_roots.append(Path(f"{letter}:\\My Drive"))
-        drive_roots.append(Path(f"{letter}:\\我的云端硬盘"))
-
-    for root in drive_roots:
-        if root.is_dir():
-            target = root / DRIVE_SUBPATH
-            target.mkdir(parents=True, exist_ok=True)
-            return target
-
-    return None
+    raise ColabApiError(
+        "No Google Colab OAuth2 access token found.\n"
+        "Configure Application Default Credentials with the colaboratory scope:\n"
+        "  gcloud services enable colaboratory.googleapis.com\n"
+        "  gcloud auth application-default login \\\n"
+        "    --scopes=openid,https://www.googleapis.com/auth/cloud-platform,"
+        "https://www.googleapis.com/auth/userinfo.email,"
+        f"{COLAB_OAUTH_SCOPE}\n"
+        "Or supply --access-token / --token-file / COLAB_ACCESS_TOKEN."
+    )
 
 
-def print_colab_instructions(
-    bundle_path: Path,
-    notebook_path: Path,
-    drive_dir: Optional[Path],
+class ColabRestClient:
+    """Pure-stdlib client for Google Colaboratory REST API (colaboratory.googleapis.com/v1beta)."""
+
+    def __init__(
+        self,
+        access_token: str,
+        base_url: str = COLAB_API_BASE,
+        quota_project: Optional[str] = None,
+        timeout: float = 60.0,
+    ) -> None:
+        self.access_token = access_token.strip()
+        self.base_url = base_url.rstrip("/")
+        self.quota_project = quota_project.strip() if quota_project and quota_project.strip() else None
+        self.timeout = float(timeout)
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        if params:
+            filtered = [(k, str(v)) for k, v in params.items() if v is not None and v != ""]
+            if filtered:
+                url = f"{url}?{urlencode(filtered)}"
+
+        headers: Dict[str, str] = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
+        }
+        if self.quota_project:
+            headers["X-Goog-User-Project"] = self.quota_project
+
+        data_bytes: Optional[bytes] = None
+        if body is not None:
+            data_bytes = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = Request(url, data=data_bytes, method=method.upper(), headers=headers)
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                return json.loads(raw) if raw else {}
+        except HTTPError as exc:
+            status, detail = _parse_http_error(exc)
+            hint = ""
+            if status in (401, 403):
+                hint = (
+                    " (verify colaboratory.googleapis.com is enabled and your token includes "
+                    f"'{COLAB_OAUTH_SCOPE}')"
+                )
+            raise ColabApiError(
+                f"Colab REST API {method.upper()} {path} failed (HTTP {status}): {detail}{hint}",
+                status_code=status,
+                detail=detail,
+            ) from exc
+        except URLError as exc:
+            raise ColabApiError(f"Network error calling Colab REST API {method.upper()} {path}: {exc}") from exc
+
+    def get_subscription(self) -> Dict[str, Any]:
+        """GET /v1beta/subscription."""
+        return self._request_json("GET", "/v1beta/subscription")
+
+    def list_runtime_specs(self) -> List[Dict[str, Any]]:
+        """GET /v1beta/runtimespecs with pagination support."""
+        specs: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        while True:
+            params = {"pageToken": page_token} if page_token else None
+            payload = self._request_json("GET", "/v1beta/runtimespecs", params=params)
+            batch = payload.get("runtimeSpecs") or payload.get("runtimespecs") or []
+            if isinstance(batch, list):
+                specs.extend(batch)
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return specs
+
+    def select_runtime_spec(
+        self,
+        variant: str = "GPU",
+        accelerator: str = "T4",
+        high_mem: bool = False,
+    ) -> Dict[str, str]:
+        """Select an eligible RuntimeSpec.Key matching variant, accelerator, and memory shape."""
+        variant_key = _VARIANT_MAP.get(variant.strip().upper(), variant.strip().upper())
+        accel_target = accelerator.strip().upper()
+        if variant_key == "VARIANT_CPU" and accel_target in ("", "T4", "AUTO", "ANY"):
+            accel_target = "NONE"
+
+        specs = self.list_runtime_specs()
+        eligible = [s for s in specs if s.get("eligible", True) and isinstance(s.get("key"), dict)]
+        by_variant = [s for s in eligible if str(s["key"].get("variant", "")).upper() == variant_key]
+
+        if accel_target in ("AUTO", "ANY"):
+            candidates: List[Dict[str, Any]] = []
+            for preferred in _AUTO_ACCELERATOR_PRIORITY:
+                matched = [
+                    s for s in by_variant if str(s["key"].get("accelerator", "")).upper() == preferred
+                ]
+                if matched:
+                    candidates = matched
+                    break
+            if not candidates:
+                candidates = by_variant
+        else:
+            candidates = [
+                s for s in by_variant if str(s["key"].get("accelerator", "")).upper() == accel_target
+            ]
+
+        if not candidates:
+            available = [
+                f"{s.get('key', {}).get('variant')}/{s.get('key', {}).get('accelerator')}/"
+                f"{s.get('key', {}).get('shape')} (eligible={s.get('eligible')})"
+                for s in specs
+            ]
+            raise ColabApiError(
+                f"No eligible Colab runtime spec found for variant={variant_key}, accelerator={accel_target}. "
+                f"Available specs: {', '.join(available) if available else 'none'}"
+            )
+
+        preferred_shapes = (
+            ("SHAPE_HIGHMEM", "SHAPE_STANDARD", "SHAPE_UNSPECIFIED")
+            if high_mem
+            else ("SHAPE_STANDARD", "SHAPE_UNSPECIFIED", "SHAPE_HIGHMEM")
+        )
+        for shape in preferred_shapes:
+            for spec in candidates:
+                if str(spec["key"].get("shape", "")).upper() == shape:
+                    return dict(spec["key"])
+        return dict(candidates[0]["key"])
+
+    def list_runtimes(self) -> List[Dict[str, Any]]:
+        """GET /v1beta/runtimes with pagination support."""
+        runtimes: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        while True:
+            params = {"pageToken": page_token} if page_token else None
+            payload = self._request_json("GET", "/v1beta/runtimes", params=params)
+            batch = payload.get("runtimes") or []
+            if isinstance(batch, list):
+                runtimes.extend(batch)
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return runtimes
+
+    @staticmethod
+    def _normalize_runtime_name(runtime_name: str) -> str:
+        cleaned = runtime_name.strip().lstrip("/")
+        if not cleaned.startswith("runtimes/"):
+            cleaned = f"runtimes/{cleaned}"
+        return cleaned
+
+    def get_runtime(self, runtime_name: str) -> Dict[str, Any]:
+        """GET /v1beta/{name=runtimes/*}."""
+        norm = self._normalize_runtime_name(runtime_name)
+        return self._request_json("GET", f"/v1beta/{norm}")
+
+    def wait_operation(
+        self,
+        operation_name: str,
+        poll_interval: float = 2.0,
+        timeout: float = 300.0,
+    ) -> Dict[str, Any]:
+        """Poll a Google Long-Running Operation until completion."""
+        op_path = operation_name.strip().lstrip("/")
+        deadline = time.monotonic() + timeout
+        use_wait = True
+        version_prefix = "/v1"
+
+        while True:
+            if time.monotonic() > deadline:
+                raise ColabApiError(f"Timed out waiting for operation '{op_path}' after {timeout:.0f}s.")
+
+            remaining = max(1.0, deadline - time.monotonic())
+            try:
+                if use_wait:
+                    wait_secs = min(30, int(remaining))
+                    op = self._request_json(
+                        "GET",
+                        f"{version_prefix}/{op_path}:wait",
+                        params={"timeout": f"{wait_secs}s"},
+                    )
+                else:
+                    op = self._request_json("GET", f"{version_prefix}/{op_path}")
+            except ColabApiError as exc:
+                if use_wait and exc.status_code in (404, 405, 501):
+                    use_wait = False
+                    continue
+                if version_prefix == "/v1" and exc.status_code == 404:
+                    version_prefix = "/v1beta"
+                    continue
+                raise
+
+            if op.get("done"):
+                if "error" in op and op["error"]:
+                    err = op["error"]
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    code = err.get("code") if isinstance(err, dict) else None
+                    raise ColabApiError(
+                        f"Operation '{op_path}' failed: {msg}",
+                        status_code=code if isinstance(code, int) else None,
+                    )
+                resp = op.get("response")
+                return resp if isinstance(resp, dict) else op
+
+            time.sleep(min(poll_interval, max(0.1, deadline - time.monotonic())))
+
+    def create_runtime(
+        self,
+        runtime_spec_key: Dict[str, str],
+        runtime_id: Optional[str] = None,
+        wait_timeout: float = 300.0,
+    ) -> Dict[str, Any]:
+        """POST /v1beta/runtimes and await provisioning if an LRO Operation is returned."""
+        params: Dict[str, Any] = {"requestId": str(uuid.uuid4())}
+        if runtime_id and runtime_id.strip():
+            params["runtimeId"] = runtime_id.strip()
+
+        payload = self._request_json(
+            "POST",
+            "/v1beta/runtimes",
+            body={"runtimeSpec": runtime_spec_key},
+            params=params,
+        )
+        if "connectionInfo" in payload:
+            return payload
+
+        if "done" in payload or str(payload.get("name", "")).startswith("operations/"):
+            if payload.get("done"):
+                if "error" in payload and payload["error"]:
+                    raise ColabApiError(f"Runtime creation failed: {payload['error']}")
+                runtime = payload.get("response") or {}
+            else:
+                runtime = self.wait_operation(str(payload["name"]), timeout=wait_timeout)
+        else:
+            runtime = payload
+
+        if isinstance(runtime, dict) and runtime.get("name") and "connectionInfo" not in runtime:
+            runtime = self.get_runtime(str(runtime["name"]))
+        return runtime
+
+    def delete_runtime(self, runtime_name: str, wait_timeout: float = 120.0) -> None:
+        """DELETE /v1beta/{name=runtimes/*}."""
+        norm = self._normalize_runtime_name(runtime_name)
+        payload = self._request_json("DELETE", f"/v1beta/{norm}")
+        if (
+            isinstance(payload, dict)
+            and ("done" in payload or str(payload.get("name", "")).startswith("operations/"))
+            and not payload.get("done")
+        ):
+            self.wait_operation(str(payload["name"]), timeout=wait_timeout)
+
+
+class _SimpleWebSocket:
+    """Minimal pure-stdlib RFC 6455 WebSocket client supporting ws://, wss://, and HTTP CONNECT proxies."""
+
+    def __init__(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 30.0,
+    ) -> None:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("ws", "wss"):
+            raise ValueError(f"Unsupported WebSocket scheme: {parsed.scheme}")
+        if not parsed.hostname:
+            raise ValueError(f"Invalid WebSocket URL: {url}")
+
+        use_tls = parsed.scheme == "wss"
+        host = parsed.hostname
+        port = parsed.port or (443 if use_tls else 80)
+        path_and_query = parsed.path or "/"
+        if parsed.query:
+            path_and_query = f"{path_and_query}?{parsed.query}"
+
+        raw_sock = self._connect_socket(host, port, use_tls, timeout)
+        if use_tls:
+            ctx = ssl.create_default_context()
+            self._sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            self._sock = raw_sock
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+        self._closed = False
+
+        try:
+            self._perform_handshake(host, port, use_tls, path_and_query, headers or {})
+        except Exception:
+            self.close()
+            raise
+
+    @staticmethod
+    def _select_proxy(host: str, use_tls: bool) -> Optional[str]:
+        if proxy_bypass(host):
+            return None
+        proxies = getproxies()
+        scheme_key = "https" if use_tls else "http"
+        return proxies.get(scheme_key) or proxies.get("all")
+
+    def _connect_socket(self, host: str, port: int, use_tls: bool, timeout: float) -> socket.socket:
+        proxy_url = self._select_proxy(host, use_tls)
+        if not proxy_url:
+            return socket.create_connection((host, port), timeout=timeout)
+
+        p = urlparse(proxy_url)
+        if not p.hostname:
+            return socket.create_connection((host, port), timeout=timeout)
+        proxy_port = p.port or 8080
+        sock = socket.create_connection((p.hostname, proxy_port), timeout=timeout)
+        try:
+            connect_lines = [
+                f"CONNECT {host}:{port} HTTP/1.1",
+                f"Host: {host}:{port}",
+            ]
+            if p.username is not None:
+                creds = f"{unquote(p.username)}:{unquote(p.password or '')}".encode("utf-8")
+                auth_b64 = base64.b64encode(creds).decode("ascii")
+                connect_lines.append(f"Proxy-Authorization: Basic {auth_b64}")
+            connect_lines.extend(["", ""])
+            sock.sendall("\r\n".join(connect_lines).encode("ascii"))
+
+            resp_buf = bytearray()
+            while b"\r\n\r\n" not in resp_buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ColabApiError("Proxy closed connection during HTTP CONNECT.")
+                resp_buf.extend(chunk)
+            status_line = bytes(resp_buf).split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            parts = status_line.split()
+            if len(parts) < 2 or not parts[1].startswith("200"):
+                raise ColabApiError(f"HTTP CONNECT proxy rejected tunnel: {status_line}")
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def _perform_handshake(
+        self,
+        host: str,
+        port: int,
+        use_tls: bool,
+        path_and_query: str,
+        extra_headers: Dict[str, str],
+    ) -> None:
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        default_port = 443 if use_tls else 80
+        host_header = host if port == default_port else f"{host}:{port}"
+        origin_scheme = "https" if use_tls else "http"
+
+        req_headers = {
+            "Host": host_header,
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": ws_key,
+            "Sec-WebSocket-Version": "13",
+            "Origin": f"{origin_scheme}://{host_header}",
+        }
+        req_headers.update(extra_headers)
+
+        lines = [f"GET {path_and_query} HTTP/1.1"]
+        for k, v in req_headers.items():
+            lines.append(f"{k}: {v}")
+        lines.extend(["", ""])
+        self._sock.sendall("\r\n".join(lines).encode("utf-8"))
+
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ColabApiError("WebSocket handshake failed: unexpected EOF from server.")
+            self._buf.extend(chunk)
+
+        sep_idx = self._buf.index(b"\r\n\r\n")
+        header_bytes = bytes(self._buf[:sep_idx])
+        del self._buf[: sep_idx + 4]
+
+        header_lines = header_bytes.decode("iso-8859-1").split("\r\n")
+        status_line = header_lines[0]
+        parts = status_line.split()
+        if len(parts) < 2 or parts[1] != "101":
+            raise ColabApiError(f"WebSocket upgrade failed: {status_line}")
+
+        resp_headers: Dict[str, str] = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        actual_accept = resp_headers.get("sec-websocket-accept", "")
+        if actual_accept != expected_accept:
+            raise ColabApiError(
+                f"Invalid Sec-WebSocket-Accept header: expected {expected_accept}, got {actual_accept}"
+            )
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket connection closed by peer.")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed:
+            return
+        fin_opcode = 0x80 | (opcode & 0x0F)
+        length = len(payload)
+        mask_bit = 0x80
+        header = bytearray([fin_opcode])
+        if length < 126:
+            header.append(mask_bit | length)
+        elif length < 65536:
+            header.append(mask_bit | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(mask_bit | 127)
+            header.extend(struct.pack("!Q", length))
+
+        mask_key = secrets.token_bytes(4)
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        """Send a masked RFC 6455 text frame."""
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def send_pong(self, payload: bytes = b"") -> None:
+        """Send a masked RFC 6455 pong control frame."""
+        self._send_frame(0xA, payload[:125])
+
+    def recv_text(self, timeout: Optional[float] = None) -> Optional[str]:
+        """Receive the next complete text message, returning None on clean close."""
+        if self._closed:
+            return None
+        if timeout is not None:
+            self._sock.settimeout(timeout)
+
+        fragments: List[bytes] = []
+        message_opcode: Optional[int] = None
+
+        while True:
+            try:
+                b1, b2 = self._read_exact(2)
+            except EOFError:
+                self._closed = True
+                return None
+
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+
+            mask_key = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length else b""
+            if mask_key is not None:
+                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # CLOSE
+                try:
+                    self._send_frame(0x8, payload[:2])
+                except Exception:
+                    pass
+                self._closed = True
+                return None
+            if opcode == 0x9:  # PING
+                self.send_pong(payload)
+                continue
+            if opcode == 0xA:  # PONG
+                continue
+
+            if opcode in (0x1, 0x2):
+                message_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0x0:
+                if message_opcode is None:
+                    continue
+                fragments.append(payload)
+            else:
+                continue
+
+            if fin:
+                full_payload = b"".join(fragments)
+                return full_payload.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        """Close the WebSocket cleanly."""
+        if not self._closed:
+            try:
+                self._send_frame(0x8, struct.pack("!H", 1000))
+            except Exception:
+                pass
+            self._closed = True
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class ColabJupyterClient:
+    """Client for a Colab runtime's authenticated Jupyter HTTP & WebSocket proxy."""
+
+    def __init__(
+        self,
+        rest_client: ColabRestClient,
+        runtime: Dict[str, Any],
+        timeout: float = 120.0,
+    ) -> None:
+        self.rest_client = rest_client
+        self.runtime_name = str(runtime.get("name") or "")
+        self.timeout = float(timeout)
+        self.proxy_url = ""
+        self.proxy_token = ""
+        self.expire_time: Optional[datetime] = None
+        self._apply_runtime(runtime)
+
+    def _apply_runtime(self, runtime: Dict[str, Any]) -> None:
+        if runtime.get("name"):
+            self.runtime_name = str(runtime["name"])
+        conn = runtime.get("connectionInfo") or {}
+        url = str(conn.get("url") or conn.get("proxyUrl") or "").strip().rstrip("/")
+        token = str(conn.get("token") or "").strip()
+        if not url or not token:
+            raise ColabApiError(f"Runtime '{self.runtime_name}' missing connectionInfo.url/token.")
+        self.proxy_url = url
+        self.proxy_token = token
+        expire_raw = conn.get("expireTime")
+        if isinstance(expire_raw, str) and expire_raw.strip():
+            try:
+                self.expire_time = _parse_rfc3339(expire_raw)
+            except ValueError:
+                self.expire_time = None
+        else:
+            self.expire_time = None
+
+    def ensure_fresh_connection(self, force: bool = False) -> None:
+        """Refresh connectionInfo from Colab REST API if forced or nearing expiry."""
+        if not self.runtime_name:
+            return
+        should_refresh = force
+        if not should_refresh and self.expire_time is not None:
+            remaining = (self.expire_time - datetime.now(timezone.utc)).total_seconds()
+            should_refresh = remaining <= TOKEN_REFRESH_MARGIN_SECONDS
+        if should_refresh:
+            updated = self.rest_client.get_runtime(self.runtime_name)
+            self._apply_runtime(updated)
+
+    def _proxy_headers(self, content_type: Optional[str] = None) -> Dict[str, str]:
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": self.proxy_token,
+            "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers
+
+    def _request_bytes(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes] = None,
+        params: Optional[Dict[str, Any]] = None,
+        content_type: Optional[str] = None,
+    ) -> bytes:
+        self.ensure_fresh_connection(force=False)
+        for attempt in range(2):
+            url = f"{self.proxy_url}/{path.lstrip('/')}"
+            if params:
+                filtered = [(k, str(v)) for k, v in params.items() if v is not None and v != ""]
+                if filtered:
+                    url = f"{url}?{urlencode(filtered)}"
+            req = Request(
+                url,
+                data=body,
+                method=method.upper(),
+                headers=self._proxy_headers(content_type=content_type),
+            )
+            try:
+                with urlopen(req, timeout=self.timeout) as resp:
+                    return resp.read()
+            except HTTPError as exc:
+                status, detail = _parse_http_error(exc)
+                if attempt == 0 and status in (401, 403) and self.runtime_name:
+                    self.ensure_fresh_connection(force=True)
+                    continue
+                raise ColabApiError(
+                    f"Jupyter proxy {method.upper()} {path} failed (HTTP {status}): {detail}",
+                    status_code=status,
+                    detail=detail,
+                ) from exc
+            except URLError as exc:
+                raise ColabApiError(f"Network error calling Jupyter proxy {method.upper()} {path}: {exc}") from exc
+        raise ColabApiError(f"Jupyter proxy {method.upper()} {path} failed after token refresh.")
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+        raw = self._request_bytes(
+            method,
+            path,
+            body=raw_body,
+            params=params,
+            content_type="application/json; charset=utf-8" if body is not None else None,
+        ).decode("utf-8", errors="replace").strip()
+        return json.loads(raw) if raw else {}
+
+    @staticmethod
+    def _quote_path(remote_path: str) -> str:
+        return quote(remote_path.lstrip("/"), safe="/")
+
+    def detect_content_prefix(self) -> str:
+        """Detect whether the Jupyter Contents root exposes 'content/' as a subdirectory."""
+        try:
+            listing = self._request_json("GET", "/api/contents", params={"content": "1"})
+        except ColabApiError:
+            return "content"
+        items = listing.get("content")
+        if isinstance(items, list):
+            for entry in items:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("type") == "directory"
+                    and entry.get("name") == "content"
+                ):
+                    return "content"
+            return ""
+        return "content"
+
+    def upload_file(
+        self,
+        local_path: Path,
+        remote_path: str,
+        chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES,
+    ) -> None:
+        """Upload a local file to the Colab runtime via Jupyter Contents API (chunked when large)."""
+        if not local_path.is_file():
+            raise FileNotFoundError(f"Local file not found for upload: {local_path}")
+
+        norm_remote = remote_path.lstrip("/")
+        quoted = self._quote_path(norm_remote)
+        file_name = PurePosixPath(norm_remote).name
+        file_size = local_path.stat().st_size
+
+        if file_size <= chunk_bytes:
+            encoded = base64.b64encode(local_path.read_bytes()).decode("ascii")
+            self._request_json(
+                "PUT",
+                f"/api/contents/{quoted}",
+                body={
+                    "name": file_name,
+                    "path": norm_remote,
+                    "type": "file",
+                    "format": "base64",
+                    "content": encoded,
+                },
+            )
+            return
+
+        total_chunks = (file_size + chunk_bytes - 1) // chunk_bytes
+        with local_path.open("rb") as fh:
+            for idx in range(total_chunks):
+                raw_chunk = fh.read(chunk_bytes)
+                chunk_num = -1 if idx == total_chunks - 1 else idx + 1
+                encoded = base64.b64encode(raw_chunk).decode("ascii")
+                self._request_json(
+                    "PUT",
+                    f"/api/contents/{quoted}",
+                    body={
+                        "name": file_name,
+                        "path": norm_remote,
+                        "type": "file",
+                        "format": "base64",
+                        "content": encoded,
+                        "chunk": chunk_num,
+                    },
+                )
+
+    def download_file(self, remote_path: str, local_path: Path) -> Path:
+        """Download a remote file via /files/{path}, falling back to /api/contents base64."""
+        norm_remote = remote_path.lstrip("/")
+        quoted = self._quote_path(norm_remote)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.ensure_fresh_connection(force=False)
+        for attempt in range(2):
+            url = f"{self.proxy_url}/files/{quoted}"
+            req = Request(url, method="GET", headers=self._proxy_headers())
+            try:
+                with urlopen(req, timeout=self.timeout) as resp, local_path.open("wb") as out_fh:
+                    shutil.copyfileobj(resp, out_fh)
+                return local_path
+            except HTTPError as exc:
+                status, _ = _parse_http_error(exc)
+                if attempt == 0 and status in (401, 403) and self.runtime_name:
+                    self.ensure_fresh_connection(force=True)
+                    continue
+                if status in (403, 404, 405):
+                    break
+                raise ColabApiError(f"Failed to download '{norm_remote}' (HTTP {status}).", status_code=status) from exc
+            except URLError as exc:
+                raise ColabApiError(f"Network error downloading '{norm_remote}': {exc}") from exc
+
+        payload = self._request_json(
+            "GET",
+            f"/api/contents/{quoted}",
+            params={"content": "1", "format": "base64"},
+        )
+        content = payload.get("content")
+        if not isinstance(content, str):
+            raise ColabApiError(f"Remote file '{norm_remote}' did not return base64 content.")
+        local_path.write_bytes(base64.b64decode(content))
+        return local_path
+
+    def read_text_file(self, remote_path: str) -> Optional[str]:
+        """Read a UTF-8 text file via /api/contents, returning None if not found."""
+        quoted = self._quote_path(remote_path)
+        try:
+            payload = self._request_json(
+                "GET",
+                f"/api/contents/{quoted}",
+                params={"content": "1", "format": "text"},
+            )
+        except ColabApiError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        content = payload.get("content")
+        if isinstance(content, str):
+            if payload.get("format") == "base64":
+                return base64.b64decode(content).decode("utf-8", errors="replace")
+            return content
+        return None
+
+    def read_json_file(self, remote_path: str) -> Optional[Dict[str, Any]]:
+        """Read and parse a remote JSON file, returning None if absent or incomplete."""
+        text = self.read_text_file(remote_path)
+        if text is None or not text.strip():
+            return None
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    def create_session(
+        self,
+        name: str = "mahjong_cnn_training.ipynb",
+        kernel_name: str = "python3",
+    ) -> Tuple[str, str]:
+        """Create a Jupyter notebook session and return (session_id, kernel_id)."""
+        payload = self._request_json(
+            "POST",
+            "/api/sessions",
+            body={
+                "name": name,
+                "path": name,
+                "type": "notebook",
+                "kernel": {"name": kernel_name},
+            },
+        )
+        session_id = str(payload.get("id") or "")
+        kernel_id = str((payload.get("kernel") or {}).get("id") or "")
+        if not session_id or not kernel_id:
+            raise ColabApiError(f"Failed to create Jupyter session: unexpected response {payload}")
+        return session_id, kernel_id
+
+    def delete_session(self, session_id: str) -> None:
+        """Best-effort deletion of a Jupyter session."""
+        if not session_id:
+            return
+        try:
+            self._request_bytes("DELETE", f"/api/sessions/{quote(session_id)}")
+        except ColabApiError:
+            pass
+
+    def _ws_channels_url(self, kernel_id: str, session_id: str) -> str:
+        parsed = urlparse(self.proxy_url)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        base_path = parsed.path.rstrip("/")
+        query = urlencode({"session_id": session_id})
+        return f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{quote(kernel_id)}/channels?{query}"
+
+    def execute_code(
+        self,
+        kernel_id: str,
+        session_id: str,
+        code: str,
+        timeout: float = 7200.0,
+    ) -> None:
+        """Execute Python code on a remote Colab kernel via Jupyter WebSocket channels."""
+        self.ensure_fresh_connection(force=False)
+        ws_url = self._ws_channels_url(kernel_id, session_id)
+        ws = _SimpleWebSocket(
+            ws_url,
+            headers={
+                "X-Colab-Runtime-Proxy-Token": self.proxy_token,
+                "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
+            },
+            timeout=30.0,
+        )
+        msg_id = str(uuid.uuid4())
+        request_msg = {
+            "header": {
+                "msg_id": msg_id,
+                "username": "colab",
+                "session": session_id,
+                "date": datetime.now(timezone.utc).isoformat(),
+                "msg_type": "execute_request",
+                "version": "5.3",
+            },
+            "parent_header": {},
+            "metadata": {},
+            "content": {
+                "code": code,
+                "silent": False,
+                "store_history": False,
+                "user_expressions": {},
+                "allow_stdin": False,
+                "stop_on_error": True,
+            },
+            "channel": "shell",
+        }
+
+        got_reply = False
+        got_idle = False
+        deadline = time.monotonic() + timeout
+
+        try:
+            ws.send_text(json.dumps(request_msg))
+            while not (got_reply and got_idle):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ColabApiError(f"Remote execution timed out after {timeout:.0f}s.")
+                try:
+                    raw_msg = ws.recv_text(timeout=min(30.0, remaining))
+                except socket.timeout:
+                    continue
+
+                if raw_msg is None:
+                    raise _WebSocketDisconnectedError(
+                        "Kernel WebSocket disconnected before execution completed."
+                    )
+
+                try:
+                    msg = json.loads(raw_msg)
+                except json.JSONDecodeError:
+                    continue
+
+                if (msg.get("parent_header") or {}).get("msg_id") != msg_id:
+                    continue
+
+                msg_type = msg.get("msg_type") or (msg.get("header") or {}).get("msg_type")
+                content = msg.get("content") or {}
+
+                if msg_type == "stream":
+                    text = str(content.get("text") or "")
+                    stream_name = content.get("name")
+                    target = sys.stderr if stream_name == "stderr" else sys.stdout
+                    target.write(text)
+                    target.flush()
+                elif msg_type == "error":
+                    tb_lines = content.get("traceback") or []
+                    if tb_lines:
+                        sys.stderr.write("\n".join(str(line) for line in tb_lines) + "\n")
+                        sys.stderr.flush()
+                    ename = content.get("ename", "ExecutionError")
+                    evalue = content.get("evalue", "Remote kernel error")
+                    raise ColabApiError(f"Remote kernel error ({ename}): {evalue}")
+                elif msg_type == "execute_reply":
+                    got_reply = True
+                    if content.get("status") == "error":
+                        ename = content.get("ename", "ExecutionError")
+                        evalue = content.get("evalue", "Remote execution failed")
+                        raise ColabApiError(f"Remote execution failed ({ename}): {evalue}")
+                elif msg_type == "status":
+                    if content.get("execution_state") == "idle":
+                        got_idle = True
+        finally:
+            ws.close()
+
+
+def build_remote_training_script(
     mode: str,
     stage: str,
+    skip_tests: bool = False,
+) -> str:
+    """Generate the self-contained Python script executed inside the Colab kernel."""
+    return f'''
+import json
+import os
+import shutil
+import subprocess
+import sys
+import traceback
+import zipfile
+from pathlib import Path
+
+RUN_MODE = {mode!r}
+STAGE = {stage!r}
+SKIP_TESTS = {bool(skip_tests)!r}
+
+BUNDLE_CANDIDATES = [
+    Path("/content/mahjong_cnn_bundle.zip"),
+    Path.cwd() / "mahjong_cnn_bundle.zip",
+]
+WORK_DIR = Path("/content/mahjong_cnn_work")
+OUTPUT_ZIP = Path("/content/mahjong_cnn_outputs.zip")
+LOG_PATH = WORK_DIR / "train.log"
+STATUS_PATH = WORK_DIR / "train_status.json"
+
+
+def _write_status(done: bool, returncode: int, message: str = "") -> None:
+    STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    STATUS_PATH.write_text(
+        json.dumps(
+            {{"done": done, "returncode": returncode, "message": message}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _run_and_log(cmd, log_fh) -> int:
+    env = {{**os.environ, "PYTHONUNBUFFERED": "1"}}
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        log_fh.write(line)
+        log_fh.flush()
+    return int(proc.wait())
+
+
+try:
+    if WORK_DIR.exists():
+        shutil.rmtree(WORK_DIR)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    _write_status(False, 0, "initializing")
+
+    with LOG_PATH.open("w", encoding="utf-8") as log_fh:
+        def _log(msg: str) -> None:
+            print(msg, flush=True)
+            log_fh.write(msg + "\\n")
+            log_fh.flush()
+
+        _log(f"Configuration: RUN_MODE={{RUN_MODE}}, STAGE={{STAGE}}")
+        if shutil.which("nvidia-smi"):
+            smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=False)
+            if smi.stdout:
+                _log(smi.stdout.rstrip())
+        else:
+            _log("nvidia-smi not found (CPU runtime).")
+
+        import torch
+        _log(f"PyTorch: {{torch.__version__}}, CUDA available: {{torch.cuda.is_available()}}")
+        if torch.cuda.is_available():
+            _log(f"Device: {{torch.cuda.get_device_name(0)}}")
+
+        rc_onnx = _run_and_log([sys.executable, "-m", "pip", "install", "-q", "onnx"], log_fh)
+        if rc_onnx != 0:
+            raise RuntimeError(f"pip install onnx failed with exit code {{rc_onnx}}")
+
+        bundle_path = next((p for p in BUNDLE_CANDIDATES if p.is_file()), None)
+        if bundle_path is None:
+            raise FileNotFoundError("mahjong_cnn_bundle.zip not found in /content or CWD.")
+
+        _log(f"Extracting {{bundle_path}} -> {{WORK_DIR}}")
+        with zipfile.ZipFile(bundle_path, "r") as zf:
+            zf.extractall(WORK_DIR)
+
+        os.chdir(WORK_DIR)
+        if str(WORK_DIR) not in sys.path:
+            sys.path.insert(0, str(WORK_DIR))
+
+        if not SKIP_TESTS:
+            _log("Running vision_training/test_cnn_pipeline.py...")
+            rc_test = _run_and_log(
+                [sys.executable, "-u", "-m", "unittest", "-v", "vision_training/test_cnn_pipeline.py"],
+                log_fh,
+            )
+            if rc_test != 0:
+                raise RuntimeError(f"test_cnn_pipeline.py failed with exit code {{rc_test}}")
+
+        cmd = [
+            sys.executable,
+            "-u",
+            "vision_training/train_cnn.py",
+            "--stage",
+            STAGE,
+            "--mode",
+            RUN_MODE,
+            "--data-dir",
+            "vision_training/data_set",
+            "--output-dir",
+            "vision_training/outputs",
+        ]
+        sample_screenshot = Path("sample_screenshots/sample_game.png")
+        if sample_screenshot.exists():
+            cmd.extend(["--sample-screenshot", str(sample_screenshot)])
+
+        _log("Running: " + " ".join(cmd))
+        rc_train = _run_and_log(cmd, log_fh)
+        if rc_train != 0:
+            raise RuntimeError(f"train_cnn.py failed with exit code {{rc_train}}")
+
+        output_dir = WORK_DIR / "vision_training" / "outputs"
+        if OUTPUT_ZIP.exists():
+            OUTPUT_ZIP.unlink()
+        with zipfile.ZipFile(OUTPUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if output_dir.exists():
+                for file_path in sorted(output_dir.rglob("*")):
+                    if file_path.is_file():
+                        arcname = file_path.relative_to(output_dir.parent).as_posix()
+                        zf.write(file_path, arcname=arcname)
+        _log(f"Packaged outputs -> {{OUTPUT_ZIP}}")
+        _write_status(True, 0, "ok")
+except Exception as exc:
+    tb = traceback.format_exc()
+    print(tb, file=sys.stderr, flush=True)
+    with LOG_PATH.open("a", encoding="utf-8") as log_fh:
+        log_fh.write(tb + "\\n")
+    _write_status(True, 1, str(exc))
+    raise
+'''.strip()
+
+
+def _join_remote_path(prefix: str, rel_path: str) -> str:
+    clean_rel = rel_path.lstrip("/")
+    clean_prefix = prefix.strip("/")
+    return f"{clean_prefix}/{clean_rel}" if clean_prefix else clean_rel
+
+
+def _poll_remote_training_completion(
+    jupyter: ColabJupyterClient,
+    status_remote_path: str,
+    log_remote_path: str,
+    timeout: float,
+    poll_interval: float = 5.0,
 ) -> None:
-    """Print concise Colab upload and execution steps."""
-    print("\n=== Google Colab Training Ready ===")
-    print(f"Bundle   : {bundle_path}")
-    print(f"Notebook : {notebook_path} (RUN_MODE={mode!r}, STAGE={stage!r})")
-    if drive_dir is not None:
-        print(f"Drive    : Synced to {drive_dir}")
-        print("Next steps:")
-        print("  1. In Colab, open colab_train_cnn.ipynb (from Google Drive or upload it).")
-        print("  2. Set Runtime -> Change runtime type -> GPU (T4 / L4 / A100).")
-        print("  3. Run cells 2 -> 6 (Cell 3 mounts Drive and loads mahjong_cnn_bundle.zip automatically).")
-        print("  4. After training, download mahjong_cnn_outputs.zip (or copy from Drive) into vision_training/outputs/.")
+    """Fallback polling loop over Jupyter Contents API if WebSocket drops mid-training."""
+    deadline = time.monotonic() + timeout
+    printed_len = 0
+
+    while True:
+        log_text = jupyter.read_text_file(log_remote_path)
+        if log_text and len(log_text) > printed_len:
+            sys.stdout.write(log_text[printed_len:])
+            sys.stdout.flush()
+            printed_len = len(log_text)
+
+        status_data = jupyter.read_json_file(status_remote_path)
+        if status_data and status_data.get("done"):
+            rc = int(status_data.get("returncode", 1))
+            if rc != 0:
+                msg = status_data.get("message") or f"exit code {rc}"
+                raise ColabApiError(f"Remote training failed: {msg}")
+            return
+
+        if time.monotonic() > deadline:
+            raise ColabApiError(f"Timed out waiting for remote training completion after {timeout:.0f}s.")
+
+        time.sleep(min(poll_interval, max(0.5, deadline - time.monotonic())))
+
+
+def print_runtime_specs(specs: List[Dict[str, Any]]) -> None:
+    """Print available Colab runtime specifications returned by /v1beta/runtimespecs."""
+    if not specs:
+        print("No Colab runtime specifications returned.")
+        return
+    print("Available Google Colab Runtime Specs:")
+    for spec in specs:
+        key = spec.get("key") or {}
+        eligible = bool(spec.get("eligible", False))
+        print(
+            f"  - variant={key.get('variant', '?'):<12} "
+            f"accelerator={key.get('accelerator', '?'):<8} "
+            f"shape={key.get('shape', '?'):<18} "
+            f"eligible={eligible}"
+        )
+
+
+def run_colab_rest_training(
+    *,
+    bundle_path: Path,
+    build_dir: Path,
+    output_dir: Path,
+    mode: str,
+    stage: str,
+    variant: str = "GPU",
+    accelerator: str = "T4",
+    high_mem: bool = False,
+    access_token: Optional[str] = None,
+    token_file: Optional[Path] = None,
+    quota_project: Optional[str] = None,
+    api_base_url: str = COLAB_API_BASE,
+    runtime_name: Optional[str] = None,
+    runtime_id: Optional[str] = None,
+    keep_runtime: bool = False,
+    skip_remote_tests: bool = False,
+    timeout: float = 7200.0,
+) -> int:
+    """Provision/connect to a Colab runtime via REST API, train remotely, and download outputs."""
+    token = resolve_colab_access_token(access_token=access_token, token_file=token_file)
+    rest_client = ColabRestClient(
+        access_token=token,
+        base_url=api_base_url,
+        quota_project=quota_project,
+    )
+
+    created_by_us = False
+    active_runtime_name = ""
+    session_id = ""
+    jupyter: Optional[ColabJupyterClient] = None
+
+    if runtime_name and runtime_name.strip():
+        print(f"Connecting to existing Colab runtime: {runtime_name.strip()}")
+        runtime = rest_client.get_runtime(runtime_name.strip())
     else:
-        print("Drive    : Local Google Drive sync folder not detected.")
-        print("Next steps:")
-        print(f"  1. In Colab, upload and open: {notebook_path}")
-        print("  2. Set Runtime -> Change runtime type -> GPU (T4 / L4 / A100).")
-        print(f"  3. Upload {bundle_path.name} to /content/ in the Colab Files pane (or let Cell 3 prompt you).")
-        print("  4. Run cells 2 -> 6 and download mahjong_cnn_outputs.zip into vision_training/outputs/.")
+        spec_key = rest_client.select_runtime_spec(
+            variant=variant,
+            accelerator=accelerator,
+            high_mem=high_mem,
+        )
+        print(
+            f"Provisioning Colab runtime ({spec_key.get('variant')} / "
+            f"{spec_key.get('accelerator')} / {spec_key.get('shape')})..."
+        )
+        runtime = rest_client.create_runtime(spec_key, runtime_id=runtime_id)
+        created_by_us = True
+
+    active_runtime_name = str(runtime.get("name") or "")
+    print(f"Active Colab runtime: {active_runtime_name}")
+
+    try:
+        jupyter = ColabJupyterClient(rest_client=rest_client, runtime=runtime)
+        prefix = jupyter.detect_content_prefix()
+
+        remote_bundle_path = _join_remote_path(prefix, "mahjong_cnn_bundle.zip")
+        remote_outputs_zip = _join_remote_path(prefix, "mahjong_cnn_outputs.zip")
+        remote_status_path = _join_remote_path(prefix, "mahjong_cnn_work/train_status.json")
+        remote_log_path = _join_remote_path(prefix, "mahjong_cnn_work/train.log")
+
+        size_mb = bundle_path.stat().st_size / (1024 * 1024)
+        print(f"Uploading {bundle_path.name} ({size_mb:.2f} MB) -> {remote_bundle_path}...")
+        jupyter.upload_file(bundle_path, remote_bundle_path)
+
+        session_id, kernel_id = jupyter.create_session()
+        print(f"Started remote Jupyter session={session_id}, kernel={kernel_id}")
+
+        remote_script = build_remote_training_script(
+            mode=mode,
+            stage=stage,
+            skip_tests=skip_remote_tests,
+        )
+        try:
+            jupyter.execute_code(kernel_id, session_id, remote_script, timeout=timeout)
+        except _WebSocketDisconnectedError as exc:
+            print(
+                f"\n[Notice] {exc} Refreshing runtime connection and polling remote status...",
+                file=sys.stderr,
+                flush=True,
+            )
+            jupyter.ensure_fresh_connection(force=True)
+            _poll_remote_training_completion(
+                jupyter=jupyter,
+                status_remote_path=remote_status_path,
+                log_remote_path=remote_log_path,
+                timeout=timeout,
+            )
+
+        local_outputs_zip = build_dir / "mahjong_cnn_outputs.zip"
+        print(f"Downloading {remote_outputs_zip} -> {local_outputs_zip}...")
+        jupyter.download_file(remote_outputs_zip, local_outputs_zip)
+
+        extracted = extract_outputs_zip(local_outputs_zip, output_dir)
+        print(f"Extracted {len(extracted)} output files into {output_dir}")
+        return 0
+    finally:
+        if jupyter is not None and session_id:
+            jupyter.delete_session(session_id)
+        if created_by_us and active_runtime_name and not keep_runtime:
+            print(f"Releasing Colab runtime: {active_runtime_name}")
+            try:
+                rest_client.delete_runtime(active_runtime_name)
+            except Exception as exc:
+                print(
+                    f"WARNING: Failed to delete Colab runtime '{active_runtime_name}': {exc}",
+                    file=sys.stderr,
+                )
 
 
 def run_local_training(
@@ -203,6 +1629,7 @@ def run_local_training(
     data_dir: Path,
     mode: str,
     stage: str,
+    output_dir: Optional[Path] = None,
 ) -> int:
     """Verify local PyTorch availability and execute train_cnn.py."""
     if importlib.util.find_spec("torch") is None:
@@ -210,13 +1637,13 @@ def run_local_training(
             "ERROR: PyTorch ('torch') is not installed in the current Python environment.\n"
             "Local CNN training requires PyTorch (with CUDA recommended).\n"
             "Options:\n"
-            "  - Use Colab GPU training (recommended): python vision_training/start_training.py --target colab\n"
+            "  - Use Colab REST API GPU training (recommended): python vision_training/start_training.py --target colab\n"
             "  - Or install PyTorch locally in this environment and re-run with --target local.",
             file=sys.stderr,
         )
         return 1
 
-    output_dir = repo_root / "vision_training" / "outputs"
+    resolved_output_dir = output_dir or (repo_root / "vision_training" / "outputs")
     cmd = [
         sys.executable,
         str(repo_root / "vision_training" / "train_cnn.py"),
@@ -227,7 +1654,7 @@ def run_local_training(
         "--data-dir",
         str(data_dir),
         "--output-dir",
-        str(output_dir),
+        str(resolved_output_dir),
     ]
     sample_path = repo_root / "test_data" / "测试图_12.png"
     if sample_path.is_file():
@@ -241,13 +1668,13 @@ def run_local_training(
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse CLI arguments for the training packager and launcher."""
     parser = argparse.ArgumentParser(
-        description="Package Mahjong Soul CNN training bundle and launch Colab or local training."
+        description="Package Mahjong Soul CNN training bundle and launch Colab REST API or local training."
     )
     parser.add_argument(
         "--target",
         choices=("colab", "local"),
         default="colab",
-        help="Training target: 'colab' (default) or 'local'.",
+        help="Training target: 'colab' (default, via Colab REST API) or 'local'.",
     )
     parser.add_argument(
         "--mode",
@@ -272,6 +1699,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Output build directory for bundle and notebook (default: vision_training/build).",
     )
     parser.add_argument(
+        "--output-dir",
+        default="vision_training/outputs",
+        help="Destination directory for trained ONNX models and curves (default: vision_training/outputs).",
+    )
+    parser.add_argument(
         "--package-only",
         action="store_true",
         help="Only build mahjong_cnn_bundle.zip and patched colab_train_cnn.ipynb without launching.",
@@ -279,7 +1711,74 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-browser",
         action="store_true",
-        help="Do not open Google Colab in the web browser when --target colab is used.",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--variant",
+        choices=("GPU", "CPU", "TPU"),
+        default="GPU",
+        help="Colab runtime hardware variant (default: GPU).",
+    )
+    parser.add_argument(
+        "--accelerator",
+        default="T4",
+        help="Colab accelerator model e.g. T4, L4, A100, H100, AUTO, or NONE (default: T4).",
+    )
+    parser.add_argument(
+        "--high-mem",
+        action="store_true",
+        help="Prefer SHAPE_HIGHMEM when selecting a Colab runtime specification.",
+    )
+    parser.add_argument(
+        "--access-token",
+        default=None,
+        help="Explicit OAuth2 access token with the colaboratory scope.",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help="Path to OAuth2 token or ADC credentials JSON file.",
+    )
+    parser.add_argument(
+        "--quota-project",
+        default=None,
+        help="Optional GCP project ID sent via X-Goog-User-Project header.",
+    )
+    parser.add_argument(
+        "--api-base-url",
+        default=COLAB_API_BASE,
+        help=f"Colab REST API base URL (default: {COLAB_API_BASE}).",
+    )
+    parser.add_argument(
+        "--runtime-name",
+        default=None,
+        help="Reuse an existing Colab runtime resource name (e.g. runtimes/<id>) instead of creating one.",
+    )
+    parser.add_argument(
+        "--runtime-id",
+        default=None,
+        help="Optional RFC-1034 runtimeId when creating a new Colab runtime.",
+    )
+    parser.add_argument(
+        "--keep-runtime",
+        action="store_true",
+        help="Keep newly provisioned Colab runtime alive after training completes or fails.",
+    )
+    parser.add_argument(
+        "--list-specs",
+        action="store_true",
+        help="Query /v1beta/runtimespecs, print available runtime specs, and exit.",
+    )
+    parser.add_argument(
+        "--skip-remote-tests",
+        action="store_true",
+        help="Skip running test_cnn_pipeline.py inside the remote Colab runtime before training.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=7200.0,
+        help="Remote execution timeout in seconds (default: 7200).",
     )
     return parser.parse_args(argv)
 
@@ -287,9 +1786,26 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     """Entry point for packaging and launching Mahjong Soul CNN training."""
     args = parse_args(argv)
+    token_file = Path(args.token_file).expanduser() if args.token_file else None
+
+    if args.list_specs:
+        try:
+            token = resolve_colab_access_token(access_token=args.access_token, token_file=token_file)
+            client = ColabRestClient(
+                access_token=token,
+                base_url=args.api_base_url,
+                quota_project=args.quota_project,
+            )
+            print_runtime_specs(client.list_runtime_specs())
+            return 0
+        except ColabApiError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
     repo_root = get_repo_root()
     data_dir = resolve_input_dir(args.data_dir, repo_root)
     build_dir = resolve_output_dir(args.build_dir, repo_root)
+    output_dir = resolve_output_dir(args.output_dir, repo_root)
 
     bundle_path, total_files, image_count = build_training_bundle(
         repo_root=repo_root,
@@ -314,28 +1830,36 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.target == "colab":
-        drive_dir = find_google_drive_project_dir()
-        if drive_dir is not None:
-            shutil.copy2(bundle_path, drive_dir / bundle_path.name)
-            shutil.copy2(notebook_path, drive_dir / notebook_path.name)
-
-        if not args.no_browser:
-            webbrowser.open(COLAB_URL)
-
-        print_colab_instructions(
-            bundle_path=bundle_path,
-            notebook_path=notebook_path,
-            drive_dir=drive_dir,
-            mode=args.mode,
-            stage=args.stage,
-        )
-        return 0
+        try:
+            return run_colab_rest_training(
+                bundle_path=bundle_path,
+                build_dir=build_dir,
+                output_dir=output_dir,
+                mode=args.mode,
+                stage=args.stage,
+                variant=args.variant,
+                accelerator=args.accelerator,
+                high_mem=args.high_mem,
+                access_token=args.access_token,
+                token_file=token_file,
+                quota_project=args.quota_project,
+                api_base_url=args.api_base_url,
+                runtime_name=args.runtime_name,
+                runtime_id=args.runtime_id,
+                keep_runtime=args.keep_runtime,
+                skip_remote_tests=args.skip_remote_tests,
+                timeout=args.timeout,
+            )
+        except ColabApiError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     return run_local_training(
         repo_root=repo_root,
         data_dir=data_dir,
         mode=args.mode,
         stage=args.stage,
+        output_dir=output_dir,
     )
 
 

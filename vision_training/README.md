@@ -185,29 +185,55 @@ vision_training/
   - 合成训练棋盘（`vision_training/cnn/synthetic_board.py`）：动态拼装多尺度手牌、四家牌河（含横置立直牌与摸切暗化）、副露、宝牌指示带、散落多尺度牌（`20–76px`）及 `bad` 难负样本干扰块（无正框监督）。
 - **OpenCV DNN 兼容 ONNX 导出**：训练脚本导出 `opset_version=13` 的 `tile_cnn.onnx` 与 `board_detector.onnx`（避免 `AdaptiveAvgPool2d` 与动态算子），并自动校验 `cv2.dnn.readNetFromONNX` 与 PyTorch 数值一致性（误差 `< 1e-3`）。
 
-### 2. 一键打包与启动训练 (`start_training.ps1` / `start_training.py`)
+### 2. 一键打包与 Colab REST API 自动化训练 (`start_training.py`)
 
-```powershell
-# 1. 默认一键打包并在浏览器打开 Google Colab（完整训练 full + all）
-.\vision_training\start_training.ps1
+`vision_training/start_training.py` 默认通过 **Google Colaboratory REST API**（`https://colaboratory.googleapis.com/v1beta`）与运行时代理（Jupyter Contents / WebSocket Channels）实现全自动端到端云端训练：自动申请 Colab GPU 运行时、上传训练压缩包、流式执行单测与训练、下载并安全解压 `vision_training/outputs/`，并在结束或异常时自动销毁运行时（无需本地安装额外第三方依赖，亦无需打开浏览器）。
 
-# 2. 快速冒烟验证模式（smoke，仅打包不打开浏览器）
-.venv\Scripts\python.exe vision_training\start_training.py --mode smoke --package-only --no-browser
+#### 2.1 首次认证准备（`colaboratory` OAuth2 Scope）
 
-# 3. 仅训练单牌分类器或全盘检测器
-.venv\Scripts\python.exe vision_training\start_training.py --stage tile
-.venv\Scripts\python.exe vision_training\start_training.py --stage detector
+推荐通过 `gcloud` 配置带 `https://www.googleapis.com/auth/colaboratory` 权限的 Application Default Credentials（ADC）：
 
-# 4. 本地训练（需当前 Python 环境已安装 PyTorch）
-.venv\Scripts\python.exe vision_training\start_training.py --target local --mode smoke
+```bash
+gcloud services enable colaboratory.googleapis.com
+gcloud auth application-default login \
+  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
 ```
 
-打包产物输出至 `vision_training/build/`（已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：包含 `vision_training/cnn/*.py`、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`data_set/` 全部类别图片以及示例截图 `sample_screenshots/sample_game.png`。
-- `vision_training/build/colab_train_cnn.ipynb`：已按 `--mode` / `--stage` 自动写入配置的 Colab Notebook。
-- 若检测到本地 Google Drive 同步目录（如 `G:\My Drive\AI\mahjongsoul-WhatShould-I-Play`），会自动将压缩包与 Notebook 同步到 Drive。
+也可直接通过 `--access-token`、`--token-file <json>` 或环境变量 `COLAB_ACCESS_TOKEN` 传入 OAuth2 Token。
 
-### 3. Google Colab 训练流程 (`colab_train_cnn.ipynb`)
+#### 2.2 常用启动命令
+
+```bash
+# 1. 查询当前账号可用的 Colab 硬件规格（/v1beta/runtimespecs）
+python vision_training/start_training.py --list-specs
+
+# 2. 默认通过 Colab REST API 一键训练（GPU T4，完整训练 full + all，结束后自动回传并释放运行时）
+python vision_training/start_training.py
+
+# 3. 指定加速器型号 / 大内存规格（如 L4 / A100 / AUTO + --high-mem）
+python vision_training/start_training.py --variant GPU --accelerator L4 --high-mem
+
+# 4. 仅训练单牌分类器或全盘检测器，或跳过远端单测
+python vision_training/start_training.py --stage tile
+python vision_training/start_training.py --stage detector --skip-remote-tests
+
+# 5. 复用已有运行时或训练后保留运行时（--runtime-name / --keep-runtime）
+python vision_training/start_training.py --keep-runtime
+python vision_training/start_training.py --runtime-name runtimes/<id>
+
+# 6. 仅构建压缩包与配置后的 Notebook（不调用远程 API）
+python vision_training/start_training.py --mode smoke --package-only
+
+# 7. 本地训练（需当前 Python 环境已安装 PyTorch）
+python vision_training/start_training.py --target local --mode smoke --output-dir vision_training/outputs
+```
+
+打包及下载产物路径（均已加入 `.gitignore`）：
+- `vision_training/build/mahjong_cnn_bundle.zip`：包含 `vision_training/cnn/*.py`、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`data_set/` 全部类别图片以及示例截图 `sample_screenshots/sample_game.png`。
+- `vision_training/build/colab_train_cnn.ipynb`：按 `--mode` / `--stage` 写入配置的备用手动 Notebook。
+- `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json` 等）。
+
+### 3. 可选：手动网页端 Google Colab 训练流程 (`colab_train_cnn.ipynb`)
 
 1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `A100`）**。
 2. 按顺序运行 Cell 2 – Cell 6：
