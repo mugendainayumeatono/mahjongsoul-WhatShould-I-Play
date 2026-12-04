@@ -457,8 +457,14 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertEqual(rc, 0)
 
             bundle_path = build_dir / "mahjong_cnn_bundle.zip"
+            dataset_zip_path = build_dir / "data_set.zip"
             nb_out = build_dir / "colab_train_cnn.ipynb"
+            self.assertEqual(
+                sorted(p.name for p in build_dir.iterdir()),
+                ["colab_train_cnn.ipynb", "data_set.zip", "mahjong_cnn_bundle.zip"],
+            )
             self.assertTrue(bundle_path.is_file())
+            self.assertTrue(dataset_zip_path.is_file())
             self.assertTrue(nb_out.is_file())
 
             with zipfile.ZipFile(bundle_path, "r") as zf:
@@ -471,9 +477,16 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
             self.assertIn("vision_training/cnn/models.py", names)
-            self.assertTrue(any(n.startswith("vision_training/data_set/") for n in names))
+            self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
             if (REPO_ROOT / "test_data" / "测试图_12.png").is_file():
                 self.assertIn("sample_screenshots/sample_game.png", names)
+
+            with zipfile.ZipFile(dataset_zip_path, "r") as dzf:
+                ds_names = set(dzf.namelist())
+            expected_images = start_training.collect_dataset_images(VISION_DIR / "data_set")
+            self.assertEqual(len(ds_names), len(expected_images))
+            self.assertGreater(len(ds_names), 0)
+            self.assertTrue(all(len(Path(n).parts) >= 2 for n in ds_names))
 
             patched_nb = json.loads(nb_out.read_text(encoding="utf-8"))
             self.assertEqual(patched_nb.get("nbformat"), 4)

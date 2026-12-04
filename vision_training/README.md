@@ -223,10 +223,10 @@ python vision_training/start_training.py --run-remote-tests
 python vision_training/start_training.py --config vision_training/configs/full.json --keep-runtime
 python vision_training/start_training.py --config vision_training/configs/full.json --runtime-name runtimes/<id>
 
-# 6. 仅构建压缩包与配置后的 Notebook（不调用远程 API）
+# 6. 仅构建分离后的代码包、数据集包与配置后的 Notebook（共 3 个产物，不调用远程 API）
 python vision_training/start_training.py --config vision_training/configs/smoke.json --package-only
 
-# 7. 本地无数据集，通过 rclone 挂载 Google Drive 读取 AI/data_set 训练（无头 REST API 推荐）
+# 7. 通过 rclone 挂载 Google Drive 读取远端 data_set.zip（或 AI/data_set 目录）训练（无头 REST API 推荐；仅上传代码包与 rclone.conf，不上传本地 data_set.zip）
 python vision_training/start_training.py --config vision_training/configs/full.json --drive-mount-method rclone --rclone-remote gdrive --drive-data-dir /content/drive/MyDrive/AI/data_set
 
 # 8. 本地训练（需当前 Python 环境已安装 PyTorch；直接调用 train_cnn.py 时命令行参数可覆盖 --config 中的字段）
@@ -242,35 +242,41 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 - `vision_training/configs/full.json`：完整训练配置（单牌 60 epoch、检测器 40 epoch × 400 合成图/轮、验证 60 图、`batch_size=64`、`detector_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=2`、`export_onnx=true`）。
 - **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 的 `--config` 会先在本地校验配置文件完整性，并将配置打包透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
 
-打包及下载产物路径（均已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：包含 `vision_training/cnn/*.py`、`vision_training/configs/*.json`、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`data_set/` 全部类别图片以及示例截图 `sample_screenshots/sample_game.png`。
+打包及下载产物路径（代码与数据集分离打包，均已加入 `.gitignore`）：
+- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
+- `vision_training/build/data_set.zip`：**独立数据集压缩包**，按 `<class>/<img.png>` 存放 `data_dir` 下的类别切片图像（若本地 `data_dir` 含 0 张图像，仍会生成合法的空 `data_set.zip` 并输出提示日志，确保 `--package-only` 始终产出完整的 3 个文件）。远端与 Notebook 解压器均具备 Zip-Slip 路径穿越校验，且同时兼容 `<class>/<img.png>`、`data_set/<class>/<img.png>` 与 `vision_training/data_set/<class>/<img.png>` 三种目录布局。
 - `vision_training/build/colab_train_cnn.ipynb`：按 `--config` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
 - `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json`、`training_summary.json` 等）。
 
 #### 2.3 Google Drive 挂载方式选择（`drive.mount()` vs `rclone`）与 `rclone` 配置说明
 
-`start_training.py` 与 `colab_train_cnn.ipynb` 均支持通过参数切换 Google Drive 的挂载方式，以便适配**网页端 Colab** 与**无头 REST API / CLI 自动化训练**两种环境：
+`start_training.py` 与 `colab_train_cnn.ipynb` 均支持通过参数切换 Google Drive 的挂载方式，并将代码上传与数据集来源解耦，以便适配**网页端 Colab** 与**无头 REST API / CLI 自动化训练**两种环境：
 
-| 挂载参数值 | 实现方式 | 适用场景 | 前置要求 |
+| 挂载参数值 | 实现方式与上传行为 | 适用场景 | 前置要求 |
 |---|---|---|---|
-| `none` | 不挂载 Drive（`start_training.py` 默认） | 本地 `vision_training/data_set/` 已有切片，随压缩包直接上传 | 本地 `data_set/` 非空 |
-| `drive_mount` | 调用 `google.colab.drive.mount("/content/drive")`（`colab_train_cnn.ipynb` 默认） | **浏览器打开 Colab 网页端** 手动运行 Notebook | 需在浏览器前端弹出窗口中点选同意授权；无头 REST API 下会报 `ValueError: mount failed` |
-| `rclone` | Colab 内安装并通过 `rclone mount` 挂载到 `/content/drive/MyDrive` | **无头 REST API (`start_training.py`)** 与 **网页端 Colab** 通用 | 本地提前准备包含 Google Drive remote 的 `rclone.conf` |
+| `none` | 不挂载 Drive（`start_training.py` 默认）；本地 `data_set/` 非空时分别上传 `mahjong_cnn_bundle.zip` 与 `data_set.zip` 至 `/content/` | 本地 `vision_training/data_set/` 已有切片，无需挂载 Drive | 本地 `data_set/` 非空 |
+| `drive_mount` | 调用 `google.colab.drive.mount("/content/drive")`（`colab_train_cnn.ipynb` 默认）；REST 上传时**仅上传 `mahjong_cnn_bundle.zip`**，跳过本地 `data_set.zip` | **浏览器打开 Colab 网页端** 手动运行 Notebook | 需在浏览器前端弹出窗口中点选同意授权；无头 REST API 下会报 `ValueError: mount failed` |
+| `rclone` | Colab 内安装并通过 `rclone mount` 挂载到 `/content/drive/MyDrive`；REST 启动器**仅上传 `mahjong_cnn_bundle.zip` 与 `rclone.conf`**，**不上传本地 `data_set.zip`**（即使本地 `data_set/` 非空） | **无头 REST API (`start_training.py`)** 与 **网页端 Colab** 通用 | 本地提前准备包含 Google Drive remote 的 `rclone.conf`，且 Drive 上存有 `data_set.zip` 或解压目录 |
 
 ##### A. 切换参数说明
 
 1. **命令行启动器 (`start_training.py`)**：
-   - `--drive-mount-method {none,drive_mount,rclone}`：显式指定挂载方式（传入 `drive_mount` 还是 `rclone` 即可切换对应挂载代码；不传时 REST API 默认 `none`，`--package-only` 导出的 Notebook 保留 `drive_mount`）。
+   - `--drive-mount-method {none,drive_mount,rclone}`：显式指定挂载方式（传入 `drive_mount` 或 `rclone` 即可切换对应挂载代码；不传时 REST API 默认 `none`，`--package-only` 导出的 Notebook 保留 `drive_mount`）。
    - `--rclone-remote <name>`：`rclone.conf` 中的 Google Drive remote 名称（默认 `gdrive`）。
    - `--rclone-config <path>`：本地 `rclone.conf` 路径（默认依次查找 `$RCLONE_CONFIG`、`~/.config/rclone/rclone.conf`、`%APPDATA%\rclone\rclone.conf`、`~/.rclone.conf`）。
-   - `--drive-data-dir <path>`：挂载后 Drive 中数据集目录（默认 `/content/drive/MyDrive/AI/data_set`，也支持传相对路径如 `AI/data_set`；若本地 `data_set/` 为空，Colab 运行时会自动通过 `rclone copy` / 目录拷贝同步到训练工作区以加速读取）。
+   - `--drive-data-dir <path>`：挂载后 Drive 中数据集目录或 `.zip` 路径（默认 `/content/drive/MyDrive/AI/data_set`，也支持传相对路径如 `AI/data_set`）。远端脚本按以下优先级准备 `WORK_DIR/vision_training/data_set`：
+     1. 复用已存在的 `WORK_DIR/vision_training/data_set`；
+     2. 解压本地 `/content/data_set.zip`（`none` 模式上传）；
+     3. 优先检测 Drive 上的 `data_set.zip` 候选路径（`<DRIVE_PROJECT_DIR>/data_set.zip` → `<DRIVE_DATA_DIR>`（若为 `.zip` 文件）→ `<DRIVE_DATA_DIR>.zip` → `<DRIVE_DATA_DIR>/data_set.zip`），在 `rclone` 模式下通过 `rclone copyto` 高速拉取至 `/content/data_set.zip` 后安全解压；
+     4. 回退同步未打包的 Drive 目录（`<DRIVE_DATA_DIR>`、`<DRIVE_PROJECT_DIR>/data_set`，`rclone` 模式用 `rclone copy`，否则 `shutil.copytree`）。
    - `--drive-project-dir <path>`：挂载后 Drive 中项目目录（默认 `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`）。
 
 2. **Notebook 模板 (`colab_train_cnn.ipynb` Cell 2)**：
    - `DRIVE_MOUNT_METHOD = "drive_mount"`：可改为 `"drive_mount"`、`"rclone"` 或 `"none"`。
    - `RCLONE_REMOTE = "gdrive"`：`rclone` remote 名称。
    - `RCLONE_CONFIG_PATH = "/content/rclone.conf"`：Colab 中的 `rclone.conf` 路径（若不存在，网页端会弹出上传框）。
-   - `DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"`：Drive 数据集路径。
+   - `DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"`：Drive 数据集路径（支持目录或 `.zip`）。
+   - `BUNDLE_NAME = "mahjong_cnn_bundle.zip"` / `DATASET_ZIP_NAME = "data_set.zip"`：分离后的代码包与数据集压缩包文件名。
 
 ##### B. 使用 `rclone` 挂载需要配置什么（完整步骤）
 
@@ -306,8 +312,8 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
    - **安全提示**：`rclone.conf` 含 Google Drive 长期 `refresh_token`，**切勿提交到 Git**（仓库 `.gitignore` 已忽略 `rclone.conf` 与 `*.rclone.conf`）。通过 `start_training.py --drive-mount-method rclone` 运行时，脚本仅会将配置上传至本次临时 Colab 运行时并在训练结束后自动清理。
 
 4. **准备 Google Drive 数据集并启动训练**：
-   - 将切片目录（含 37 类 MPSZ 子目录及 `bad/`）放入 Google Drive 的 `AI/data_set/`（即挂载后的 `/content/drive/MyDrive/AI/data_set`）。
-   - 执行一键云端训练：
+   - 推荐直接上传由 `--package-only` 生成的 `data_set.zip` 至 Google Drive 的 `AI/mahjongsoul-WhatShould-I-Play/data_set.zip`（单文件高速 `rclone copyto` 拉取并解压，比散文件同步快得多）；亦兼容未打包目录 `AI/data_set/`（含 37 类 MPSZ 子目录及 `bad/`）。
+   - 执行一键云端训练（每次仅上传约 ~1 MB 的 `mahjong_cnn_bundle.zip` 与 `rclone.conf`，无需重复上传数据集）：
      ```bash
      python vision_training/start_training.py \
        --config vision_training/configs/full.json \
@@ -322,7 +328,7 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `A100`）**。
 2. 按顺序运行 Cell 2 – Cell 6：
    - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE` / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU 与 `torch.cuda.is_available()`、安装 `onnx`。
-   - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载训练包——优先读取 `/content/mahjong_cnn_bundle.zip`，其次读取 `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip`，否则弹出 `files.upload()` 手动上传并解压至 `/content/mahjong_cnn_work/`；若包内 `vision_training/data_set/` 为空，则自动从 `DRIVE_DATA_DIR`（默认 `/content/drive/MyDrive/AI/data_set`）同步切片数据。
+   - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载纯代码包 `mahjong_cnn_bundle.zip`（`/content/` → `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip` → `files.upload()`）并安全解压至 `/content/mahjong_cnn_work/`；随后按优先级加载数据集至 `vision_training/data_set/`：本地 `/content/data_set.zip` → Drive `data_set.zip`（`{DRIVE_PROJECT_DIR}/data_set.zip`、`{DRIVE_DATA_DIR}` 若为 `.zip`、`{DRIVE_DATA_DIR}.zip`、`{DRIVE_DATA_DIR}/data_set.zip`，`rclone` 模式自动使用 `rclone copyto` 高速拉取并校验 Zip-Slip 解压）→ 未打包 Drive 目录回退 → 网页端手动上传 `data_set.zip`。
    - **Cell 4**：运行 `vision_training/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
    - **Cell 5**：实时流式执行 `vision_training/train_cnn.py` 完成训练与 ONNX 导出。
    - **Cell 6**：内联展示 `training_curves.png` 与示例截图检测图，打包 `mahjong_cnn_outputs.zip` 同步到 Google Drive 并触发浏览器下载。

@@ -95,7 +95,7 @@ def resolve_output_dir(raw_path: str, repo_root: Path) -> Path:
 
 
 def collect_dataset_images(data_dir: Path) -> List[Tuple[Path, str]]:
-    """Collect dataset image files and their zip archive paths under vision_training/data_set/."""
+    """Collect dataset image files and their relative zip archive paths (<class>/<img.png>)."""
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
@@ -104,7 +104,7 @@ def collect_dataset_images(data_dir: Path) -> List[Tuple[Path, str]]:
         for img_path in sorted(class_dir.rglob("*")):
             if img_path.is_file() and img_path.suffix.lower() in IMAGE_EXTENSIONS:
                 rel = img_path.relative_to(data_dir).as_posix()
-                collected.append((img_path, f"vision_training/data_set/{rel}"))
+                collected.append((img_path, rel))
     return collected
 
 
@@ -225,12 +225,10 @@ def resolve_bundle_config_arcname(config_path: Path, repo_root: Path) -> str:
 
 def build_training_bundle(
     repo_root: Path,
-    data_dir: Path,
     build_dir: Path,
-    dataset_images: Optional[List[Tuple[Path, str]]] = None,
     config_path: Optional[Path] = None,
-) -> Tuple[Path, int, int]:
-    """Package code, configs, dataset images, and sample screenshot into mahjong_cnn_bundle.zip."""
+) -> Tuple[Path, int]:
+    """Package ONLY code, configs, and sample screenshot into mahjong_cnn_bundle.zip."""
     build_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = build_dir / "mahjong_cnn_bundle.zip"
 
@@ -268,7 +266,6 @@ def build_training_bundle(
             code_files.append((config_path, cfg_arcname))
             seen_arcnames.add(cfg_arcname)
 
-    resolved_images = dataset_images if dataset_images is not None else collect_dataset_images(data_dir)
     sample_src = repo_root / "test_data" / "测试图_12.png"
 
     total_files = 0
@@ -277,15 +274,97 @@ def build_training_bundle(
             zf.write(src_path, arcname=arcname)
             total_files += 1
 
-        for img_path, arcname in resolved_images:
-            zf.write(img_path, arcname=arcname)
-            total_files += 1
-
         if sample_src.is_file():
             zf.write(sample_src, arcname="sample_screenshots/sample_game.png")
             total_files += 1
 
-    return bundle_path, total_files, len(resolved_images)
+    return bundle_path, total_files
+
+
+def build_dataset_zip(
+    data_dir: Path,
+    build_dir: Path,
+    dataset_images: Optional[List[Tuple[Path, str]]] = None,
+) -> Tuple[Path, int, int]:
+    """Package dataset images from data_dir into data_set.zip using <class>/<img.png> entries.
+
+    Always creates a valid zip archive (empty if 0 images exist) so build_dir consistently
+    emits all 3 artifacts: colab_train_cnn.ipynb, mahjong_cnn_bundle.zip, and data_set.zip.
+    """
+    build_dir.mkdir(parents=True, exist_ok=True)
+    dataset_zip_path = build_dir / "data_set.zip"
+    resolved_images = dataset_images if dataset_images is not None else collect_dataset_images(data_dir)
+    classes = set()
+
+    with zipfile.ZipFile(dataset_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for img_path, arcname in resolved_images:
+            norm_arc = arcname.replace("\\", "/").lstrip("/")
+            zf.write(img_path, arcname=norm_arc)
+            parts = PurePosixPath(norm_arc).parts
+            if len(parts) >= 2:
+                classes.add(parts[0])
+
+    return dataset_zip_path, len(resolved_images), len(classes)
+
+
+def _zip_has_files(zip_path: Path) -> bool:
+    """Return True if zip_path is a zip archive containing at least one non-directory file."""
+    if not zip_path.is_file():
+        return False
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        return any(not info.is_dir() for info in zf.infolist())
+
+
+def extract_dataset_zip(zip_path: Path, data_dir: Path) -> List[Path]:
+    """Safely extract data_set.zip into data_dir with layout normalization and Zip Slip protection.
+
+    Supports entries laid out as:
+      - <class>/<img.png>
+      - data_set/<class>/<img.png>
+      - vision_training/data_set/<class>/<img.png>
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = data_dir.resolve()
+    extracted: List[Path] = []
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise ValueError(f"Unsafe archive member path: {info.filename}")
+
+            parts = [p for p in PurePosixPath(raw_name).parts if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Unsafe parent traversal in archive member: {info.filename}")
+
+            if info.is_dir() or not parts:
+                continue
+
+            if parts[0] == "__MACOSX":
+                continue
+
+            if len(parts) >= 2 and parts[0] == "vision_training" and parts[1] == "data_set":
+                rel_parts = parts[2:]
+            elif len(parts) >= 1 and parts[0] == "data_set":
+                rel_parts = parts[1:]
+            else:
+                rel_parts = parts
+
+            if not rel_parts:
+                continue
+
+            dest_path = (resolved_root / Path(*rel_parts)).resolve()
+            try:
+                dest_path.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(f"Archive member escapes dataset directory: {info.filename}") from exc
+
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_fh, dest_path.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+            extracted.append(dest_path)
+
+    return extracted
 
 
 def normalize_drive_mount_method(raw: Optional[str]) -> str:
@@ -1706,13 +1785,14 @@ def build_remote_training_script(
 import configparser
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import traceback
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 TRAIN_CONFIG = {norm_config!r}
 STAGE = {stage!r}
@@ -1724,11 +1804,25 @@ DRIVE_PROJECT_DIR = {str(drive_project_dir).strip()!r}
 IMAGE_EXTENSIONS = {{".png", ".jpg", ".jpeg", ".bmp", ".webp"}}
 
 ROOT_DIR = Path("/content") if Path("/content").is_dir() else Path.cwd()
-BUNDLE_CANDIDATES = [
+BUNDLE_CANDIDATES = []
+for _cand in (
     ROOT_DIR / "mahjong_cnn_bundle.zip",
     Path("/content/mahjong_cnn_bundle.zip"),
     Path.cwd() / "mahjong_cnn_bundle.zip",
-]
+):
+    if _cand not in BUNDLE_CANDIDATES:
+        BUNDLE_CANDIDATES.append(_cand)
+
+LOCAL_DATASET_ZIP_CANDIDATES = []
+for _cand in (
+    ROOT_DIR / "data_set.zip",
+    Path("/content/data_set.zip"),
+    Path.cwd() / "data_set.zip",
+):
+    if _cand not in LOCAL_DATASET_ZIP_CANDIDATES:
+        LOCAL_DATASET_ZIP_CANDIDATES.append(_cand)
+
+STAGED_DATASET_ZIP = ROOT_DIR / "data_set.zip"
 RCLONE_CONF_CANDIDATES = [
     ROOT_DIR / "rclone.conf",
     Path("/content/rclone.conf"),
@@ -1743,6 +1837,7 @@ MYDRIVE_ROOT = DRIVE_MOUNT_ROOT / "MyDrive"
 _mounted_rclone_here = False
 _rclone_mount_proc = None
 _staged_rclone_conf = None
+_pulled_drive_dataset_zip = None
 
 
 def _write_status(done: bool, returncode: int, message: str = "") -> None:
@@ -1774,10 +1869,22 @@ def _run_and_log(cmd, log_fh) -> int:
     return int(proc.wait())
 
 
-def _count_dataset_images(root: Path) -> int:
+def _count_dataset_stats(root: Path):
     if not root.is_dir():
-        return 0
-    return sum(1 for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+        return 0, 0
+    img_count = 0
+    classes = set()
+    for p in root.rglob("*"):
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
+            img_count += 1
+            rel_parts = p.relative_to(root).parts
+            if len(rel_parts) >= 2:
+                classes.add(rel_parts[0])
+    return img_count, len(classes)
+
+
+def _count_dataset_images(root: Path) -> int:
+    return _count_dataset_stats(root)[0]
 
 
 def _resolve_drive_path(raw_path: str) -> Path:
@@ -1785,6 +1892,96 @@ def _resolve_drive_path(raw_path: str) -> Path:
     if cleaned.startswith("/"):
         return Path(cleaned)
     return MYDRIVE_ROOT / cleaned.lstrip("/")
+
+
+def _safe_extract_bundle_zip(zip_path: Path, dest_dir: Path) -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = dest_dir.resolve()
+    extracted = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise ValueError(f"Unsafe archive member path: {{info.filename}}")
+            parts = [p for p in PurePosixPath(raw_name).parts if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Unsafe parent traversal in archive member: {{info.filename}}")
+            if info.is_dir() or not parts:
+                continue
+            dest_path = (resolved_root / Path(*parts)).resolve()
+            try:
+                dest_path.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(f"Archive member escapes work directory: {{info.filename}}") from exc
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_fh, dest_path.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+            extracted += 1
+    return extracted
+
+
+def _extract_dataset_zip(zip_path: Path, dest_dir: Path) -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = dest_dir.resolve()
+    extracted = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise ValueError(f"Unsafe archive member path: {{info.filename}}")
+            parts = [p for p in PurePosixPath(raw_name).parts if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Unsafe parent traversal in archive member: {{info.filename}}")
+            if info.is_dir() or not parts:
+                continue
+            if parts[0] == "__MACOSX":
+                continue
+            if len(parts) >= 2 and parts[0] == "vision_training" and parts[1] == "data_set":
+                rel_parts = parts[2:]
+            elif len(parts) >= 1 and parts[0] == "data_set":
+                rel_parts = parts[1:]
+            else:
+                rel_parts = parts
+            if not rel_parts:
+                continue
+            dest_path = (resolved_root / Path(*rel_parts)).resolve()
+            try:
+                dest_path.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(f"Archive member escapes dataset directory: {{info.filename}}") from exc
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_fh, dest_path.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+            extracted += 1
+    return extracted
+
+
+def _build_drive_dataset_zip_candidates(drive_project_path: Path, drive_data_path: Path):
+    candidates = [drive_project_path / "data_set.zip"]
+    is_zip_path = drive_data_path.suffix.lower() == ".zip"
+    if is_zip_path:
+        candidates.append(drive_data_path)
+    else:
+        if drive_data_path.name:
+            candidates.append(drive_data_path.with_name(drive_data_path.name + ".zip"))
+        candidates.append(drive_data_path / "data_set.zip")
+    deduped = []
+    for cand in candidates:
+        if cand not in deduped:
+            deduped.append(cand)
+    return deduped
+
+
+def _build_drive_dataset_dir_candidates(drive_project_path: Path, drive_data_path: Path):
+    candidates = []
+    if drive_data_path.suffix.lower() != ".zip":
+        candidates.append(drive_data_path)
+    candidates.append(drive_project_path / "data_set")
+    deduped = []
+    for cand in candidates:
+        if cand not in deduped:
+            deduped.append(cand)
+    return deduped
 
 
 def _mount_google_drive(_log, log_fh):
@@ -1883,54 +2080,141 @@ def _mount_google_drive(_log, log_fh):
     raise RuntimeError(f"Timed out waiting for rclone mount at {{MYDRIVE_ROOT}}.\\n{{tail}}")
 
 
-def _sync_drive_dataset_if_needed(rclone_cfg, _log, log_fh) -> None:
+def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
+    global _pulled_drive_dataset_zip
     local_data_dir = WORK_DIR / "vision_training" / "data_set"
-    if _count_dataset_images(local_data_dir) > 0:
-        return
-    if DRIVE_MOUNT_METHOD == "none":
+
+    # 1) Already populated inside WORK_DIR/vision_training/data_set
+    img_count, cls_count = _count_dataset_stats(local_data_dir)
+    if img_count > 0:
+        _log(f"Using existing dataset in {{local_data_dir}}: {{img_count}} images across {{cls_count}} classes.")
         return
 
-    candidates = [
-        _resolve_drive_path(DRIVE_DATA_DIR),
-        _resolve_drive_path(DRIVE_PROJECT_DIR) / "data_set",
-    ]
-    src_dir = next((p for p in candidates if _count_dataset_images(p) > 0), None)
-    if src_dir is None:
-        raise FileNotFoundError(
-            "No dataset images in bundle or mounted Google Drive paths: "
-            + ", ".join(str(p) for p in candidates)
-        )
-
-    _log(f"Syncing dataset from Google Drive: {{src_dir}} -> {{local_data_dir}}")
-    local_data_dir.mkdir(parents=True, exist_ok=True)
-    copied_fast = False
-    if DRIVE_MOUNT_METHOD == "rclone" and rclone_cfg is not None:
-        try:
-            rel_drive = src_dir.relative_to(MYDRIVE_ROOT).as_posix()
-            rc_copy = _run_and_log(
-                [
-                    "rclone",
-                    "copy",
-                    f"{{RCLONE_REMOTE}}:{{rel_drive}}",
-                    str(local_data_dir),
-                    "--config",
-                    str(rclone_cfg),
-                    "--transfers",
-                    "16",
-                    "--checkers",
-                    "16",
-                    "--stats",
-                    "5s",
-                    "--stats-one-line",
-                ],
-                log_fh,
+    # 2) Local uploaded /content/data_set.zip (e.g. --drive-mount-method none)
+    for local_zip in LOCAL_DATASET_ZIP_CANDIDATES:
+        if local_zip.is_file():
+            _log(f"Found local dataset zip: {{local_zip}}; extracting -> {{local_data_dir}}")
+            _extract_dataset_zip(local_zip, local_data_dir)
+            img_count, cls_count = _count_dataset_stats(local_data_dir)
+            _log(
+                f"Extracted {{img_count}} dataset images across {{cls_count}} classes "
+                f"from {{local_zip}} -> {{local_data_dir}}"
             )
-            copied_fast = (rc_copy == 0)
-        except ValueError:
+            if img_count > 0:
+                return
+            _log(f"Warning: {{local_zip}} contained 0 dataset images; continuing search.")
+
+    drive_zip_candidates = []
+    drive_dir_candidates = []
+    if DRIVE_MOUNT_METHOD != "none":
+        drive_project_path = _resolve_drive_path(DRIVE_PROJECT_DIR)
+        drive_data_path = _resolve_drive_path(DRIVE_DATA_DIR)
+        drive_zip_candidates = _build_drive_dataset_zip_candidates(drive_project_path, drive_data_path)
+        drive_dir_candidates = _build_drive_dataset_dir_candidates(drive_project_path, drive_data_path)
+
+        # 3) Mounted Drive data_set.zip candidates BEFORE unpacked Drive directories
+        for drive_zip in drive_zip_candidates:
+            if not drive_zip.is_file():
+                continue
+            _log(f"Found Google Drive dataset zip: {{drive_zip}}")
+            extract_src = drive_zip
+            pulled_fast = False
+            if DRIVE_MOUNT_METHOD == "rclone" and rclone_cfg is not None:
+                try:
+                    rel_drive = drive_zip.relative_to(MYDRIVE_ROOT).as_posix()
+                    _log(
+                        f"Pulling dataset zip via rclone copyto: "
+                        f"{{RCLONE_REMOTE}}:{{rel_drive}} -> {{STAGED_DATASET_ZIP}}"
+                    )
+                    rc_pull = _run_and_log(
+                        [
+                            "rclone",
+                            "copyto",
+                            f"{{RCLONE_REMOTE}}:{{rel_drive}}",
+                            str(STAGED_DATASET_ZIP),
+                            "--config",
+                            str(rclone_cfg),
+                            "--stats",
+                            "5s",
+                            "--stats-one-line",
+                        ],
+                        log_fh,
+                    )
+                    if rc_pull == 0 and STAGED_DATASET_ZIP.is_file():
+                        pulled_fast = True
+                        extract_src = STAGED_DATASET_ZIP
+                        _pulled_drive_dataset_zip = STAGED_DATASET_ZIP
+                    else:
+                        _log(f"[rclone] copyto returned rc={{rc_pull}}; falling back to direct copy/read.")
+                except ValueError:
+                    pulled_fast = False
+            if not pulled_fast:
+                try:
+                    _log(f"Copying Google Drive dataset zip: {{drive_zip}} -> {{STAGED_DATASET_ZIP}}")
+                    shutil.copy2(drive_zip, STAGED_DATASET_ZIP)
+                    extract_src = STAGED_DATASET_ZIP
+                    _pulled_drive_dataset_zip = STAGED_DATASET_ZIP
+                except OSError as exc:
+                    _log(f"Local copy of {{drive_zip}} skipped ({{exc}}); reading zip directly.")
+                    extract_src = drive_zip
+
+            _extract_dataset_zip(extract_src, local_data_dir)
+            img_count, cls_count = _count_dataset_stats(local_data_dir)
+            _log(
+                f"Extracted {{img_count}} dataset images across {{cls_count}} classes "
+                f"from {{drive_zip}} -> {{local_data_dir}}"
+            )
+            if img_count > 0:
+                return
+            _log(f"Warning: {{drive_zip}} contained 0 dataset images; checking remaining candidates.")
+
+        # 4) Fallback to unpacked Drive directory candidates
+        src_dir = next((p for p in drive_dir_candidates if _count_dataset_images(p) > 0), None)
+        if src_dir is not None:
+            _log(f"Syncing unpacked dataset from Google Drive: {{src_dir}} -> {{local_data_dir}}")
+            local_data_dir.mkdir(parents=True, exist_ok=True)
             copied_fast = False
-    if not copied_fast:
-        shutil.copytree(src_dir, local_data_dir, dirs_exist_ok=True)
-    _log(f"Synced {{_count_dataset_images(local_data_dir)}} dataset images to {{local_data_dir}}")
+            if DRIVE_MOUNT_METHOD == "rclone" and rclone_cfg is not None:
+                try:
+                    rel_drive = src_dir.relative_to(MYDRIVE_ROOT).as_posix()
+                    rc_copy = _run_and_log(
+                        [
+                            "rclone",
+                            "copy",
+                            f"{{RCLONE_REMOTE}}:{{rel_drive}}",
+                            str(local_data_dir),
+                            "--config",
+                            str(rclone_cfg),
+                            "--transfers",
+                            "16",
+                            "--checkers",
+                            "16",
+                            "--stats",
+                            "5s",
+                            "--stats-one-line",
+                        ],
+                        log_fh,
+                    )
+                    copied_fast = (rc_copy == 0)
+                except ValueError:
+                    copied_fast = False
+            if not copied_fast:
+                shutil.copytree(src_dir, local_data_dir, dirs_exist_ok=True)
+            img_count, cls_count = _count_dataset_stats(local_data_dir)
+            _log(
+                f"Synced {{img_count}} dataset images across {{cls_count}} classes "
+                f"from {{src_dir}} -> {{local_data_dir}}"
+            )
+            if img_count > 0:
+                return
+
+    raise FileNotFoundError(
+        "No dataset images found. Checked:\\n"
+        f"  - extracted dataset dir: {{local_data_dir}}\\n"
+        f"  - local dataset zips: {{', '.join(str(p) for p in LOCAL_DATASET_ZIP_CANDIDATES)}}\\n"
+        f"  - Drive dataset zips: {{', '.join(str(p) for p in drive_zip_candidates) if drive_zip_candidates else '(Drive mount disabled)'}}\\n"
+        f"  - Drive dataset dirs: {{', '.join(str(p) for p in drive_dir_candidates) if drive_dir_candidates else '(Drive mount disabled)'}}"
+    )
 
 
 try:
@@ -1967,11 +2251,10 @@ try:
             raise FileNotFoundError("mahjong_cnn_bundle.zip not found in /content or CWD.")
 
         _log(f"Extracting {{bundle_path}} -> {{WORK_DIR}}")
-        with zipfile.ZipFile(bundle_path, "r") as zf:
-            zf.extractall(WORK_DIR)
+        _safe_extract_bundle_zip(bundle_path, WORK_DIR)
 
         rclone_cfg = _mount_google_drive(_log, log_fh)
-        _sync_drive_dataset_if_needed(rclone_cfg, _log, log_fh)
+        _prepare_dataset(rclone_cfg, _log, log_fh)
 
         os.chdir(WORK_DIR)
         if str(WORK_DIR) not in sys.path:
@@ -2037,6 +2320,11 @@ finally:
             _rclone_mount_proc.wait(timeout=5)
         except Exception:
             _rclone_mount_proc.kill()
+    if _pulled_drive_dataset_zip is not None and _pulled_drive_dataset_zip.is_file():
+        try:
+            _pulled_drive_dataset_zip.unlink()
+        except OSError:
+            pass
     for _cfg_p in (ROOT_DIR / "rclone.conf", Path("/content/rclone.conf"), _staged_rclone_conf):
         if _cfg_p is not None and _cfg_p.is_file():
             try:
@@ -2126,6 +2414,7 @@ def run_colab_rest_training(
     bundle_path: Path,
     build_dir: Path,
     output_dir: Path,
+    dataset_zip_path: Optional[Path] = None,
     config_path: Optional[str] = None,
     stage: str,
     variant: str = "GPU",
@@ -2199,6 +2488,7 @@ def run_colab_rest_training(
         prefix = jupyter.detect_content_prefix()
 
         remote_bundle_path = _join_remote_path(prefix, "mahjong_cnn_bundle.zip")
+        remote_dataset_path = _join_remote_path(prefix, "data_set.zip")
         remote_rclone_path = _join_remote_path(prefix, "rclone.conf")
         remote_outputs_zip = _join_remote_path(prefix, "mahjong_cnn_outputs.zip")
         remote_status_path = _join_remote_path(prefix, "mahjong_cnn_work/train_status.json")
@@ -2207,6 +2497,16 @@ def run_colab_rest_training(
         size_mb = bundle_path.stat().st_size / (1024 * 1024)
         print(f"Uploading {bundle_path.name} ({size_mb:.2f} MB) -> {remote_bundle_path}...")
         jupyter.upload_file(bundle_path, remote_bundle_path)
+        if norm_mount == "none":
+            if dataset_zip_path is not None and _zip_has_files(dataset_zip_path):
+                ds_size_mb = dataset_zip_path.stat().st_size / (1024 * 1024)
+                print(f"Uploading {dataset_zip_path.name} ({ds_size_mb:.2f} MB) -> {remote_dataset_path}...")
+                jupyter.upload_file(dataset_zip_path, remote_dataset_path)
+        elif dataset_zip_path is not None:
+            print(
+                f"Skipping local {dataset_zip_path.name} upload "
+                f"(dataset will be loaded from mounted Google Drive via '{norm_mount}')."
+            )
         if rclone_config_path is not None:
             print(f"Uploading rclone config ({rclone_config_path}) -> {remote_rclone_path}...")
             jupyter.upload_file(rclone_config_path, remote_rclone_path)
@@ -2339,7 +2639,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-dir",
         default="vision_training/build",
-        help="Output build directory for bundle and notebook (default: vision_training/build).",
+        help="Output build directory for code bundle, dataset zip, and notebook (default: vision_training/build).",
     )
     parser.add_argument(
         "--output-dir",
@@ -2349,7 +2649,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--package-only",
         action="store_true",
-        help="Only build mahjong_cnn_bundle.zip and patched colab_train_cnn.ipynb without launching.",
+        help=(
+            "Only build mahjong_cnn_bundle.zip (code/configs/sample), data_set.zip (dataset images), "
+            "and patched colab_train_cnn.ipynb without launching."
+        ),
     )
     parser.add_argument(
         "--variant",
@@ -2441,7 +2744,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--drive-data-dir",
         default=DEFAULT_DRIVE_DATA_DIR,
-        help=f"Dataset directory on mounted Google Drive when local data_set is empty (default: {DEFAULT_DRIVE_DATA_DIR}).",
+        help=(
+            f"Dataset directory or .zip path on mounted Google Drive "
+            f"(default: {DEFAULT_DRIVE_DATA_DIR}; Drive data_set.zip candidates are checked before unpacked directories)."
+        ),
     )
     parser.add_argument(
         "--drive-project-dir",
@@ -2535,12 +2841,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    bundle_path, total_files, image_count = build_training_bundle(
+    bundle_path, code_file_count = build_training_bundle(
         repo_root=repo_root,
+        build_dir=build_dir,
+        config_path=resolved_config_path,
+    )
+    dataset_zip_path, image_count, class_count = build_dataset_zip(
         data_dir=data_dir,
         build_dir=build_dir,
         dataset_images=dataset_images,
-        config_path=resolved_config_path,
     )
     notebook_path = patch_colab_notebook(
         template_path=repo_root / "vision_training" / "colab_train_cnn.ipynb",
@@ -2553,11 +2862,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         drive_project_dir=args.drive_project_dir,
     )
 
-    size_mb = bundle_path.stat().st_size / (1024 * 1024)
+    bundle_size_mb = bundle_path.stat().st_size / (1024 * 1024)
+    dataset_size_mb = dataset_zip_path.stat().st_size / (1024 * 1024)
     print(
-        f"Packaged {total_files} files ({image_count} dataset images) -> "
-        f"{bundle_path} ({size_mb:.2f} MB)"
+        f"Packaged {code_file_count} code/config/sample files (0 dataset images) -> "
+        f"{bundle_path} ({bundle_size_mb:.2f} MB)"
     )
+    if image_count == 0:
+        print(
+            f"Note: '{data_dir}' contains 0 dataset images; created empty archive -> "
+            f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
+        )
+    else:
+        print(
+            f"Packaged {image_count} dataset images across {class_count} classes -> "
+            f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
+        )
     print(f"Configured notebook -> {notebook_path}")
 
     if args.package_only:
@@ -2569,6 +2889,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bundle_path=bundle_path,
                 build_dir=build_dir,
                 output_dir=output_dir,
+                dataset_zip_path=dataset_zip_path,
                 config_path=remote_config_arcname,
                 stage=args.stage,
                 variant=args.variant,
