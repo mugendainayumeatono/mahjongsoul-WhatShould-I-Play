@@ -6334,20 +6334,50 @@ def _capture_live_source(
 def _save_debug_artifacts(
     client_bgr: np.ndarray, result: HandRecognitionResult, debug_dir: Path,
     *, from_screen: bool, img_path: Optional[Path] = None,
-) -> Path:
-    """按统一命名规则保存实时原图（非 --image 模式）与调试标注图，返回标注图路径。"""
+) -> Tuple[Path, Path]:
+    """按时间戳与防重名序号成对保存原始截图（*_raw.png）与调试标注图（*_debug.png），返回 (raw_out, vis_out)。"""
     debug_dir.mkdir(parents=True, exist_ok=True)
-    if img_path is None:
-        raw_name = "captured_screen.png" if from_screen else "captured_window.png"
-        vis_name = "detected_screen_debug.png" if from_screen else "detected_window_debug.png"
-        ok, enc = cv2.imencode(".png", client_bgr)
-        if ok:
-            (debug_dir / raw_name).write_bytes(enc.tobytes())
+    ok, enc = cv2.imencode(".png", client_bgr)
+    if not ok:
+        raise RuntimeError("无法将原始截图编码为 PNG")
+    raw_bytes = enc.tobytes()
+
+    if img_path is not None:
+        prefix = img_path.stem or "image"
     else:
-        vis_name = f"{img_path.stem}_debug.png"
-    vis_out = debug_dir / vis_name
-    save_debug_visualization(client_bgr, result, vis_out)
-    return vis_out
+        prefix = "screen" if from_screen else "window"
+
+    now_ts = time.time()
+    sec = math.floor(now_ts)
+    ms = int(round((now_ts - sec) * 1000))
+    if ms >= 1000:
+        sec += 1
+        ms = 0
+    ms = max(0, ms)
+    ts_ms = f"{time.strftime('%Y%m%d_%H%M%S', time.localtime(sec))}_{ms:03d}"
+    base = f"{prefix}_{ts_ms}"
+
+    dup_idx = 0
+    while True:
+        stem = base if dup_idx == 0 else f"{base}_{dup_idx:02d}"
+        raw_out = debug_dir / f"{stem}_raw.png"
+        vis_out = debug_dir / f"{stem}_debug.png"
+        if raw_out.exists() or vis_out.exists():
+            dup_idx += 1
+            continue
+        try:
+            with raw_out.open("xb") as fp:
+                fp.write(raw_bytes)
+            break
+        except FileExistsError:
+            dup_idx += 1
+
+    try:
+        save_debug_visualization(client_bgr, result, vis_out)
+    except Exception:
+        raw_out.unlink(missing_ok=True)
+        raise
+    return raw_out, vis_out
 
 
 def _sanitize_tile_source_tag(source_tag: str) -> str:
@@ -6651,9 +6681,10 @@ def run_watch_loop(
                     advice_top_k=advice_top_k,
                 )
                 if save:
-                    vis_out = _save_debug_artifacts(
+                    raw_out, vis_out = _save_debug_artifacts(
                         client_bgr, result, debug_path, from_screen=from_screen
                     )
+                    frame_text += f"\n原始截图已保存至: {raw_out.resolve()}"
                     frame_text += f"\n调试标注图已保存至: {vis_out.resolve()}"
                 if save_tiles:
                     if not result.mahjong_detected:
@@ -6713,7 +6744,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
     parser.add_argument("--monitor", type=int, default=None, help="配合 --screen 使用：显示器编号（默认为主屏；0=全虚拟桌面；1,2,...=指定显示器）")
     parser.add_argument("--debug-dir", default="debug_output", help="保存截图与识别标注图的目录（默认：debug_output）")
-    parser.add_argument("--save", action="store_true", help="保存截图与调试标注图（默认仅在内存中处理，不保存截图）")
+    parser.add_argument(
+        "--save",
+        action="store_true",
+        help="同时保存原始截图与调试标注图，并自动附加时间戳与序号防止重名覆盖（默认仅在内存中处理，不保存图像）",
+    )
     parser.add_argument(
         "--save-tiles",
         action="store_true",
@@ -6892,9 +6927,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.save:
-        vis_out = _save_debug_artifacts(
+        raw_out, vis_out = _save_debug_artifacts(
             client_bgr, result, debug_dir, from_screen=from_screen, img_path=img_path
         )
+        print(f"原始截图已保存至: {raw_out.resolve()}")
         print(f"调试标注图已保存至: {vis_out.resolve()}")
 
     if args.save_tiles:

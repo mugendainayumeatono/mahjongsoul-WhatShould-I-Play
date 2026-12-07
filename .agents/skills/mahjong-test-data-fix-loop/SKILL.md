@@ -74,7 +74,7 @@ description: >-
    .venv\Scripts\python.exe run_integration_tests.py
    ```
 2. 脚本逐张对比 `debug_output/<stem>_result.txt`（前 15 行）与 `test_data/<stem>_result.txt`（全部 15 行），列出每一处差异（手牌、摸牌切分、四家牌河张数/顺序、四家副露类型/鸣牌、汇总 MPSZ）。
-3. 结合 `debug_output/<stem>_debug.png` 视觉查看框位、四边形拟合与标签，区分属于哪一类根因：
+3. 结合 `debug_output/<stem>_*_debug.png`（具体路径见对应 `debug_output/<stem>_result.txt` 末尾）视觉查看框位、四边形拟合与标签，区分属于哪一类根因：
    - 牌桌/罗盘定位畸变（如立直棒干扰、窗口边界裁切）
    - 手牌/牌河/立直牌/副露切分误差（如宝牌暗带截断、多行牌河偏移、透视 ROI 偏差）
    - 单张牌面分类器误差（如高光/暗带、赤五判定、相似花色/数字混淆）

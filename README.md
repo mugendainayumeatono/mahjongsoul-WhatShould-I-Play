@@ -108,7 +108,7 @@ pip install -r requirements.txt
 | `--no-hand` | 关闭 | 跳过下部手牌识别 |
 | `--no-rivers` | 关闭 | 跳过四家牌河识别 |
 | `--no-melds` | 关闭 | 跳过四家副露识别 |
-| `--save` | 关闭 | 保存实时原图与检测框标注图（`*_debug.png`） |
+| `--save` | 关闭 | 同时保存原始截图（`*_raw.png`）与检测框标注图（`*_debug.png`），自动附加时间戳与序号防重名覆盖 |
 | `--debug-dir <目录>` | `debug_output` | 调试图像保存目录 |
 | `--save-tiles` | 关闭 | 将手牌、四家牌河与四家副露可见牌面按 MPSZ 分类导出为正立 BGR PNG 切片 |
 | `--tile-dataset-dir <目录>` | `vision_training/data_set` | 配合 `--save-tiles` 使用，牌面训练切片输出根目录 |
@@ -197,7 +197,7 @@ mahjongsoul-WhatShould-I-Play/
 .venv\Scripts\python.exe run_integration_tests.py
 ```
 
-脚本会逐张以 `--image` CLI 方式识别 `test_data/` 下的全部截图，并将识别报告（`*_result.txt`）与可视化检测框图（`*_debug.png`）输出至 `debug_output/` 目录。
+脚本会逐张以 `--image` CLI 方式识别 `test_data/` 下的全部截图，并将识别报告（`*_result.txt`）、原始截图（`*_<ts>_raw.png`）与可视化检测框图（`*_<ts>_debug.png`）输出至 `debug_output/` 目录。
 
 ---
 

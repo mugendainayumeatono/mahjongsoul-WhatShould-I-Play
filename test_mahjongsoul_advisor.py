@@ -411,8 +411,8 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_window_handle_capture_saves_to_debug_output(self) -> None:
         DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        raw_out = DEBUG_OUTPUT_DIR / "captured_window.png"
-        vis_out = DEBUG_OUTPUT_DIR / "detected_window_debug.png"
+        raw_out: Optional[Path] = None
+        vis_out: Optional[Path] = None
 
         # Try real HWND capture on active desktop when available; fallback in sandbox or when client closed
         live_ok = False
@@ -421,25 +421,32 @@ class TestMahjongRecognition(unittest.TestCase):
                 hwnd, _, _ = rm.find_mahjong_window("雀魂麻将")
                 live_bgr = rm.capture_window_client_bgr(hwnd)
                 res_live = rm.analyze_mahjong_image(live_bgr, classifier=self.clf)
-                ok, enc = cv2.imencode(".png", live_bgr)
-                self.assertTrue(ok)
-                raw_out.write_bytes(enc.tobytes())
-                rm.save_debug_visualization(live_bgr, res_live, vis_out)
+                raw_out, vis_out = rm._save_debug_artifacts(
+                    live_bgr, res_live, DEBUG_OUTPUT_DIR, from_screen=False
+                )
                 live_ok = True
             except RuntimeError:
                 live_ok = False
 
         if not live_ok:
-            raw_out.unlink(missing_ok=True)
-            vis_out.unlink(missing_ok=True)
             buf = io.StringIO()
             with mock.patch.object(rm, "find_mahjong_window", return_value=(123456, "雀魂麻将", "Jantama_MahjongSoul.exe")):
                 with mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()):
                     with redirect_stdout(buf):
                         rc = rm.main(["--window", "雀魂麻将", "--save", "--debug-dir", str(DEBUG_OUTPUT_DIR)])
             self.assertEqual(rc, 0)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['split_mpsz']}", buf.getvalue())
+            out_text = buf.getvalue()
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['split_mpsz']}", out_text)
+            for ln in out_text.splitlines():
+                if ln.startswith("原始截图已保存至:"):
+                    raw_out = Path(ln.split("原始截图已保存至:", 1)[1].strip())
+                elif ln.startswith("调试标注图已保存至:"):
+                    vis_out = Path(ln.split("调试标注图已保存至:", 1)[1].strip())
 
+        assert raw_out is not None and vis_out is not None
+        self.assertRegex(raw_out.name, r"^window_\d{8}_\d{6}_\d{3}(?:_\d{2})?_raw\.png$")
+        self.assertRegex(vis_out.name, r"^window_\d{8}_\d{6}_\d{3}(?:_\d{2})?_debug\.png$")
+        self.assertEqual(raw_out.name[:-len("_raw.png")], vis_out.name[:-len("_debug.png")])
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
         self.assertGreater(raw_out.stat().st_size, 0)
@@ -448,6 +455,7 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertGreater(saved.shape[0], 200)
         self.assertGreater(saved.shape[1], 300)
         if not live_ok:
+            self.assertTrue(np.array_equal(saved, self.chipeng_stage))
             res_saved = rm.analyze_mahjong_image(saved, classifier=self.clf)
             self.assertEqual([t.code for t in res_saved.tiles], EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_codes"])
 
@@ -463,6 +471,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(rc_mem, 0)
             mock_find.assert_called_once_with("自定义雀魂")
             self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['split_mpsz']}", buf_mem.getvalue())
+            self.assertNotIn("原始截图已保存至:", buf_mem.getvalue())
             self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
@@ -473,30 +482,46 @@ class TestMahjongRecognition(unittest.TestCase):
             rm.capture_screen_buffer_bgr(monitor_index=-1)
 
         DEBUG_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        raw_out = DEBUG_OUTPUT_DIR / "captured_screen.png"
-        vis_out = DEBUG_OUTPUT_DIR / "detected_screen_debug.png"
+        raw_out: Optional[Path] = None
+        vis_out: Optional[Path] = None
 
         # Try real display screen-buffer capture when running on normal desktop; fallback inside sandbox
         live_captured = False
         if sys.platform == "win32" and rm.get_current_desktop_name().lower() == "default":
-            raw_out.unlink(missing_ok=True)
-            vis_out.unlink(missing_ok=True)
             buf_live = io.StringIO()
             with redirect_stdout(buf_live):
                 rc_live = rm.main(["--screen", "--save", "--debug-dir", str(DEBUG_OUTPUT_DIR)])
             self.assertIn(rc_live, (0, 3))
-            live_captured = raw_out.exists() and vis_out.exists()
+            for ln in buf_live.getvalue().splitlines():
+                if ln.startswith("原始截图已保存至:"):
+                    raw_out = Path(ln.split("原始截图已保存至:", 1)[1].strip())
+                elif ln.startswith("调试标注图已保存至:"):
+                    vis_out = Path(ln.split("调试标注图已保存至:", 1)[1].strip())
+            live_captured = (
+                raw_out is not None and vis_out is not None
+                and raw_out.exists() and vis_out.exists()
+            )
 
         if not live_captured:
-            raw_out.unlink(missing_ok=True)
-            vis_out.unlink(missing_ok=True)
+            raw_out = None
+            vis_out = None
             buf_ok = io.StringIO()
             with mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(self.minggan_full.copy(), (0, 0, 1920, 1080))):
                 with redirect_stdout(buf_ok):
                     rc_ok = rm.main(["--screen", "--save", "--debug-dir", str(DEBUG_OUTPUT_DIR)])
             self.assertEqual(rc_ok, 0)
-            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", buf_ok.getvalue())
+            out_ok = buf_ok.getvalue()
+            self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", out_ok)
+            for ln in out_ok.splitlines():
+                if ln.startswith("原始截图已保存至:"):
+                    raw_out = Path(ln.split("原始截图已保存至:", 1)[1].strip())
+                elif ln.startswith("调试标注图已保存至:"):
+                    vis_out = Path(ln.split("调试标注图已保存至:", 1)[1].strip())
 
+        assert raw_out is not None and vis_out is not None
+        self.assertRegex(raw_out.name, r"^screen_\d{8}_\d{6}_\d{3}(?:_\d{2})?_raw\.png$")
+        self.assertRegex(vis_out.name, r"^screen_\d{8}_\d{6}_\d{3}(?:_\d{2})?_debug\.png$")
+        self.assertEqual(raw_out.name[:-len("_raw.png")], vis_out.name[:-len("_debug.png")])
         self.assertTrue(raw_out.exists())
         self.assertTrue(vis_out.exists())
         self.assertGreater(raw_out.stat().st_size, 0)
@@ -504,6 +529,8 @@ class TestMahjongRecognition(unittest.TestCase):
         saved_screen = _read_bgr(raw_out)
         self.assertGreater(saved_screen.shape[0], 200)
         self.assertGreater(saved_screen.shape[1], 300)
+        if not live_captured:
+            self.assertTrue(np.array_equal(saved_screen, self.minggan_full))
 
         # Default --screen (without --save) must run purely in memory and write ZERO files
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -513,6 +540,7 @@ class TestMahjongRecognition(unittest.TestCase):
                     rc_mem = rm.main(["--screen", "--debug-dir", tmpdir])
             self.assertEqual(rc_mem, 0)
             self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", buf_mem.getvalue())
+            self.assertNotIn("原始截图已保存至:", buf_mem.getvalue())
             self.assertNotIn("调试标注图已保存至:", buf_mem.getvalue())
             self.assertEqual(list(Path(tmpdir).rglob("*")), [])
 
@@ -1590,7 +1618,8 @@ class TestMahjongRecognition(unittest.TestCase):
                 self.assertAlmostEqual(saved_results[0].recognition_time_ms, 42.5, places=3)
                 lines_scr = [ln for ln in buf_scr.getvalue().splitlines() if ln.strip()]
                 self.assertIn("识别耗时: 42.5 ms", lines_scr)
-                self.assertEqual(lines_scr[-2], "识别耗时: 42.5 ms")
+                self.assertEqual(lines_scr[-3], "识别耗时: 42.5 ms")
+                self.assertTrue(lines_scr[-2].startswith("原始截图已保存至:"))
                 self.assertTrue(lines_scr[-1].startswith("调试标注图已保存至:"))
 
             # 4) Single-shot --window --save excludes window lookup/capture (+4.5s), init (+5.0s), and save I/O (+4.0s)
@@ -1614,7 +1643,8 @@ class TestMahjongRecognition(unittest.TestCase):
                 self.assertAlmostEqual(saved_results[0].recognition_time_ms, 42.5, places=3)
                 lines_win = [ln for ln in buf_win.getvalue().splitlines() if ln.strip()]
                 self.assertIn("识别耗时: 42.5 ms", lines_win)
-                self.assertEqual(lines_win[-2], "识别耗时: 42.5 ms")
+                self.assertEqual(lines_win[-3], "识别耗时: 42.5 ms")
+                self.assertTrue(lines_win[-2].startswith("原始截图已保存至:"))
                 self.assertTrue(lines_win[-1].startswith("调试标注图已保存至:"))
 
             # 5) Single-shot --image --save excludes file read/decode (+3.0s), init (+5.0s), and save I/O (+4.0s)
@@ -1638,7 +1668,8 @@ class TestMahjongRecognition(unittest.TestCase):
                 self.assertAlmostEqual(saved_results[0].recognition_time_ms, 42.5, places=3)
                 lines_img = [ln for ln in buf_img.getvalue().splitlines() if ln.strip()]
                 self.assertIn("识别耗时: 42.5 ms", lines_img)
-                self.assertEqual(lines_img[-2], "识别耗时: 42.5 ms")
+                self.assertEqual(lines_img[-3], "识别耗时: 42.5 ms")
+                self.assertTrue(lines_img[-2].startswith("原始截图已保存至:"))
                 self.assertTrue(lines_img[-1].startswith("调试标注图已保存至:"))
 
     def test_watch_interval_validation(self) -> None:
@@ -1992,14 +2023,19 @@ class TestMahjongRecognition(unittest.TestCase):
                 )
             self.assertEqual(rc_save, 0)
             self.assertEqual(stdout_leak.getvalue(), "")
-            raw_img = tmp_path / "captured_window.png"
-            vis_img = tmp_path / "detected_window_debug.png"
-            self.assertTrue(raw_img.exists())
-            self.assertTrue(vis_img.exists())
+            raw_files = list(tmp_path.glob("window_*_raw.png"))
+            vis_files = list(tmp_path.glob("window_*_debug.png"))
+            self.assertEqual(len(raw_files), 1)
+            self.assertEqual(len(vis_files), 1)
+            raw_img, vis_img = raw_files[0], vis_files[0]
+            self.assertRegex(raw_img.name, r"^window_\d{8}_\d{6}_\d{3}(?:_\d{2})?_raw\.png$")
+            self.assertRegex(vis_img.name, r"^window_\d{8}_\d{6}_\d{3}(?:_\d{2})?_debug\.png$")
+            self.assertEqual(raw_img.name[:-len("_raw.png")], vis_img.name[:-len("_debug.png")])
             self.assertGreater(raw_img.stat().st_size, 0)
             self.assertGreater(vis_img.stat().st_size, 0)
             frame_save = buf_save.getvalue().split("\x1b[J")[0]
             self.assertIn("识别耗时: 21.5 ms\x1b[K", frame_save)
+            self.assertIn(f"原始截图已保存至: {raw_img.resolve()}", frame_save)
             self.assertIn(f"调试标注图已保存至: {vis_img.resolve()}", frame_save)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2023,14 +2059,19 @@ class TestMahjongRecognition(unittest.TestCase):
                     )
             self.assertEqual(rc_save_scr, 0)
             self.assertEqual(stdout_leak_scr.getvalue(), "")
-            raw_scr_img = tmp_path / "captured_screen.png"
-            vis_scr_img = tmp_path / "detected_screen_debug.png"
-            self.assertTrue(raw_scr_img.exists())
-            self.assertTrue(vis_scr_img.exists())
+            raw_scr_files = list(tmp_path.glob("screen_*_raw.png"))
+            vis_scr_files = list(tmp_path.glob("screen_*_debug.png"))
+            self.assertEqual(len(raw_scr_files), 1)
+            self.assertEqual(len(vis_scr_files), 1)
+            raw_scr_img, vis_scr_img = raw_scr_files[0], vis_scr_files[0]
+            self.assertRegex(raw_scr_img.name, r"^screen_\d{8}_\d{6}_\d{3}(?:_\d{2})?_raw\.png$")
+            self.assertRegex(vis_scr_img.name, r"^screen_\d{8}_\d{6}_\d{3}(?:_\d{2})?_debug\.png$")
+            self.assertEqual(raw_scr_img.name[:-len("_raw.png")], vis_scr_img.name[:-len("_debug.png")])
             self.assertGreater(raw_scr_img.stat().st_size, 0)
             self.assertGreater(vis_scr_img.stat().st_size, 0)
             frame_save_scr = buf_save_scr.getvalue().split("\x1b[J")[0]
             self.assertRegex(frame_save_scr, r"识别耗时: \d+\.\d ms\x1b\[K")
+            self.assertIn(f"原始截图已保存至: {raw_scr_img.resolve()}", frame_save_scr)
             self.assertIn(f"调试标注图已保存至: {vis_scr_img.resolve()}", frame_save_scr)
 
     def test_cli_flags_and_error_handling(self) -> None:
@@ -2060,6 +2101,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['table_visible_mpsz']}",
                 proc_all.stdout,
             )
+            self.assertNotIn("原始截图已保存至:", proc_all.stdout)
             self.assertNotIn("调试标注图已保存至:", proc_all.stdout)
             all_lines = [ln for ln in proc_all.stdout.splitlines() if ln.strip()]
             self.assertRegex(all_lines[-1], r"^识别耗时: \d+\.\d ms$")
@@ -2093,13 +2135,22 @@ class TestMahjongRecognition(unittest.TestCase):
                 f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['table_visible_mpsz']}",
                 proc_save.stdout,
             )
+            self.assertIn("原始截图已保存至:", proc_save.stdout)
             self.assertIn("调试标注图已保存至:", proc_save.stdout)
             save_lines = [ln for ln in proc_save.stdout.splitlines() if ln.strip()]
-            self.assertRegex(save_lines[-2], r"^识别耗时: \d+\.\d ms$")
+            self.assertRegex(save_lines[-3], r"^识别耗时: \d+\.\d ms$")
+            self.assertTrue(save_lines[-2].startswith("原始截图已保存至:"))
             self.assertTrue(save_lines[-1].startswith("调试标注图已保存至:"))
-            saved_debug = Path(tmpdir) / "自家副露_明杆_debug.png"
+            saved_raw = Path(save_lines[-2].split("原始截图已保存至:", 1)[1].strip())
+            saved_debug = Path(save_lines[-1].split("调试标注图已保存至:", 1)[1].strip())
+            self.assertRegex(saved_raw.name, r"^自家副露_明杆_\d{8}_\d{6}_\d{3}(?:_\d{2})?_raw\.png$")
+            self.assertRegex(saved_debug.name, r"^自家副露_明杆_\d{8}_\d{6}_\d{3}(?:_\d{2})?_debug\.png$")
+            self.assertEqual(saved_raw.name[:-len("_raw.png")], saved_debug.name[:-len("_debug.png")])
+            self.assertTrue(saved_raw.exists())
             self.assertTrue(saved_debug.exists())
+            self.assertGreater(saved_raw.stat().st_size, 0)
             self.assertGreater(saved_debug.stat().st_size, 0)
+            self.assertTrue(np.array_equal(_read_bgr(saved_raw), _read_bgr(minggan_path)))
 
         proc_no_r = subprocess.run(
             [sys.executable, script, "--image", str(minggan_path), "--no-rivers"],
@@ -2171,9 +2222,16 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_default_save.returncode, 0, proc_default_save.stderr)
-            default_saved = Path(tmpdir) / "debug_output" / "自家副露_明杆_debug.png"
-            self.assertTrue(default_saved.exists())
+            default_dir = Path(tmpdir) / "debug_output"
+            default_raws = list(default_dir.glob("自家副露_明杆_*_raw.png"))
+            default_debugs = list(default_dir.glob("自家副露_明杆_*_debug.png"))
+            self.assertEqual(len(default_raws), 1)
+            self.assertEqual(len(default_debugs), 1)
+            default_raw, default_saved = default_raws[0], default_debugs[0]
+            self.assertEqual(default_raw.name[:-len("_raw.png")], default_saved.name[:-len("_debug.png")])
+            self.assertGreater(default_raw.stat().st_size, 0)
             self.assertGreater(default_saved.stat().st_size, 0)
+            self.assertIn(f"原始截图已保存至: {default_raw.resolve()}", proc_default_save.stdout)
             self.assertIn(f"调试标注图已保存至: {default_saved.resolve()}", proc_default_save.stdout)
 
         proc_help = subprocess.run(
@@ -2272,10 +2330,20 @@ class TestMahjongRecognition(unittest.TestCase):
             with redirect_stdout(buf):
                 rc_ok = it.main(["--test-dir", str(sample_test_dir), "--debug-dir", str(sample_out_dir), "--cn"])
             self.assertEqual(rc_ok, 0)
-            self.assertTrue((sample_out_dir / "自家副露_明杆_debug.png").exists())
-            self.assertGreater((sample_out_dir / "自家副露_明杆_debug.png").stat().st_size, 0)
-            self.assertTrue((sample_out_dir / "sample_debug_debug.png").exists())
-            self.assertGreater((sample_out_dir / "sample_debug_debug.png").stat().st_size, 0)
+            mg_raws = list(sample_out_dir.glob("自家副露_明杆_*_raw.png"))
+            mg_debugs = list(sample_out_dir.glob("自家副露_明杆_*_debug.png"))
+            sd_raws = list(sample_out_dir.glob("sample_debug_*_raw.png"))
+            sd_debugs = list(sample_out_dir.glob("sample_debug_*_debug.png"))
+            self.assertEqual(len(mg_raws), 1)
+            self.assertEqual(len(mg_debugs), 1)
+            self.assertEqual(len(sd_raws), 1)
+            self.assertEqual(len(sd_debugs), 1)
+            self.assertEqual(mg_raws[0].name[:-len("_raw.png")], mg_debugs[0].name[:-len("_debug.png")])
+            self.assertEqual(sd_raws[0].name[:-len("_raw.png")], sd_debugs[0].name[:-len("_debug.png")])
+            self.assertGreater(mg_raws[0].stat().st_size, 0)
+            self.assertGreater(mg_debugs[0].stat().st_size, 0)
+            self.assertGreater(sd_raws[0].stat().st_size, 0)
+            self.assertGreater(sd_debugs[0].stat().st_size, 0)
             res_txt = sample_out_dir / "自家副露_明杆_result.txt"
             self.assertTrue(res_txt.exists())
             res_content = res_txt.read_text(encoding="utf-8")
@@ -2313,13 +2381,16 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(out_missing.returncode, 1)
             self.assertTrue(missing_debug_dir.exists())
             self.assertTrue(out_missing.result_text_path.exists())
-            self.assertIn("missing_debug_image=自家副露_明杆_debug.png", out_missing.error_reason)
+            self.assertIn("missing_raw_image=自家副露_明杆", out_missing.error_reason)
+            self.assertIn("missing_debug_image=自家副露_明杆", out_missing.error_reason)
 
-            # 3) Pre-existing stale *_debug.png & *_result.txt must be unlinked before child runs (no false-PASS)
+            # 3) Pre-existing stale *_debug.png & *_result.txt: result.txt is replaced, child without --save fails (no false-PASS), and historical PNGs are preserved
             stale_dir = tmp_path / "stale_out"
             stale_dir.mkdir()
-            stale_debug = stale_dir / "自家副露_明杆_debug.png"
+            stale_raw = stale_dir / "自家副露_明杆_20260101_000000_000_raw.png"
+            stale_debug = stale_dir / "自家副露_明杆_20260101_000000_000_debug.png"
             stale_result = stale_dir / "自家副露_明杆_result.txt"
+            stale_raw.write_bytes(b"STALE_RAW_BYTES")
             stale_debug.write_bytes(b"STALE_PNG_BYTES")
             stale_result.write_text("OLD STALE REPORT\n", encoding="utf-8")
 
@@ -2331,20 +2402,40 @@ class TestMahjongRecognition(unittest.TestCase):
             out_no_save = it.run_single_image_cli(img_path, stale_dir, script_path=no_save_script)
             self.assertFalse(out_no_save.passed)
             self.assertEqual(out_no_save.returncode, 0)
-            self.assertIn("missing_debug_image=自家副露_明杆_debug.png", out_no_save.error_reason)
-            self.assertFalse(stale_debug.exists())
+            self.assertIn("missing_raw_image=自家副露_明杆", out_no_save.error_reason)
+            self.assertIn("missing_debug_image=自家副露_明杆", out_no_save.error_reason)
+            self.assertTrue(stale_raw.exists())
+            self.assertTrue(stale_debug.exists())
             fresh_txt = stale_result.read_text(encoding="utf-8")
             self.assertNotIn("OLD STALE REPORT", fresh_txt)
             self.assertIn("画面来源: 本地图像文件 (mock)", fresh_txt)
 
-            # 4) Crashing child with pre-existing stale *_debug.png must also report missing_debug_image & remove stale file
-            stale_debug.write_bytes(b"STALE_PNG_BYTES_2")
+            # 4) Crashing child with pre-existing stale PNGs must also report missing_raw_image & missing_debug_image
             out_crash = it.run_single_image_cli(img_path, stale_dir, script_path=crash_script)
             self.assertFalse(out_crash.passed)
             self.assertIn("exit_code=1", out_crash.error_reason)
-            self.assertIn("missing_debug_image=自家副露_明杆_debug.png", out_crash.error_reason)
+            self.assertIn("missing_raw_image=自家副露_明杆", out_crash.error_reason)
+            self.assertIn("missing_debug_image=自家副露_明杆", out_crash.error_reason)
             self.assertIn("missing_report_header", out_crash.error_reason)
-            self.assertFalse(stale_debug.exists())
+            self.assertTrue(stale_raw.exists())
+            self.assertTrue(stale_debug.exists())
+
+            # 5) Forged stdout pointing to pre-existing old files must FAIL and preserve historical PNGs
+            forged_script = tmp_path / "forged_script.py"
+            forged_script.write_text(
+                "print('画面来源: 本地图像文件 (mock)')\n"
+                "print('--- 手牌识别结果 ---')\n"
+                f"print('原始截图已保存至: ' + {str(stale_raw)!r})\n"
+                f"print('调试标注图已保存至: ' + {str(stale_debug)!r})\n",
+                encoding="utf-8",
+            )
+            out_forged = it.run_single_image_cli(img_path, stale_dir, script_path=forged_script)
+            self.assertFalse(out_forged.passed)
+            self.assertIn("missing_raw_image=自家副露_明杆", out_forged.error_reason)
+            self.assertIn("missing_debug_image=自家副露_明杆", out_forged.error_reason)
+            self.assertIsNone(out_forged.raw_image_path)
+            self.assertTrue(stale_raw.exists())
+            self.assertTrue(stale_debug.exists())
 
     def test_integration_fails_when_mahjong_window_not_detected(self) -> None:
         import run_integration_tests as it
@@ -4104,7 +4195,11 @@ class TestMahjongRecognition(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(proc_both.returncode, 0, proc_both.stderr)
-            self.assertTrue((dbg_dir / "下家&对家副露_debug.png").exists())
+            dbg_raws = list(dbg_dir.glob("下家&对家副露_*_raw.png"))
+            dbg_vis = list(dbg_dir.glob("下家&对家副露_*_debug.png"))
+            self.assertEqual(len(dbg_raws), 1)
+            self.assertEqual(len(dbg_vis), 1)
+            self.assertEqual(dbg_raws[0].name[:-len("_raw.png")], dbg_vis[0].name[:-len("_debug.png")])
             self.assertEqual(len(list(tile_dir.rglob("*.png"))), 53)
 
         # 3) Non-mahjong image via CLI --save-tiles creates 0 files and no class subfolders
@@ -4265,6 +4360,139 @@ class TestMahjongRecognition(unittest.TestCase):
                 )
             self.assertEqual(rc_off, 0)
             self.assertFalse(no_save_dir.exists())
+
+    def test_save_debug_artifacts_raw_and_unique_filenames(self) -> None:
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
+        chipeng_bgr = _read_bgr(chipeng_path)
+        res_chipeng = rm.analyze_mahjong_image(chipeng_bgr, classifier=self.clf)
+        res_window = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+        res_screen = rm.analyze_mahjong_image(self.minggan_full, classifier=self.clf, from_screen=True)
+
+        # 1) --image (Chinese & '&' filename), --window, --screen all save pixel-identical raw + annotated debug
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir)
+            raw_img, vis_img = rm._save_debug_artifacts(
+                chipeng_bgr, res_chipeng, dbg_dir, from_screen=False, img_path=chipeng_path
+            )
+            self.assertRegex(raw_img.name, r"^下家&对家副露_\d{8}_\d{6}_\d{3}_raw\.png$")
+            self.assertRegex(vis_img.name, r"^下家&对家副露_\d{8}_\d{6}_\d{3}_debug\.png$")
+            self.assertEqual(raw_img.name[:-len("_raw.png")], vis_img.name[:-len("_debug.png")])
+            self.assertTrue(np.array_equal(_read_bgr(raw_img), chipeng_bgr))
+            self.assertFalse(np.array_equal(_read_bgr(vis_img), chipeng_bgr))
+
+            raw_win, vis_win = rm._save_debug_artifacts(
+                self.chipeng_stage, res_window, dbg_dir, from_screen=False
+            )
+            self.assertRegex(raw_win.name, r"^window_\d{8}_\d{6}_\d{3}_raw\.png$")
+            self.assertRegex(vis_win.name, r"^window_\d{8}_\d{6}_\d{3}_debug\.png$")
+            self.assertEqual(raw_win.name[:-len("_raw.png")], vis_win.name[:-len("_debug.png")])
+            self.assertTrue(np.array_equal(_read_bgr(raw_win), self.chipeng_stage))
+            self.assertFalse(np.array_equal(_read_bgr(vis_win), self.chipeng_stage))
+
+            raw_scr, vis_scr = rm._save_debug_artifacts(
+                self.minggan_full, res_screen, dbg_dir, from_screen=True
+            )
+            self.assertRegex(raw_scr.name, r"^screen_\d{8}_\d{6}_\d{3}_raw\.png$")
+            self.assertRegex(vis_scr.name, r"^screen_\d{8}_\d{6}_\d{3}_debug\.png$")
+            self.assertEqual(raw_scr.name[:-len("_raw.png")], vis_scr.name[:-len("_debug.png")])
+            self.assertTrue(np.array_equal(_read_bgr(raw_scr), self.minggan_full))
+            self.assertFalse(np.array_equal(_read_bgr(vis_scr), self.minggan_full))
+
+        # 2) Same-millisecond saves generate unique suffixed pairs without overwriting
+        fixed_ts = 1796640000.123
+        expected_ts = f"{time.strftime('%Y%m%d_%H%M%S', time.localtime(math.floor(fixed_ts)))}_123"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir)
+            with mock.patch.object(rm.time, "time", return_value=fixed_ts):
+                p1_raw, p1_vis = rm._save_debug_artifacts(self.chipeng_stage, res_window, dbg_dir, from_screen=False)
+                p2_raw, p2_vis = rm._save_debug_artifacts(self.minggan_stage, res_window, dbg_dir, from_screen=False)
+                p3_raw, p3_vis = rm._save_debug_artifacts(self.chipeng_stage, res_window, dbg_dir, from_screen=False)
+
+            self.assertEqual(p1_raw.name, f"window_{expected_ts}_raw.png")
+            self.assertEqual(p1_vis.name, f"window_{expected_ts}_debug.png")
+            self.assertEqual(p2_raw.name, f"window_{expected_ts}_01_raw.png")
+            self.assertEqual(p2_vis.name, f"window_{expected_ts}_01_debug.png")
+            self.assertEqual(p3_raw.name, f"window_{expected_ts}_02_raw.png")
+            self.assertEqual(p3_vis.name, f"window_{expected_ts}_02_debug.png")
+            self.assertEqual(len({p1_raw, p1_vis, p2_raw, p2_vis, p3_raw, p3_vis}), 6)
+            self.assertTrue(np.array_equal(_read_bgr(p1_raw), self.chipeng_stage))
+            self.assertTrue(np.array_equal(_read_bgr(p2_raw), self.minggan_stage))
+            self.assertTrue(np.array_equal(_read_bgr(p3_raw), self.chipeng_stage))
+
+        # 3) Half-side collision (only *_debug.png or only *_01_raw.png exists) skips safely & keeps paired stem
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir)
+            half_debug = dbg_dir / f"screen_{expected_ts}_debug.png"
+            half_raw_01 = dbg_dir / f"screen_{expected_ts}_01_raw.png"
+            half_debug.write_bytes(b"KEEP_HALF_DEBUG")
+            half_raw_01.write_bytes(b"KEEP_HALF_RAW_01")
+            with mock.patch.object(rm.time, "time", return_value=fixed_ts):
+                r_pair, v_pair = rm._save_debug_artifacts(self.minggan_full, res_screen, dbg_dir, from_screen=True)
+            self.assertEqual(r_pair.name, f"screen_{expected_ts}_02_raw.png")
+            self.assertEqual(v_pair.name, f"screen_{expected_ts}_02_debug.png")
+            self.assertEqual(half_debug.read_bytes(), b"KEEP_HALF_DEBUG")
+            self.assertEqual(half_raw_01.read_bytes(), b"KEEP_HALF_RAW_01")
+            self.assertTrue(np.array_equal(_read_bgr(r_pair), self.minggan_full))
+
+        # 4) --watch --save for 3 consecutive frames creates 3 distinct pairs (6 files)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir)
+            buf = io.StringIO()
+            rend = rm.InPlaceTerminalRenderer(stream=buf, columns=120, lines=40)
+            with (
+                mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+                mock.patch.object(rm, "capture_window_client_bgr", return_value=self.chipeng_stage.copy()),
+                mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.05)),
+            ):
+                rc = rm.run_watch_loop(
+                    from_screen=False,
+                    interval=1.0,
+                    save=True,
+                    debug_dir=dbg_dir,
+                    classifier=self.clf,
+                    renderer=rend,
+                    sleep_fn=lambda _: None,
+                    max_iterations=3,
+                )
+            self.assertEqual(rc, 0)
+            watch_raws = sorted(dbg_dir.glob("window_*_raw.png"))
+            watch_debugs = sorted(dbg_dir.glob("window_*_debug.png"))
+            self.assertEqual(len(watch_raws), 3)
+            self.assertEqual(len(watch_debugs), 3)
+            self.assertEqual(
+                [p.name[:-len("_raw.png")] for p in watch_raws],
+                [p.name[:-len("_debug.png")] for p in watch_debugs],
+            )
+
+        # 5) Two consecutive CLI main(--image, --save) calls produce 2 distinct pairs (4 files)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir)
+            for _ in range(2):
+                buf_cli = io.StringIO()
+                with redirect_stdout(buf_cli):
+                    rc_cli = rm.main(["--image", str(chipeng_path), "--save", "--debug-dir", str(dbg_dir)])
+                self.assertEqual(rc_cli, 0)
+            cli_raws = sorted(dbg_dir.glob("下家&对家副露_*_raw.png"))
+            cli_debugs = sorted(dbg_dir.glob("下家&对家副露_*_debug.png"))
+            self.assertEqual(len(cli_raws), 2)
+            self.assertEqual(len(cli_debugs), 2)
+            self.assertEqual(
+                [p.name[:-len("_raw.png")] for p in cli_raws],
+                [p.name[:-len("_debug.png")] for p in cli_debugs],
+            )
+
+        # 6) Encode failure raises RuntimeError and writes nothing; debug draw failure cleans up raw_out
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir)
+            with mock.patch.object(rm.cv2, "imencode", return_value=(False, np.empty(0, dtype=np.uint8))):
+                with self.assertRaises(RuntimeError):
+                    rm._save_debug_artifacts(self.chipeng_stage, res_window, dbg_dir, from_screen=False)
+            self.assertEqual(list(dbg_dir.iterdir()), [])
+
+            with mock.patch.object(rm, "save_debug_visualization", side_effect=RuntimeError("vis fail")):
+                with self.assertRaises(RuntimeError):
+                    rm._save_debug_artifacts(self.chipeng_stage, res_window, dbg_dir, from_screen=False)
+            self.assertEqual(list(dbg_dir.iterdir()), [])
 
 
 if __name__ == "__main__":
