@@ -27,7 +27,8 @@ from typing import Dict, List, Set, Tuple
 import cv2
 import numpy as np
 
-VISION_DIR = Path(__file__).resolve().parent
+TEST_DIR = Path(__file__).resolve().parent
+VISION_DIR = TEST_DIR.parent
 REPO_ROOT = VISION_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -487,7 +488,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
-            self.assertIn("vision_training/test_cnn_pipeline.py", names)
+            self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
             self.assertIn("mahjongsoul_advisor.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)

@@ -160,12 +160,14 @@ pip install -r requirements.txt
 ```text
 mahjongsoul-WhatShould-I-Play/
 ├── mahjongsoul_advisor.py        # 主程序：WGC/读屏捕获、高光防抖、牌桌识别、何切引擎与 CLI/监视循环
-├── test_mahjongsoul_advisor.py   # 单元与回归测试套件（unittest，覆盖 CV、WGC、牌理等价性、性能与 CLI）
-├── run_integration_tests.py      # 批量截图端到端 CLI 集成测试脚本（输出标注图与文本报告到 debug_output/）
+├── test/                         # 主程序单元、回归与集成测试目录
+│   ├── test_mahjongsoul_advisor.py # 单元与回归测试套件（unittest，覆盖 CV、WGC、牌理等价性、性能与 CLI）
+│   └── run_integration_tests.py    # 批量截图端到端 CLI 集成测试脚本（输出标注图与文本报告到 debug_output/）
 ├── test_data/                    # 基准实机截图（*.png）与对应 15 行基准真值文件（*_result.txt）
 ├── vision_training/              # 视觉识别训练工作区（面向后续轻量级 CNN 牌面分类器）
 │   ├── README.md                 # 训练目录结构、切片命名规范与导出/去重使用说明
 │   ├── deduplicate_dataset.py    # 牌面切片视觉相似度去重与清洗脚本
+│   ├── test/                     # vision_training 单元与流水线测试目录
 │   └── data_set/                 # 按 37 种 MPSZ 标签分目录存放的牌面训练切片根目录
 ├── pyproject.toml                # 项目元数据与依赖定义
 ├── requirements.txt              # pip 依赖清单
@@ -181,7 +183,7 @@ mahjongsoul-WhatShould-I-Play/
 ### 1. 运行单元与回归测试
 
 ```powershell
-.venv\Scripts\python.exe -m unittest -v test_mahjongsoul_advisor.py
+.venv\Scripts\python.exe -m unittest -v test/test_mahjongsoul_advisor.py
 ```
 
 覆盖内容包括：
@@ -194,7 +196,7 @@ mahjongsoul-WhatShould-I-Play/
 ### 2. 运行批量截图集成测试
 
 ```powershell
-.venv\Scripts\python.exe run_integration_tests.py
+.venv\Scripts\python.exe test/run_integration_tests.py
 ```
 
 脚本会逐张以 `--image` CLI 方式识别 `test_data/` 下的全部截图，并将识别报告（`*_result.txt`）、原始截图（`*_<ts>_raw.png`）、可视化检测框图（`*_<ts>_debug.png`）与检测框坐标数据（`*_<ts>_boxes.txt`）输出至 `debug_output/` 目录。

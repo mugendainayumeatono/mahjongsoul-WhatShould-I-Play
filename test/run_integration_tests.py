@@ -9,9 +9,9 @@ mahjongsoul_advisor.py 进行端到端识别，并将原始截图（*_<ts>_raw.p
 单张识别报告（*_result.txt）输出到 debug_output 目录。
 
 用法：
-    python run_integration_tests.py
-    python run_integration_tests.py --cn
-    python run_integration_tests.py --test-dir test_data --debug-dir debug_output
+    python test/run_integration_tests.py
+    python test/run_integration_tests.py --cn
+    python test/run_integration_tests.py --test-dir test_data --debug-dir debug_output
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 
-REPO_DIR = Path(__file__).resolve().parent
+REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_TEST_DIR = REPO_DIR / "test_data"
 DEFAULT_DEBUG_DIR = REPO_DIR / "debug_output"
 RECOGNIZE_SCRIPT = REPO_DIR / "mahjongsoul_advisor.py"

@@ -32,10 +32,16 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-import mahjongsoul_advisor as rm
+TEST_DIR = Path(__file__).resolve().parent
+REPO_DIR = TEST_DIR.parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+if str(TEST_DIR) not in sys.path:
+    sys.path.insert(0, str(TEST_DIR))
+
+import mahjongsoul_advisor as rm  # noqa: E402
 
 
-REPO_DIR = Path(__file__).resolve().parent
 TEST_DATA_DIR = REPO_DIR / "test_data"
 DEBUG_OUTPUT_DIR = REPO_DIR / "debug_output"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}

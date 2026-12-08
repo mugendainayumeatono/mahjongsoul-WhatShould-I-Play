@@ -23,7 +23,8 @@ from unittest import mock
 from urllib.parse import parse_qs, urlparse
 import zipfile
 
-VISION_DIR = Path(__file__).resolve().parent
+TEST_DIR = Path(__file__).resolve().parent
+VISION_DIR = TEST_DIR.parent
 REPO_ROOT = VISION_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -629,7 +630,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 names = set(zf.namelist())
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
-            self.assertIn("vision_training/test_cnn_pipeline.py", names)
+            self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
             self.assertIn("mahjongsoul_advisor.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
@@ -1337,7 +1338,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
         with self.assertRaises(ValueError):
             start_training.normalize_rclone_remote("bad/remote")
 
-        template = Path(__file__).resolve().parent / "colab_train_cnn.ipynb"
+        template = VISION_DIR / "colab_train_cnn.ipynb"
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             default_nb = tmp / "default.ipynb"
@@ -2207,7 +2208,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             ws.close()
 
     def test_tpu_notebook_patching_remote_script_and_end_to_end_rest(self) -> None:
-        template = Path(__file__).resolve().parent / "colab_train_cnn.ipynb"
+        template = VISION_DIR / "colab_train_cnn.ipynb"
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             tpu_nb = tmp / "tpu.ipynb"

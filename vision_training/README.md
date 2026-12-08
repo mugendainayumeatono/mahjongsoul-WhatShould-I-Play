@@ -10,7 +10,10 @@
 vision_training/
 ├── README.md                     # 本说明文档
 ├── deduplicate_dataset.py        # 训练切片视觉相似度去重与清洗工具
-├── test_deduplicate_dataset.py   # deduplicate_dataset.py 单元与 CLI 测试套件
+├── test/                         # vision_training 单元与流水线测试目录
+│   ├── test_cnn_pipeline.py      # CNN 训练与 ONNX 推理流水线测试套件
+│   ├── test_deduplicate_dataset.py # deduplicate_dataset.py 单元与 CLI 测试套件
+│   └── test_start_training.py    # start_training.py 离线单测套件
 └── data_set/                     # 训练数据集根目录（通过 .gitkeep 保留目录结构）
     └── <mpsz_code>/              # 按标准日麻 MPSZ 单牌标签分目录存放
         └── *.png                 # 透视校正后的正立 BGR 单牌切片
@@ -190,7 +193,7 @@ vision_training/
 
 ### 2. 一键打包与 Colab REST API 自动化训练 (`start_training.py`)
 
-`vision_training/start_training.py` 默认通过 **Google Colaboratory REST API**（`https://colaboratory.googleapis.com/v1beta`）与运行时代理（Jupyter Contents / WebSocket Channels）实现全自动端到端云端训练：自动申请 Colab GPU 运行时、上传训练压缩包、流式执行训练（默认直接训练；传入 `--run-remote-tests` 时则仅在远端执行 `test_cnn_pipeline.py` 单元测试后直接退出，不开始训练）、下载并安全解压 `vision_training/outputs/`，并在结束或异常时自动销毁运行时（无需本地安装额外第三方依赖，亦无需打开浏览器）。
+`vision_training/start_training.py` 默认通过 **Google Colaboratory REST API**（`https://colaboratory.googleapis.com/v1beta`）与运行时代理（Jupyter Contents / WebSocket Channels）实现全自动端到端云端训练：自动申请 Colab GPU 运行时、上传训练压缩包、流式执行训练（默认直接训练；传入 `--run-remote-tests` 时则仅在远端执行 `vision_training/test/test_cnn_pipeline.py` 单元测试后直接退出，不开始训练）、下载并安全解压 `vision_training/outputs/`，并在结束或异常时自动销毁运行时（无需本地安装额外第三方依赖，亦无需打开浏览器）。
 
 #### 2.1 首次认证准备（`colaboratory` OAuth2 Scope）
 
@@ -259,7 +262,7 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 - **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--epochs-detector`、`--epochs-locator`、`--locator-batch-size`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 与 `train_cnn.py` 复用 `vision_training/cnn/constants.py` 的同一套纯 Python 校验逻辑，先在本地校验配置文件完整性再透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
 
 打包及下载产物路径（代码与数据集分离打包，均已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`mahjongsoul_advisor.py`、`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
+- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`mahjongsoul_advisor.py`、`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test/test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
 - `vision_training/build/data_set.zip`：**独立数据集压缩包**，按 `<class>/<img.png>` 存放 `data_dir` 下的类别切片图像（若本地 `data_dir` 含 0 张图像，仍会生成合法的空 `data_set.zip` 并输出提示日志，确保 `--package-only` 始终产出完整的 3 个文件）。远端与 Notebook 解压器均具备 Zip-Slip 路径穿越校验，且同时兼容 `<class>/<img.png>`、`data_set/<class>/<img.png>` 与 `vision_training/data_set/<class>/<img.png>` 三种目录布局。
 - `vision_training/build/colab_train_cnn.ipynb`：按 `--config` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
 - `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json`、`training_summary.json`、`training_curves.png` 等）。
@@ -345,7 +348,7 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 2. 按顺序运行 Cell 2 – Cell 6：
    - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE`（`"all"`、`"tile"`、`"detector"`、`"locator"` 或逗号子集如 `"tile,locator"`） / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU (`torch.cuda.is_available()`) 或 TPU（自动探测/按需安装 `torch_tpu` / `torch_xla[tpu]`）、安装 `onnx`。
    - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载纯代码包 `mahjong_cnn_bundle.zip`（`/content/` → `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip` → `files.upload()`）并安全解压至 `/content/mahjong_cnn_work/`；随后按优先级加载数据集至 `vision_training/data_set/`：本地 `/content/data_set.zip` → Drive `data_set.zip`（`{DRIVE_PROJECT_DIR}/data_set.zip`、`{DRIVE_DATA_DIR}` 若为 `.zip`、`{DRIVE_DATA_DIR}.zip`、`{DRIVE_DATA_DIR}/data_set.zip`，`rclone` 模式自动使用 `rclone copyto` 高速拉取并校验 Zip-Slip 解压）→ 未打包 Drive 目录回退 → 网页端手动上传 `data_set.zip`。
-   - **Cell 4**：运行 `vision_training/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
+   - **Cell 4**：运行 `vision_training/test/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
    - **Cell 5**：实时流式执行 `vision_training/train_cnn.py` 完成训练与 ONNX 导出。
    - **Cell 6**：内联展示 `training_curves.png` 与示例截图检测图（含 `sample_annotated_detector.png`、`sample_annotated_locator.png`、`sample_annotated_hybrid.png`），打包 `mahjong_cnn_outputs.zip` 同步到 Google Drive 并触发浏览器下载。
 3. 将下载或同步得到的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json` 等，目录已加入 `.gitignore`）解压至本地 `vision_training/outputs/`。

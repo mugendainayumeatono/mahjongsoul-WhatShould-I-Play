@@ -20,9 +20,10 @@ from typing import Dict, List, Set, Tuple
 import cv2
 import numpy as np
 
-THIS_DIR = Path(__file__).resolve().parent
-if str(THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(THIS_DIR))
+TEST_DIR = Path(__file__).resolve().parent
+VISION_DIR = TEST_DIR.parent
+if str(VISION_DIR) not in sys.path:
+    sys.path.insert(0, str(VISION_DIR))
 
 import deduplicate_dataset as dd  # noqa: E402
 
@@ -79,7 +80,7 @@ def _make_checkerboard(height: int = 72, width: int = 48, block: int = 3) -> np.
 
 class TestDatasetDeduplicator(unittest.TestCase):
     def test_similarity_scale_and_properties(self) -> None:
-        self.assertEqual(dd.DEFAULT_DATASET_DIR, THIS_DIR / "data_set")
+        self.assertEqual(dd.DEFAULT_DATASET_DIR, VISION_DIR / "data_set")
         self.assertEqual(dd.DEFAULT_SIMILARITY_THRESHOLD, 960.0)
         self.assertEqual(dd.SIMILARITY_MIN, 0.0)
         self.assertEqual(dd.SIMILARITY_MAX, 1000.0)
@@ -353,7 +354,7 @@ class TestDatasetDeduplicator(unittest.TestCase):
                     self.assertFalse(p.exists())
 
         # 3) Subprocess CLI validation, cancel, delete, and -v output
-        script = str(THIS_DIR / "deduplicate_dataset.py")
+        script = str(VISION_DIR / "deduplicate_dataset.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             cn_dir, kept_set, del_set = _populate_chinese_dir(Path(tmpdir))
             all_files = kept_set | del_set
@@ -702,7 +703,7 @@ class TestDatasetDeduplicator(unittest.TestCase):
             self.assertTrue(np.array_equal(_read_bgr(c2), tile_2))
 
         # 3) Subprocess CLI tests: cancel, confirm with -v showing '->', and invalid/unsupported file exit 1
-        script = str(THIS_DIR / "deduplicate_dataset.py")
+        script = str(VISION_DIR / "deduplicate_dataset.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             folder = Path(tmpdir) / "旋转目录"
             p1 = _write_png(folder / "牌_01.png", tile_1)

@@ -251,13 +251,18 @@ def build_training_bundle(
         code_files.append((py_file, arcname))
         seen_arcnames.add(arcname)
 
-    for rel_name in ("train_cnn.py", "infer_screenshot.py", "test_cnn_pipeline.py"):
-        src_path = vision_dir / rel_name
+    for rel_name in ("train_cnn.py", "infer_screenshot.py", "test/test_cnn_pipeline.py"):
+        src_path = vision_dir / Path(rel_name)
         if not src_path.is_file():
             raise FileNotFoundError(f"Missing required training pipeline file: {src_path}")
         arcname = f"vision_training/{rel_name}"
         code_files.append((src_path, arcname))
         seen_arcnames.add(arcname)
+
+    test_init = vision_dir / "test" / "__init__.py"
+    if test_init.is_file():
+        code_files.append((test_init, "vision_training/test/__init__.py"))
+        seen_arcnames.add("vision_training/test/__init__.py")
 
     advisor_src = repo_root / "mahjongsoul_advisor.py"
     if not advisor_src.is_file():
@@ -2449,13 +2454,13 @@ try:
             sys.path.insert(0, str(WORK_DIR))
 
         if RUN_REMOTE_TESTS:
-            _log("Running vision_training/test_cnn_pipeline.py...")
+            _log("Running vision_training/test/test_cnn_pipeline.py...")
             rc_test = _run_and_log(
-                [sys.executable, "-u", "-m", "unittest", "-v", "vision_training/test_cnn_pipeline.py"],
+                [sys.executable, "-u", "-m", "unittest", "-v", "vision_training/test/test_cnn_pipeline.py"],
                 log_fh,
             )
             if rc_test != 0:
-                raise RuntimeError(f"test_cnn_pipeline.py failed with exit code {{rc_test}}")
+                raise RuntimeError(f"vision_training/test/test_cnn_pipeline.py failed with exit code {{rc_test}}")
             _log("Remote tests passed; exiting without starting training.")
             _write_status(True, 0, "tests_ok")
         else:
@@ -2975,7 +2980,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--run-remote-tests",
         action="store_true",
-        help="Run test_cnn_pipeline.py inside the remote Colab runtime and exit without starting training.",
+        help="Run vision_training/test/test_cnn_pipeline.py inside the remote Colab runtime and exit without starting training.",
     )
     parser.add_argument(
         "--timeout",

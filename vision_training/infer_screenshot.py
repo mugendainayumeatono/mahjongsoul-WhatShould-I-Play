@@ -6,7 +6,7 @@ structured 2-stage table recognition (`analyze_mahjong_image(..., locator=...)`)
 and visualization helpers live in root `mahjongsoul_advisor.py`.
 
 This module re-exports those symbols for backward compatibility with
-`vision_training/train_cnn.py` and `vision_training/test_cnn_pipeline.py`, and
+`vision_training/train_cnn.py` and `vision_training/test/test_cnn_pipeline.py`, and
 provides a convenient screenshot inference CLI supporting:
 - `--mode detector`: 3-head CenterNet `BoardDetectorBackend` (+ optional 64x64 refiner)
 - `--mode hybrid`: existing CV geometry + `TileCnnBackend`
