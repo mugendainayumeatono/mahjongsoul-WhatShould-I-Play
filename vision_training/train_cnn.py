@@ -89,18 +89,21 @@ def _try_init_torch_tpu(index: Optional[int] = None):
     except ImportError:
         pass
 
-    tpu_mod = getattr(torch, "tpu", None)
-    if tpu_mod is None and not imported_torch_tpu:
-        return None
+    accel_is_tpu = False
+    accel_mod = getattr(torch, "accelerator", None)
+    if accel_mod is not None:
+        try:
+            is_avail = getattr(accel_mod, "is_available", None)
+            curr_acc = getattr(accel_mod, "current_accelerator", None)
+            if callable(is_avail) and is_avail() and callable(curr_acc):
+                acc = curr_acc()
+                if getattr(acc, "type", "") == "tpu":
+                    accel_is_tpu = True
+        except Exception:
+            pass
 
-    if tpu_mod is not None:
-        is_avail = getattr(tpu_mod, "is_available", None)
-        if callable(is_avail):
-            try:
-                if not is_avail():
-                    return None
-            except Exception:
-                return None
+    if not imported_torch_tpu and not accel_is_tpu and getattr(torch, "tpu", None) is None:
+        return None
 
     dev_str = "tpu" if index is None else f"tpu:{index}"
     try:
@@ -241,14 +244,6 @@ def _seed_everything(seed: int, device=None) -> None:
             set_rng = getattr(xm, "set_rng_state", None)
             if callable(set_rng):
                 set_rng(seed, device=device)
-        except Exception:
-            pass
-    elif device is not None and getattr(device, "type", "") == "tpu":
-        try:
-            tpu_mod = getattr(torch, "tpu", None)
-            ms_fn = getattr(tpu_mod, "manual_seed_all", None) if tpu_mod is not None else None
-            if callable(ms_fn):
-                ms_fn(seed)
         except Exception:
             pass
 

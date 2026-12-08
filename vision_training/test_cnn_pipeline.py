@@ -606,8 +606,16 @@ class TestTpuBackendResolution(unittest.TestCase):
             self.assertEqual(backend, "cuda")
 
         # 2) auto picks torch_tpu when CUDA unavailable and torch_tpu works
+        #    (must NOT call torch.tpu.is_available, which raises RuntimeError in TorchTPU)
+        def _forbid_tpu_is_available():
+            raise RuntimeError("is_available is internal to TorchTPU")
+
         fake_torch = self._make_fake_torch(cuda_available=False)
-        fake_torch.tpu = types.SimpleNamespace(is_available=lambda: True)
+        fake_torch.accelerator = types.SimpleNamespace(
+            is_available=lambda: True,
+            current_accelerator=lambda: types.SimpleNamespace(type="tpu"),
+        )
+        fake_torch.tpu = types.SimpleNamespace(is_available=_forbid_tpu_is_available)
         fake_torch_tpu = types.ModuleType("torch_tpu")
         with mock.patch.dict(sys.modules, {"torch": fake_torch, "torch_tpu": fake_torch_tpu}):
             dev, backend = train_cnn._resolve_device_with_backend("auto")

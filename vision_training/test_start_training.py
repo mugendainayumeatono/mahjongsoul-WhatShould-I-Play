@@ -2154,6 +2154,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
         self.assertIn("torch_tpu", tpu_script)
         self.assertIn("torch_xla", tpu_script)
         self.assertIn("Aborting instead of silently training on CPU", tpu_script)
+        self.assertIn("TPU_PROBE_RESULT:", tpu_script)
+        self.assertNotIn("torch.tpu.is_available", tpu_script)
         self.assertIn('"--device", "tpu"', tpu_script)
 
         ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="TPU done\n")

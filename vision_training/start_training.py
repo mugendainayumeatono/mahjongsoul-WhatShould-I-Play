@@ -2258,40 +2258,6 @@ def _detect_tpu_hardware() -> bool:
     return False
 
 
-def _probe_tpu_backend(torch_mod):
-    try:
-        import torch_tpu  # noqa: F401
-    except ImportError:
-        pass
-    _tpu_mod = getattr(torch_mod, "tpu", None)
-    if _tpu_mod is not None:
-        _is_avail = getattr(_tpu_mod, "is_available", None)
-        if (not callable(_is_avail)) or _is_avail():
-            try:
-                _dev = torch_mod.device("tpu")
-                torch_mod.zeros(1, device=_dev)
-                return "torch_tpu", str(_dev)
-            except Exception:
-                pass
-    try:
-        import torch_xla
-        _dev = torch_xla.device() if hasattr(torch_xla, "device") else None
-        if _dev is None:
-            import torch_xla.core.xla_model as _xm
-            _dev = _xm.xla_device()
-        _hw_type = ""
-        try:
-            import torch_xla.runtime as _xr
-            _hw_type = str(_xr.device_type() or "")
-        except Exception:
-            pass
-        if (not _hw_type) or ("TPU" in _hw_type.upper()):
-            return "torch_xla", str(_dev)
-    except Exception:
-        pass
-    return None, None
-
-
 try:
     if WORK_DIR.exists():
         shutil.rmtree(WORK_DIR)
@@ -2303,6 +2269,77 @@ try:
             print(msg, flush=True)
             log_fh.write(msg + "\\n")
             log_fh.flush()
+
+        def _probe_tpu_backend(_log_fn=None):
+            import textwrap
+
+            _probe_code = textwrap.dedent("""
+                import importlib
+                import os
+                import torch
+
+                os.environ.setdefault("PJRT_DEVICE", "TPU")
+                imported_torch_tpu = False
+                try:
+                    importlib.import_module("torch_tpu")
+                    imported_torch_tpu = True
+                except ImportError:
+                    pass
+
+                accel_is_tpu = False
+                accel_mod = getattr(torch, "accelerator", None)
+                if accel_mod is not None:
+                    try:
+                        is_avail = getattr(accel_mod, "is_available", None)
+                        curr_acc = getattr(accel_mod, "current_accelerator", None)
+                        if callable(is_avail) and is_avail() and callable(curr_acc):
+                            acc = curr_acc()
+                            if getattr(acc, "type", "") == "tpu":
+                                accel_is_tpu = True
+                    except Exception:
+                        pass
+
+                if imported_torch_tpu or accel_is_tpu or (getattr(torch, "tpu", None) is not None):
+                    try:
+                        dev = torch.device("tpu")
+                        torch.zeros(1, device=dev)
+                        print("TPU_PROBE_RESULT:torch_tpu:" + str(dev))
+                        raise SystemExit(0)
+                    except Exception:
+                        pass
+
+                try:
+                    import torch_xla
+                    dev = torch_xla.device() if hasattr(torch_xla, "device") else None
+                    if dev is None:
+                        import torch_xla.core.xla_model as xm
+                        dev = xm.xla_device()
+                    hw_type = ""
+                    try:
+                        import torch_xla.runtime as xr
+                        hw_type = str(xr.device_type() or "")
+                    except Exception:
+                        pass
+                    if (not hw_type) or ("TPU" in hw_type.upper()):
+                        print("TPU_PROBE_RESULT:torch_xla:" + str(dev))
+                        raise SystemExit(0)
+                except Exception:
+                    pass
+            """)
+            proc = subprocess.run(
+                [sys.executable, "-c", _probe_code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            for line in proc.stdout.splitlines():
+                if line.startswith("TPU_PROBE_RESULT:"):
+                    parts = line.split(":", 2)
+                    if len(parts) == 3 and parts[1]:
+                        return parts[1], parts[2]
+            if _log_fn is not None and proc.stderr.strip():
+                _log_fn("TPU probe stderr: " + proc.stderr.strip()[-500:])
+            return None, None
 
         _log(f"Configuration: TRAIN_CONFIG={{TRAIN_CONFIG}}, STAGE={{STAGE}}, RUNTIME_VARIANT={{RUNTIME_VARIANT}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}, RUN_REMOTE_TESTS={{RUN_REMOTE_TESTS}}")
         has_gpu = bool(shutil.which("nvidia-smi"))
@@ -2323,7 +2360,7 @@ try:
         if torch.cuda.is_available():
             _log(f"Device: {{torch.cuda.get_device_name(0)}}")
         elif is_tpu_runtime:
-            _tpu_backend, _tpu_dev = _probe_tpu_backend(torch)
+            _tpu_backend, _tpu_dev = _probe_tpu_backend(_log)
             if _tpu_backend is None:
                 _log("No PyTorch TPU backend preinstalled; attempting 'pip install -q torch_tpu'...")
                 rc_tpu = _run_and_log(
@@ -2331,7 +2368,7 @@ try:
                     log_fh,
                 )
                 if rc_tpu == 0:
-                    _tpu_backend, _tpu_dev = _probe_tpu_backend(torch)
+                    _tpu_backend, _tpu_dev = _probe_tpu_backend(_log)
             if _tpu_backend is None:
                 _log("torch_tpu unavailable; attempting 'pip install -q torch_xla[tpu]'...")
                 rc_xla = _run_and_log(
@@ -2339,7 +2376,7 @@ try:
                     log_fh,
                 )
                 if rc_xla == 0:
-                    _tpu_backend, _tpu_dev = _probe_tpu_backend(torch)
+                    _tpu_backend, _tpu_dev = _probe_tpu_backend(_log)
             if _tpu_backend is None:
                 raise RuntimeError(
                     "TPU runtime provisioned, but neither 'torch_tpu' nor 'torch_xla' could initialize a TPU device. "
