@@ -2258,6 +2258,13 @@ class TestColabRestApiLauncher(unittest.TestCase):
         self.assertIn("TPU_PROBE_RESULT:", tpu_script)
         self.assertNotIn("torch.tpu.is_available", tpu_script)
         self.assertIn('"--device", "tpu"', tpu_script)
+        self.assertIn("opencv-python-headless", tpu_script)
+        self.assertIn("matplotlib", tpu_script)
+        self.assertIn("importlib.import_module", tpu_script)
+        nb_cells = json.loads(template.read_text(encoding="utf-8")).get("cells", [])
+        cell2_src = "".join(nb_cells[1].get("source", []))
+        self.assertIn("opencv-python-headless", cell2_src)
+        self.assertIn("matplotlib", cell2_src)
 
         ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="TPU done\n")
         state = _MockColabState(ws.port)

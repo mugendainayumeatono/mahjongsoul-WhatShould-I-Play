@@ -1849,6 +1849,7 @@ def build_remote_training_script(
         norm_variant = norm_variant[len("VARIANT_") :]
     return f'''
 import configparser
+import importlib
 import json
 import os
 import re
@@ -2429,9 +2430,28 @@ try:
                 )
             _log(f"TPU backend ready: {{_tpu_backend}} (device={{_tpu_dev}})")
 
-        rc_onnx = _run_and_log([sys.executable, "-m", "pip", "install", "-q", "onnx"], log_fh)
-        if rc_onnx != 0:
-            raise RuntimeError(f"pip install onnx failed with exit code {{rc_onnx}}")
+        _required_pkgs = (
+            ("numpy", "numpy"),
+            ("cv2", "opencv-python-headless"),
+            ("matplotlib", "matplotlib"),
+            ("onnx", "onnx"),
+        )
+        _missing_pip_pkgs = []
+        for _mod_name, _pip_name in _required_pkgs:
+            try:
+                importlib.import_module(_mod_name)
+            except Exception:
+                _missing_pip_pkgs.append(_pip_name)
+        if _missing_pip_pkgs:
+            _log("Installing missing Python packages: " + ", ".join(_missing_pip_pkgs))
+            rc_deps = _run_and_log(
+                [sys.executable, "-m", "pip", "install", "-q", *_missing_pip_pkgs],
+                log_fh,
+            )
+            if rc_deps != 0:
+                raise RuntimeError(
+                    f"pip install {{' '.join(_missing_pip_pkgs)}} failed with exit code {{rc_deps}}"
+                )
 
         bundle_path = next((p for p in BUNDLE_CANDIDATES if p.is_file()), None)
         if bundle_path is None:
