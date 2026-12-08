@@ -247,6 +247,10 @@ class _MockColabState:
         self.op_polls = 0
         self.use_files_endpoint = True
         self.require_token_refresh_once = False
+        self.force_401_for_tokens: set[str] = set()
+        self.create_runtime_responses: list[tuple[int, dict]] = []
+        self.op_outcomes: list[dict] = []
+        self.op_counter = 0
         self.specs_payload = [
             {
                 "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
@@ -301,6 +305,12 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
             qs = parse_qs(parsed.query)
             hdrs = {k.lower(): v for k, v in self.headers.items()}
             state.calls.append(("GET", parsed.path, hdrs))
+
+            if parsed.path.startswith("/v1"):
+                auth_hdr = hdrs.get("authorization", "")
+                if auth_hdr.startswith("Bearer ") and auth_hdr[7:] in state.force_401_for_tokens:
+                    self._send_json(401, {"error": {"code": 401, "message": "invalid credentials"}})
+                    return
 
             if parsed.path == "/v1beta/subscription":
                 self._send_json(200, {"name": "subscription", "subscriptionTier": "SUBSCRIPTION_TIER_PRO"})
@@ -396,6 +406,32 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 )
                 return
 
+            if parsed.path.startswith("/v1/operations/op-custom-") and parsed.path.endswith(":wait"):
+                op_name = parsed.path[len("/v1/") : -len(":wait")]
+                outcome = state.op_outcomes.pop(0) if state.op_outcomes else {}
+                if "error" in outcome:
+                    self._send_json(200, {"name": op_name, "done": True, "error": outcome["error"]})
+                else:
+                    state.created_runtimes.append("runtimes/rt-created")
+                    self._send_json(
+                        200,
+                        {
+                            "name": op_name,
+                            "done": True,
+                            "response": {
+                                "name": "runtimes/rt-created",
+                                "connectionInfo": {
+                                    "url": f"http://127.0.0.1:{self.server.server_port}",
+                                    "token": state.proxy_token,
+                                    "expireTime": (
+                                        datetime.now(timezone.utc) + timedelta(hours=1)
+                                    ).isoformat().replace("+00:00", "Z"),
+                                },
+                            },
+                        },
+                    )
+                return
+
             # Jupyter proxy endpoints require X-Colab-Runtime-Proxy-Token
             if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
                 self._send_json(401, {"error": {"message": "proxy token expired"}})
@@ -454,10 +490,26 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 self._send_json(200, {"access_token": "refreshed-oauth-tok", "expires_in": 3600})
                 return
 
+            if parsed.path.startswith("/v1"):
+                auth_hdr = hdrs.get("authorization", "")
+                if auth_hdr.startswith("Bearer ") and auth_hdr[7:] in state.force_401_for_tokens:
+                    self._send_json(401, {"error": {"code": 401, "message": "invalid credentials"}})
+                    return
+
             if parsed.path == "/v1beta/runtimes":
-                state.created_runtimes.append("runtimes/rt-created")
                 if body:
                     state.created_runtime_bodies.append(json.loads(body.decode("utf-8")))
+                if state.create_runtime_responses:
+                    code, resp_obj = state.create_runtime_responses.pop(0)
+                    if code == 200 and "response" in resp_obj:
+                        state.created_runtimes.append("runtimes/rt-created")
+                    self._send_json(code, resp_obj)
+                    return
+                if state.op_outcomes:
+                    state.op_counter += 1
+                    self._send_json(200, {"name": f"operations/op-custom-{state.op_counter}", "done": False})
+                    return
+                state.created_runtimes.append("runtimes/rt-created")
                 self._send_json(200, {"name": "operations/op-123", "done": False})
                 return
 
@@ -2210,6 +2262,330 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 )
                 self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
                 self.assertIn("runtimes/rt-created", state.deleted_runtimes)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_wait_cli_defaults_validation_and_error_classification(self) -> None:
+        default_args = start_training.parse_args([])
+        self.assertEqual(default_args.wait_interval, 30.0)
+        self.assertEqual(default_args.wait_retries, 50)
+
+        custom_args = start_training.parse_args(["--wait-interval", "12.5", "--wait-retries", "0"])
+        self.assertEqual(custom_args.wait_interval, 12.5)
+        self.assertEqual(custom_args.wait_retries, 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            for bad_flag in (["--wait-retries", "-1"], ["--wait-interval", "-5"], ["--wait-interval", "nan"]):
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf):
+                    rc = start_training.main(
+                        [
+                            "--config",
+                            "vision_training/configs/smoke.json",
+                            "--build-dir",
+                            str(tmp / "unused_build"),
+                            *bad_flag,
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("ERROR:", err_buf.getvalue())
+                self.assertFalse((tmp / "unused_build").exists())
+
+        with self.assertRaises(ValueError):
+            start_training.provision_runtime_with_wait(
+                mock.Mock(), {"accelerator": "V6E1"}, wait_retries=-1
+            )
+        with self.assertRaises(ValueError):
+            start_training.provision_runtime_with_wait(
+                mock.Mock(), {"accelerator": "V6E1"}, wait_interval=float("inf")
+            )
+
+        retryable_cases = (
+            start_training.ColabApiError("Operation 'op' failed: context deadline exceeded", status_code=4),
+            start_training.ColabApiError("CreateAssignment: generic::resource_exhausted", status_code=8),
+            start_training.ColabApiError("HTTP 429", status_code=429, detail="no backend available"),
+            start_training.ColabApiError("HTTP 503", status_code=503, detail="service unavailable"),
+            start_training.ColabApiError("HTTP 504", status_code=504, detail="gateway timeout"),
+            start_training.ColabApiError("HTTP 408", status_code=408, detail="request timeout"),
+            start_training.ColabApiError("HTTP 400", status_code=400, detail="No instance available for V6E1"),
+            start_training.ColabApiError("Timed out waiting for operation 'op' after 300s."),
+            start_training.ColabApiError("Timed out calling Colab REST API POST /v1beta/runtimes: timed out"),
+        )
+        for exc in retryable_cases:
+            self.assertTrue(
+                start_training.is_retryable_provisioning_error(exc),
+                msg=f"Expected retryable: {exc!r} status={exc.status_code} detail={exc.detail!r}",
+            )
+
+        non_retryable_cases = (
+            start_training.ColabApiError("HTTP 401", status_code=401, detail="unauthenticated"),
+            start_training.ColabApiError("HTTP 403", status_code=403, detail="service unavailable"),
+            start_training.ColabApiError("HTTP 404", status_code=404, detail="not found"),
+            start_training.ColabApiError("HTTP 409", status_code=409, detail="already exists"),
+            start_training.ColabApiError("HTTP 400", status_code=400, detail="Invalid runtimeSpec.accelerator"),
+            start_training.ColabApiError("Permission denied", status_code=7, detail="unavailable"),
+            start_training.ColabApiError("Unauthenticated", status_code=16),
+            start_training.ColabApiError("Invalid argument", status_code=3),
+        )
+        for exc in non_retryable_cases:
+            self.assertFalse(
+                start_training.is_retryable_provisioning_error(exc),
+                msg=f"Expected non-retryable: {exc!r} status={exc.status_code} detail={exc.detail!r}",
+            )
+
+    def test_provision_wait_retries_then_succeeds_end_to_end(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Retry training ok\n")
+        state = _MockColabState(ws.port)
+        state.specs_payload.append(
+            {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"}, "eligible": True}
+        )
+        state.create_runtime_responses = [
+            (429, {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}}),
+        ]
+        state.op_outcomes = [
+            {"error": {"code": 4, "message": "context deadline exceeded"}},
+            {"ok": True},
+        ]
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                build_dir = tmp / "build"
+                out_dir = tmp / "outputs"
+
+                sleep_calls: list[float] = []
+                out_buf = io.StringIO()
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ), mock.patch(
+                    "vision_training.start_training.time.sleep",
+                    side_effect=lambda secs: sleep_calls.append(secs),
+                ), mock.patch.object(sys, "stdout", out_buf):
+                    rc = start_training.main(
+                        [
+                            "--config",
+                            "vision_training/configs/smoke.json",
+                            "--stage",
+                            "detector",
+                            "--accelerator",
+                            "V6E1",
+                            "--wait-interval",
+                            "30",
+                            "--wait-retries",
+                            "5",
+                            "--data-dir",
+                            str(data_dir),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(sleep_calls, [30.0, 30.0])
+                post_runtimes = [c for c in state.calls if c[0] == "POST" and c[1] == "/v1beta/runtimes"]
+                self.assertEqual(len(post_runtimes), 3)
+                stdout_text = out_buf.getvalue()
+                self.assertIn("[Wait 1/5]", stdout_text)
+                self.assertIn("[Retry 1/5]", stdout_text)
+                self.assertIn("[Wait 2/5]", stdout_text)
+                self.assertIn("[Retry 2/5]", stdout_text)
+                self.assertIn("Retry training ok", stdout_text)
+                self.assertTrue((out_dir / "tile_cnn.onnx").is_file())
+                self.assertIn("runtimes/rt-created", state.deleted_runtimes)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_provision_wait_exhausted_and_non_retryable_exit_behavior(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        state.specs_payload.append(
+            {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"}, "eligible": True}
+        )
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                build_dir = tmp / "build"
+                out_dir = tmp / "outputs"
+
+                # 1) Exhausted retries (--wait-retries 3) sleeps 3 times, tries 4 times, exits 1 with same error format
+                state.op_outcomes = [{"error": {"code": 4, "message": "context deadline exceeded"}} for _ in range(4)]
+                sleep_calls_retry: list[float] = []
+                err_retry = io.StringIO()
+                with mock.patch(
+                    "vision_training.start_training.time.sleep",
+                    side_effect=lambda secs: sleep_calls_retry.append(secs),
+                ), mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", err_retry):
+                    rc_retry = start_training.main(
+                        [
+                            "--config",
+                            "vision_training/configs/smoke.json",
+                            "--stage",
+                            "detector",
+                            "--accelerator",
+                            "V6E1",
+                            "--wait-interval",
+                            "30",
+                            "--wait-retries",
+                            "3",
+                            "--data-dir",
+                            str(data_dir),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+                self.assertEqual(rc_retry, 1)
+                self.assertEqual(sleep_calls_retry, [30.0, 30.0, 30.0])
+                post_calls_retry = [c for c in state.calls if c[0] == "POST" and c[1] == "/v1beta/runtimes"]
+                self.assertEqual(len(post_calls_retry), 4)
+                self.assertIn("failed: context deadline exceeded", err_retry.getvalue())
+
+                # 2) Single attempt (--wait-retries 0) matches exit code and error format
+                state.calls.clear()
+                state.op_outcomes = [{"error": {"code": 4, "message": "context deadline exceeded"}}]
+                sleep_calls_once: list[float] = []
+                err_once = io.StringIO()
+                with mock.patch(
+                    "vision_training.start_training.time.sleep",
+                    side_effect=lambda secs: sleep_calls_once.append(secs),
+                ), mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", err_once):
+                    rc_once = start_training.main(
+                        [
+                            "--config",
+                            "vision_training/configs/smoke.json",
+                            "--stage",
+                            "detector",
+                            "--accelerator",
+                            "V6E1",
+                            "--wait-interval",
+                            "30",
+                            "--wait-retries",
+                            "0",
+                            "--data-dir",
+                            str(data_dir),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+                self.assertEqual(rc_once, 1)
+                self.assertEqual(sleep_calls_once, [])
+                post_calls_once = [c for c in state.calls if c[0] == "POST" and c[1] == "/v1beta/runtimes"]
+                self.assertEqual(len(post_calls_once), 1)
+                self.assertIn("failed: context deadline exceeded", err_once.getvalue())
+
+                # 3) Non-retryable HTTP 403 fails fast without waiting even with --wait-retries 50
+                state.calls.clear()
+                state.op_outcomes.clear()
+                state.create_runtime_responses = [
+                    (403, {"error": {"code": 403, "message": "Permission denied for resource"}}),
+                ]
+                sleep_calls_403: list[float] = []
+                err_403 = io.StringIO()
+                with mock.patch(
+                    "vision_training.start_training.time.sleep",
+                    side_effect=lambda secs: sleep_calls_403.append(secs),
+                ), mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", err_403):
+                    rc_403 = start_training.main(
+                        [
+                            "--config",
+                            "vision_training/configs/smoke.json",
+                            "--stage",
+                            "detector",
+                            "--accelerator",
+                            "V6E1",
+                            "--wait-retries",
+                            "50",
+                            "--data-dir",
+                            str(data_dir),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+                self.assertEqual(rc_403, 1)
+                self.assertEqual(sleep_calls_403, [])
+                post_calls_403 = [c for c in state.calls if c[0] == "POST" and c[1] == "/v1beta/runtimes"]
+                self.assertEqual(len(post_calls_403), 1)
+                self.assertIn("HTTP 403", err_403.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_rest_client_refreshes_oauth_token_on_401_and_guards_repeat(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        state.force_401_for_tokens.add("stale-oauth-tok")
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            refresh_calls = 0
+
+            def refresh_fn() -> str:
+                nonlocal refresh_calls
+                refresh_calls += 1
+                return "fresh-oauth-tok"
+
+            client = start_training.ColabRestClient(
+                access_token="stale-oauth-tok",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+                token_refresher=refresh_fn,
+            )
+            sub = client.get_subscription()
+            self.assertEqual(sub["subscriptionTier"], "SUBSCRIPTION_TIER_PRO")
+            self.assertEqual(refresh_calls, 1)
+            self.assertEqual(client.access_token, "fresh-oauth-tok")
+
+            # Returning the same stale token must not loop and must raise HTTP 401
+            same_client = start_training.ColabRestClient(
+                access_token="stale-oauth-tok",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+                token_refresher=lambda: "stale-oauth-tok",
+            )
+            with self.assertRaises(start_training.ColabApiError) as ctx:
+                same_client.get_subscription()
+            self.assertEqual(ctx.exception.status_code, 401)
         finally:
             srv.shutdown()
             srv.server_close()

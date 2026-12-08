@@ -217,6 +217,9 @@ python vision_training/start_training.py --config vision_training/configs/full.j
 python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V6E1 --drive-mount-method rclone
 python vision_training/start_training.py --config vision_training/configs/full.json --accelerator AUTO --drive-mount-method rclone
 
+# 3.1 加速卡不可用或分配超时时自动等待重试（默认每 30 秒重试 1 次、最多重试 50 次；--wait-retries 0 可关闭重试）
+python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V6E1 --drive-mount-method rclone --wait-interval 30 --wait-retries 50
+
 # 4. 仅训练单牌分类器或全盘检测器，或仅在远端执行单测后退出（不开始真正训练）
 python vision_training/start_training.py --config vision_training/configs/full.json --stage tile
 python vision_training/start_training.py --config vision_training/configs/full.json --stage detector

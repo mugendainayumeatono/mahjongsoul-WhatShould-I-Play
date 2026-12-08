@@ -122,7 +122,7 @@ description: >-
      2>&1 | tee <scratch_dir>/colab_train.log
    ```
 2. 后台执行时按配置合理设置 `NotificationTimeoutSeconds`（如 `smoke.json` 设 `180`、`full.json` 设 `600`），**禁止轮询**，等待系统唤醒。
-3. **资源缺货处理**：若报 `CreateAssignment: generic::resource_exhausted`，先核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
+3. **资源缺货/分配超时处理**：`start_training.py` 内置加速卡等待重试（默认 `--wait-interval 30` 秒、`--wait-retries 50` 次；传 `--wait-retries 0` 可关闭）。若耗尽重试后仍报 `CreateAssignment: generic::resource_exhausted` 或 `context deadline exceeded`，先核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
 
 ---
 

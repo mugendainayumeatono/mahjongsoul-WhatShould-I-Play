@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -21,7 +22,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, getproxies, proxy_bypass, urlopen
@@ -39,10 +40,46 @@ TOKEN_REFRESH_MARGIN_SECONDS = 300
 DEFAULT_RCLONE_REMOTE = "gdrive"
 DEFAULT_DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"
 DEFAULT_DRIVE_PROJECT_DIR = "/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"
+DEFAULT_ACCELERATOR_WAIT_INTERVAL = 30.0
+DEFAULT_ACCELERATOR_WAIT_RETRIES = 50
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 _AUTO_ACCELERATOR_PRIORITY = ("L4", "T4", "G4", "A100", "H100", "V5E1", "V6E1")
 _KNOWN_TPU_ACCELERATORS = ("V5E1", "V6E1")
+
+# Google RPC codes (3=INVALID_ARGUMENT, 5=NOT_FOUND, 6=ALREADY_EXISTS, 7=PERMISSION_DENIED,
+# 12=UNIMPLEMENTED, 16=UNAUTHENTICATED) and HTTP auth/request errors should fail fast.
+_NON_RETRYABLE_PROVISION_STATUS_CODES = frozenset({3, 5, 6, 7, 12, 16, 401, 403, 404, 405, 409})
+# Google RPC codes (4=DEADLINE_EXCEEDED, 8=RESOURCE_EXHAUSTED, 14=UNAVAILABLE) and HTTP transient/capacity codes.
+_RETRYABLE_PROVISION_STATUS_CODES = frozenset({4, 8, 14, 408, 429, 503, 504})
+_RETRYABLE_PROVISION_MESSAGE_KEYWORDS = (
+    "deadline exceeded",
+    "timed out",
+    "timeout",
+    "resource_exhausted",
+    "resource exhausted",
+    "unavailable",
+    "no available",
+    "not available",
+    "no instance",
+    "no instances",
+    "no backend",
+    "no backends",
+    "cannot assign",
+    "unable to assign",
+    "could not assign",
+    "assignment failed",
+    "no assignment",
+    "insufficient capacity",
+    "out of capacity",
+    "capacity exhausted",
+    "at capacity",
+    "out of stock",
+    "no gpu",
+    "no tpu",
+    "no accelerator",
+    "overloaded",
+)
 
 
 class ColabApiError(RuntimeError):
@@ -61,6 +98,16 @@ class ColabApiError(RuntimeError):
 
 class _WebSocketDisconnectedError(ColabApiError):
     """Raised when the kernel WebSocket drops before execution finishes."""
+
+
+def is_retryable_provisioning_error(exc: ColabApiError) -> bool:
+    """Return True if a Colab provisioning error indicates no available instance or timeout."""
+    if exc.status_code in _NON_RETRYABLE_PROVISION_STATUS_CODES:
+        return False
+    if exc.status_code in _RETRYABLE_PROVISION_STATUS_CODES:
+        return True
+    combined = f"{exc} {exc.detail or ''}".lower()
+    return any(keyword in combined for keyword in _RETRYABLE_PROVISION_MESSAGE_KEYWORDS)
 
 
 def get_repo_root() -> Path:
@@ -888,11 +935,13 @@ class ColabRestClient:
         base_url: str = COLAB_API_BASE,
         quota_project: Optional[str] = None,
         timeout: float = 60.0,
+        token_refresher: Optional[Callable[[], str]] = None,
     ) -> None:
         self.access_token = access_token.strip()
         self.base_url = base_url.rstrip("/")
         self.quota_project = quota_project.strip() if quota_project and quota_project.strip() else None
         self.timeout = float(timeout)
+        self._token_refresher = token_refresher
 
     def _request_json(
         self,
@@ -901,45 +950,60 @@ class ColabRestClient:
         body: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        url = f"{self.base_url}/{path.lstrip('/')}"
-        if params:
-            filtered = [(k, str(v)) for k, v in params.items() if v is not None and v != ""]
-            if filtered:
-                url = f"{url}?{urlencode(filtered)}"
+        for attempt in range(2):
+            url = f"{self.base_url}/{path.lstrip('/')}"
+            if params:
+                filtered = [(k, str(v)) for k, v in params.items() if v is not None and v != ""]
+                if filtered:
+                    url = f"{url}?{urlencode(filtered)}"
 
-        headers: Dict[str, str] = {
-            "Authorization": f"Bearer {self.access_token}",
-            "Accept": "application/json",
-            "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
-        }
-        if self.quota_project:
-            headers["X-Goog-User-Project"] = self.quota_project
+            headers: Dict[str, str] = {
+                "Authorization": f"Bearer {self.access_token}",
+                "Accept": "application/json",
+                "X-Colab-Client-Agent": COLAB_CLIENT_AGENT,
+            }
+            if self.quota_project:
+                headers["X-Goog-User-Project"] = self.quota_project
 
-        data_bytes: Optional[bytes] = None
-        if body is not None:
-            data_bytes = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
+            data_bytes: Optional[bytes] = None
+            if body is not None:
+                data_bytes = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json; charset=utf-8"
 
-        req = Request(url, data=data_bytes, method=method.upper(), headers=headers)
-        try:
-            with urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace").strip()
-                return json.loads(raw) if raw else {}
-        except HTTPError as exc:
-            status, detail = _parse_http_error(exc)
-            hint = ""
-            if status in (401, 403):
-                hint = (
-                    " (verify colaboratory.googleapis.com is enabled and your token includes "
-                    f"'{COLAB_OAUTH_SCOPE}')"
-                )
-            raise ColabApiError(
-                f"Colab REST API {method.upper()} {path} failed (HTTP {status}): {detail}{hint}",
-                status_code=status,
-                detail=detail,
-            ) from exc
-        except URLError as exc:
-            raise ColabApiError(f"Network error calling Colab REST API {method.upper()} {path}: {exc}") from exc
+            req = Request(url, data=data_bytes, method=method.upper(), headers=headers)
+            try:
+                with urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace").strip()
+                    return json.loads(raw) if raw else {}
+            except HTTPError as exc:
+                status, detail = _parse_http_error(exc)
+                if attempt == 0 and status == 401 and self._token_refresher is not None:
+                    try:
+                        new_token = self._token_refresher().strip()
+                    except Exception:
+                        new_token = ""
+                    if new_token and new_token != self.access_token:
+                        self.access_token = new_token
+                        continue
+                hint = ""
+                if status in (401, 403):
+                    hint = (
+                        " (verify colaboratory.googleapis.com is enabled and your token includes "
+                        f"'{COLAB_OAUTH_SCOPE}')"
+                    )
+                raise ColabApiError(
+                    f"Colab REST API {method.upper()} {path} failed (HTTP {status}): {detail}{hint}",
+                    status_code=status,
+                    detail=detail,
+                ) from exc
+            except TimeoutError as exc:
+                raise ColabApiError(
+                    f"Timed out calling Colab REST API {method.upper()} {path}: {exc}",
+                    detail=str(exc),
+                ) from exc
+            except URLError as exc:
+                raise ColabApiError(f"Network error calling Colab REST API {method.upper()} {path}: {exc}") from exc
+        raise ColabApiError(f"Colab REST API {method.upper()} {path} failed after token refresh.")
 
     def get_subscription(self) -> Dict[str, Any]:
         """GET /v1beta/subscription."""
@@ -1082,9 +1146,11 @@ class ColabRestClient:
                     err = op["error"]
                     msg = err.get("message") if isinstance(err, dict) else str(err)
                     code = err.get("code") if isinstance(err, dict) else None
+                    detail = json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err)
                     raise ColabApiError(
                         f"Operation '{op_path}' failed: {msg}",
                         status_code=code if isinstance(code, int) else None,
+                        detail=detail,
                     )
                 resp = op.get("response")
                 return resp if isinstance(resp, dict) else op
@@ -1114,7 +1180,15 @@ class ColabRestClient:
         if "done" in payload or str(payload.get("name", "")).startswith("operations/"):
             if payload.get("done"):
                 if "error" in payload and payload["error"]:
-                    raise ColabApiError(f"Runtime creation failed: {payload['error']}")
+                    err = payload["error"]
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    code = err.get("code") if isinstance(err, dict) else None
+                    detail = json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err)
+                    raise ColabApiError(
+                        f"Runtime creation failed: {msg}",
+                        status_code=code if isinstance(code, int) else None,
+                        detail=detail,
+                    )
                 runtime = payload.get("response") or {}
             else:
                 runtime = self.wait_operation(str(payload["name"]), timeout=wait_timeout)
@@ -2546,11 +2620,68 @@ def _create_rest_client(
         quota_project=quota_project,
         token_file=token_file,
     )
+    refresher: Optional[Callable[[], str]] = None
+    if not (access_token and access_token.strip()):
+        refresher = lambda: resolve_colab_access_token(access_token=None, token_file=token_file)
     return ColabRestClient(
         access_token=token,
         base_url=api_base_url,
         quota_project=resolved_quota_project,
+        token_refresher=refresher,
     )
+
+
+def provision_runtime_with_wait(
+    rest_client: ColabRestClient,
+    spec_key: Dict[str, str],
+    *,
+    runtime_id: Optional[str] = None,
+    wait_timeout: float = 300.0,
+    wait_interval: float = DEFAULT_ACCELERATOR_WAIT_INTERVAL,
+    wait_retries: int = DEFAULT_ACCELERATOR_WAIT_RETRIES,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Dict[str, Any]:
+    """Provision a Colab runtime, waiting and retrying if the requested accelerator is unavailable or times out."""
+    if isinstance(wait_retries, bool) or not isinstance(wait_retries, int) or wait_retries < 0:
+        raise ValueError(f"wait_retries must be a non-negative integer, got: {wait_retries!r}")
+    if isinstance(wait_interval, bool) or not math.isfinite(wait_interval) or wait_interval < 0:
+        raise ValueError(f"wait_interval must be a finite non-negative number, got: {wait_interval!r}")
+
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    variant = spec_key.get("variant")
+    accel = spec_key.get("accelerator")
+    shape = spec_key.get("shape")
+    interval_display = f"{wait_interval:g}"
+
+    for retry_idx in range(wait_retries + 1):
+        if retry_idx == 0:
+            print(
+                f"Provisioning Colab runtime ({variant} / {accel} / {shape})...",
+                flush=True,
+            )
+        else:
+            print(
+                f"[Retry {retry_idx}/{wait_retries}] Provisioning Colab runtime ({variant} / {accel} / {shape})...",
+                flush=True,
+            )
+        try:
+            return rest_client.create_runtime(
+                spec_key,
+                runtime_id=runtime_id,
+                wait_timeout=wait_timeout,
+            )
+        except ColabApiError as exc:
+            if not is_retryable_provisioning_error(exc) or retry_idx >= wait_retries:
+                raise
+            print(
+                f"[Wait {retry_idx + 1}/{wait_retries}] Accelerator {accel} unavailable or timed out "
+                f"({exc}). Waiting {interval_display}s before retrying...",
+                flush=True,
+            )
+            if wait_interval > 0:
+                sleep(wait_interval)
+
+    raise AssertionError("Unreachable: provision_runtime_with_wait loop exited without return or raise")
 
 
 def run_colab_rest_training(
@@ -2572,6 +2703,8 @@ def run_colab_rest_training(
     keep_runtime: bool = False,
     run_remote_tests: bool = False,
     timeout: float = 7200.0,
+    wait_interval: float = DEFAULT_ACCELERATOR_WAIT_INTERVAL,
+    wait_retries: int = DEFAULT_ACCELERATOR_WAIT_RETRIES,
     drive_mount_method: str = "none",
     rclone_remote: str = DEFAULT_RCLONE_REMOTE,
     rclone_config: Optional[Path] = None,
@@ -2626,11 +2759,13 @@ def run_colab_rest_training(
             effective_variant = rt_var[len("VARIANT_") :]
         elif rt_var:
             effective_variant = rt_var
-        print(
-            f"Provisioning Colab runtime ({spec_key.get('variant')} / "
-            f"{spec_key.get('accelerator')} / {spec_key.get('shape')})..."
+        runtime = provision_runtime_with_wait(
+            rest_client,
+            spec_key,
+            runtime_id=runtime_id,
+            wait_interval=wait_interval,
+            wait_retries=wait_retries,
         )
-        runtime = rest_client.create_runtime(spec_key, runtime_id=runtime_id)
         created_by_us = True
 
     active_runtime_name = str(runtime.get("name") or "")
@@ -2873,6 +3008,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Remote execution timeout in seconds (default: 7200).",
     )
     parser.add_argument(
+        "--wait-interval",
+        type=float,
+        default=DEFAULT_ACCELERATOR_WAIT_INTERVAL,
+        help=(
+            "Seconds to wait before retrying accelerator allocation when Colab reports no "
+            f"available instance or timeout (default: {int(DEFAULT_ACCELERATOR_WAIT_INTERVAL)})."
+        ),
+    )
+    parser.add_argument(
+        "--wait-retries",
+        type=int,
+        default=DEFAULT_ACCELERATOR_WAIT_RETRIES,
+        help=(
+            "Maximum retries waiting for Colab accelerator allocation "
+            f"(0 disables retries; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES})."
+        ),
+    )
+    parser.add_argument(
         "--drive-mount-method",
         choices=("none", "drive_mount", "rclone"),
         default=None,
@@ -2911,6 +3064,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     """Entry point for packaging and launching Mahjong Soul CNN training."""
     args = parse_args(argv)
+    if args.wait_retries < 0:
+        print(
+            f"ERROR: --wait-retries must be >= 0, got: {args.wait_retries}",
+            file=sys.stderr,
+        )
+        return 1
+    if not math.isfinite(args.wait_interval) or args.wait_interval < 0:
+        print(
+            f"ERROR: --wait-interval must be a finite number >= 0, got: {args.wait_interval}",
+            file=sys.stderr,
+        )
+        return 1
     token_file = Path(args.token_file).expanduser() if args.token_file else None
 
     if args.list_specs:
@@ -3055,6 +3220,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 keep_runtime=args.keep_runtime,
                 run_remote_tests=args.run_remote_tests,
                 timeout=args.timeout,
+                wait_interval=args.wait_interval,
+                wait_retries=args.wait_retries,
                 drive_mount_method=effective_mount_method,
                 rclone_remote=args.rclone_remote,
                 rclone_config=rclone_config,
