@@ -10,7 +10,12 @@ from __future__ import annotations
 import contextlib
 from typing import Dict, Tuple
 
-from .constants import CLASSIFIER_CLASSES, TILE_CLASSES
+from .constants import (
+    CLASSIFIER_CLASSES,
+    LOCATOR_BASE_CHANNELS,
+    LOCATOR_FPN_CHANNELS,
+    TILE_CLASSES,
+)
 
 
 def _make_divisible(val: float, divisor: int = 8) -> int:
@@ -252,6 +257,138 @@ def create_detector_cnn(
     return _MahjongDetectorCNN()
 
 
+def create_locator_cnn(
+    base_channels: int = LOCATOR_BASE_CHANNELS,
+    fpn_channels: int = LOCATOR_FPN_CHANNELS,
+):
+    """Build a from-scratch 640x640 CenterNet-FPN class-agnostic tile locator (`nn.Module`).
+
+    Predicts only tile center heatmap (`hm_logits`, 1 ch) and box regression (`box_pred`, 4 ch)
+    at stride=4 (160x160), with no tile-face classification head.
+    """
+    import torch
+    import torch.nn as nn
+
+    class _ResBlock(nn.Module):
+        def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv2d(
+                in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False
+            )
+            self.bn1 = nn.BatchNorm2d(out_ch)
+            self.relu = nn.ReLU(inplace=True)
+            self.conv2 = nn.Conv2d(
+                out_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False
+            )
+            self.bn2 = nn.BatchNorm2d(out_ch)
+            if stride != 1 or in_ch != out_ch:
+                self.shortcut: nn.Module = nn.Sequential(
+                    nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
+                    nn.BatchNorm2d(out_ch),
+                )
+            else:
+                self.shortcut = nn.Identity()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            identity = self.shortcut(x)
+            out = self.relu(self.bn1(self.conv1(x)))
+            out = self.bn2(self.conv2(out))
+            return self.relu(out + identity)
+
+    class _MahjongLocatorCNN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            bc = int(base_channels)
+            c2_ch = bc * 2  # 64 when bc=32
+            c3_ch = bc * 4  # 128
+            c4_ch = bc * 6  # 192
+            c5_ch = bc * 8  # 256
+            fpn_ch = int(fpn_channels)  # 96 by default
+
+            # 640 -> 320
+            self.stem = nn.Sequential(
+                nn.Conv2d(3, bc, kernel_size=3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(bc),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(bc, bc, kernel_size=3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(bc),
+                nn.ReLU(inplace=True),
+            )
+            # C2 (s=4, 160), C3 (s=8, 80), C4 (s=16, 40), C5 (s=32, 20)
+            self.c2 = nn.Sequential(_ResBlock(bc, c2_ch, stride=2), _ResBlock(c2_ch, c2_ch, stride=1))
+            self.c3 = nn.Sequential(_ResBlock(c2_ch, c3_ch, stride=2), _ResBlock(c3_ch, c3_ch, stride=1))
+            self.c4 = nn.Sequential(_ResBlock(c3_ch, c4_ch, stride=2), _ResBlock(c4_ch, c4_ch, stride=1))
+            self.c5 = nn.Sequential(_ResBlock(c4_ch, c5_ch, stride=2), _ResBlock(c5_ch, c5_ch, stride=1))
+
+            self.lat5 = nn.Conv2d(c5_ch, fpn_ch, kernel_size=1, bias=False)
+            self.lat4 = nn.Conv2d(c4_ch, fpn_ch, kernel_size=1, bias=False)
+            self.lat3 = nn.Conv2d(c3_ch, fpn_ch, kernel_size=1, bias=False)
+            self.lat2 = nn.Conv2d(c2_ch, fpn_ch, kernel_size=1, bias=False)
+
+            self.up = nn.Upsample(scale_factor=2, mode="nearest")
+
+            self.smooth4 = nn.Sequential(
+                nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
+                nn.BatchNorm2d(fpn_ch),
+                nn.ReLU(inplace=True),
+            )
+            self.smooth3 = nn.Sequential(
+                nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
+                nn.BatchNorm2d(fpn_ch),
+                nn.ReLU(inplace=True),
+            )
+            self.smooth2 = nn.Sequential(
+                nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
+                nn.BatchNorm2d(fpn_ch),
+                nn.ReLU(inplace=True),
+            )
+
+            self.hm_head = nn.Sequential(
+                nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=True),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(fpn_ch, 1, kernel_size=1, bias=True),
+            )
+            self.box_head = nn.Sequential(
+                nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=True),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(fpn_ch, 4, kernel_size=1, bias=True),
+            )
+
+            self._init_from_scratch()
+
+        def _init_from_scratch(self) -> None:
+            for m in self.modules():
+                if isinstance(m, nn.Conv2d):
+                    nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+                elif isinstance(m, nn.BatchNorm2d):
+                    nn.init.ones_(m.weight)
+                    nn.init.zeros_(m.bias)
+            # CenterNet prior bias for sparse foreground centers (~0.1)
+            nn.init.constant_(self.hm_head[-1].bias, -2.19)
+
+        def forward(
+            self, x: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            s = self.stem(x)
+            c2 = self.c2(s)
+            c3 = self.c3(c2)
+            c4 = self.c4(c3)
+            c5 = self.c5(c4)
+
+            p5 = self.lat5(c5)
+            p4 = self.smooth4(self.lat4(c4) + self.up(p5))
+            p3 = self.smooth3(self.lat3(c3) + self.up(p4))
+            p2 = self.smooth2(self.lat2(c2) + self.up(p3))
+
+            hm_logits = self.hm_head(p2)
+            box_pred = self.box_head(p2)
+            return hm_logits, box_pred
+
+    return _MahjongLocatorCNN()
+
+
 def _disable_autocast_ctx(torch_mod, device_type: str):
     """Return a context manager disabling autocast when supported by device_type."""
     amp_mod = getattr(torch_mod, "amp", None)
@@ -382,6 +519,97 @@ def create_detector_loss(
     return _MahjongDetectorLoss()
 
 
+def create_locator_loss(
+    hm_weight: float = 1.0,
+    box_weight: float = 2.0,
+    alpha: float = 2.0,
+    beta: float = 4.0,
+):
+    """Build the CenterNet focal + static-shape masked Smooth-L1 loss for tile locator."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class _MahjongLocatorLoss(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hm_weight = float(hm_weight)
+            self.box_weight = float(box_weight)
+            self.alpha = float(alpha)
+            self.beta = float(beta)
+            self._last_part_tensors: Dict[str, torch.Tensor] = {}
+
+        @property
+        def last_components(self) -> Dict[str, float]:
+            return {k: float(v.item()) for k, v in self._last_part_tensors.items()}
+
+        def compute_loss_components(
+            self,
+            preds: Tuple[torch.Tensor, torch.Tensor],
+            targets: Dict[str, torch.Tensor],
+        ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+            hm_logits, box_pred = preds
+            amp_ctx = _disable_autocast_ctx(torch, hm_logits.device.type)
+            with amp_ctx:
+                hm_f32 = hm_logits.float()
+                box_f32 = box_pred.float()
+                target_hm = targets["heatmap"].to(device=hm_f32.device, dtype=torch.float32)
+                target_box = targets["box_reg"].to(device=box_f32.device, dtype=torch.float32)
+                pos_mask = targets["pos_mask"].to(device=box_f32.device, dtype=torch.float32)
+
+                # 1. CenterNet focal loss computed in float32 with log-sigmoid stability
+                pred_hm = torch.sigmoid(hm_f32)
+                log_pos = F.logsigmoid(hm_f32)
+                log_neg = F.logsigmoid(-hm_f32)
+                pos_inds = target_hm.eq(1.0).to(dtype=torch.float32)
+                neg_inds = target_hm.lt(1.0).to(dtype=torch.float32)
+                neg_weights = torch.pow(1.0 - target_hm, self.beta)
+
+                pos_loss = -log_pos * torch.pow(1.0 - pred_hm, self.alpha) * pos_inds
+                neg_loss = (
+                    -log_neg
+                    * torch.pow(pred_hm, self.alpha)
+                    * neg_weights
+                    * neg_inds
+                )
+                num_pos = pos_inds.sum().clamp(min=1.0)
+                hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
+
+                # 2. Static-shape Masked Smooth-L1 on box_f32 (avoids XLA host sync & recompiles)
+                pos_count = pos_mask.sum()
+                mask_4 = pos_mask.expand_as(box_f32)
+                box_loss = F.smooth_l1_loss(
+                    box_f32 * mask_4,
+                    target_box * mask_4,
+                    reduction="sum",
+                ) / (pos_count.clamp(min=1.0) * 4.0)
+
+                total = self.hm_weight * hm_loss + self.box_weight * box_loss
+            parts = {
+                "hm_loss": hm_loss,
+                "box_loss": box_loss,
+                "total_loss": total,
+            }
+            self._last_part_tensors = {k: v.detach() for k, v in parts.items()}
+            return total, parts
+
+        def forward(self, *args) -> torch.Tensor:
+            if len(args) == 2:
+                preds, targets = args
+            elif len(args) == 3:
+                hm_logits, box_pred, targets = args
+                preds = (hm_logits, box_pred)
+            else:
+                raise TypeError(
+                    "MahjongLocatorLoss expected (preds, targets) or "
+                    "(hm_logits, box_pred, targets)"
+                )
+            total, _ = self.compute_loss_components(preds, targets)
+            return total
+
+    return _MahjongLocatorLoss()
+
+
 class MahjongTileCNN:
     """Lazy-PyTorch constructor wrapper for the 64x64 38-class Mahjong tile classifier."""
 
@@ -429,4 +657,36 @@ class MahjongDetectorLoss:
             box_weight=box_weight,
             cls_weight=cls_weight,
             label_smoothing=label_smoothing,
+        )
+
+
+class MahjongLocatorCNN:
+    """Lazy-PyTorch constructor wrapper for the 640x640 CenterNet-FPN class-agnostic tile locator."""
+
+    def __new__(
+        cls,
+        base_channels: int = LOCATOR_BASE_CHANNELS,
+        fpn_channels: int = LOCATOR_FPN_CHANNELS,
+    ):
+        return create_locator_cnn(
+            base_channels=base_channels,
+            fpn_channels=fpn_channels,
+        )
+
+
+class MahjongLocatorLoss:
+    """Lazy-PyTorch constructor wrapper for the class-agnostic CenterNet locator loss."""
+
+    def __new__(
+        cls,
+        hm_weight: float = 1.0,
+        box_weight: float = 2.0,
+        alpha: float = 2.0,
+        beta: float = 4.0,
+    ):
+        return create_locator_loss(
+            hm_weight=hm_weight,
+            box_weight=box_weight,
+            alpha=alpha,
+            beta=beta,
         )

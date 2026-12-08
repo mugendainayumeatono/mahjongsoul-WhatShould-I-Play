@@ -3,6 +3,7 @@
 Trains strictly from random initialization (Kaiming init, zero pretrained weights):
 1. `MahjongTileCNN`: 38-class 64x64 tile classifier (37 MPSZ classes + `bad`).
 2. `MahjongDetectorCNN`: 37-class 640x640 CenterNet-FPN multi-tile board detector.
+3. `MahjongLocatorCNN`: class-agnostic 640x640 CenterNet-FPN tile locator (heatmap + box only).
 
 Exports ONNX (`opset_version=13`) and verifies OpenCV DNN (`cv2.dnn.readNetFromONNX`)
 numerical parity against PyTorch logits (< 1e-3 max abs diff).
@@ -30,12 +31,27 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from vision_training.cnn.constants import (
+    ALLOWED_CONFIG_KEYS,
     BAD_CLASS,
     CLASSIFIER_CLASSES,
+    COMMON_TRAINING_PARAMS,
     DETECTOR_INPUT_SIZE,
     DETECTOR_STRIDE,
+    DETECTOR_TRAINING_PARAMS,
+    LOCATOR_BASE_CHANNELS,
+    LOCATOR_FPN_CHANNELS,
+    LOCATOR_INPUT_SIZE,
+    LOCATOR_OUTPUT_NAMES,
+    LOCATOR_STRIDE,
+    LOCATOR_TRAINING_PARAMS,
     TILE_CLASSES,
     TILE_INPUT_SIZE,
+    TILE_TRAINING_PARAMS,
+    VALID_TRAINING_STAGES,
+    format_training_stages,
+    parse_training_stages,
+    required_training_params_for_stage,
+    validate_training_config,
 )
 from vision_training.cnn.dataset import (
     TileSample,
@@ -50,6 +66,8 @@ from vision_training.cnn.dataset import (
 from vision_training.cnn.models import (
     create_detector_cnn,
     create_detector_loss,
+    create_locator_cnn,
+    create_locator_loss,
     create_tile_cnn,
 )
 from vision_training.cnn.synthetic_board import build_synthetic_board_torch_dataset
@@ -354,6 +372,9 @@ def _save_labels_json(output_dir: Path) -> Path:
         "tile_input_size": TILE_INPUT_SIZE,
         "detector_input_size": DETECTOR_INPUT_SIZE,
         "detector_stride": DETECTOR_STRIDE,
+        "locator_input_size": LOCATOR_INPUT_SIZE,
+        "locator_stride": LOCATOR_STRIDE,
+        "locator_outputs": list(LOCATOR_OUTPUT_NAMES),
     }
     labels_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return labels_path
@@ -458,6 +479,71 @@ def _export_and_verify_detector_onnx(
             )
         diffs[name] = diff
     return diffs
+
+
+def export_locator_onnx(
+    model,
+    onnx_path: Path,
+    *,
+    tol: float = 1e-3,
+) -> Dict[str, float]:
+    """Export MahjongLocatorCNN to static (1,3,640,640) opset-13 ONNX and verify cv2.dnn parity."""
+    import torch
+
+    export_model = model.cpu().eval()
+    dummy = torch.randn(1, 3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE, dtype=torch.float32)
+
+    export_kwargs: Dict[str, Any] = {
+        "opset_version": 13,
+        "input_names": ["input"],
+        "output_names": list(LOCATOR_OUTPUT_NAMES),
+        "do_constant_folding": True,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(export_model, dummy, str(onnx_path), **export_kwargs)
+
+    rng = np.random.default_rng(67890)
+    test_np = rng.uniform(
+        -1.0, 1.0, size=(1, 3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE)
+    ).astype(np.float32)
+    with torch.no_grad():
+        pt_hm, pt_box = export_model(torch.from_numpy(test_np))
+        pt_outputs = {
+            1: pt_hm.cpu().numpy().astype(np.float32),
+            4: pt_box.cpu().numpy().astype(np.float32),
+        }
+
+    net = cv2.dnn.readNetFromONNX(np.frombuffer(onnx_path.read_bytes(), dtype=np.uint8))
+    out_names = list(net.getUnconnectedOutLayersNames())
+    net.setInput(test_np)
+    cv_outs = net.forward(out_names) if out_names else [net.forward()]
+    if not isinstance(cv_outs, (list, tuple)):
+        cv_outs = [cv_outs]
+
+    cv_by_ch: Dict[int, np.ndarray] = {}
+    for arr in cv_outs:
+        arr_np = np.asarray(arr, dtype=np.float32)
+        if arr_np.ndim == 4:
+            cv_by_ch[arr_np.shape[1]] = arr_np
+
+    diffs: Dict[str, float] = {}
+    for ch, name in ((1, "hm_logits"), (4, "box_pred")):
+        if ch not in cv_by_ch:
+            raise RuntimeError(
+                f"ONNX locator missing output for channel={ch}; got {[np.asarray(x).shape for x in cv_outs]}"
+            )
+        diff = float(np.max(np.abs(pt_outputs[ch] - cv_by_ch[ch])))
+        if diff >= tol:
+            raise AssertionError(
+                f"Locator ONNX vs PyTorch parity failed on {name}: max_abs_diff={diff:.6f} >= {tol}"
+            )
+        diffs[name] = diff
+    return diffs
+
+
+_export_and_verify_locator_onnx = export_locator_onnx
 
 
 def _train_tile_stage(
@@ -884,10 +970,228 @@ def _train_detector_stage(
     }
 
 
+def train_tile_locator(
+    train_samples: Sequence[TileSample],
+    val_samples: Sequence[TileSample],
+    output_dir: Path,
+    *,
+    epochs: int,
+    boards_per_epoch: int,
+    val_boards: int,
+    batch_size: int,
+    lr: float,
+    seed: int,
+    device,
+    num_workers: int,
+    export_onnx: bool,
+) -> Dict[str, Any]:
+    """Train the class-agnostic 640x640 MahjongLocatorCNN from scratch and optionally export ONNX."""
+    import torch
+    from torch.utils.data import DataLoader
+
+    print(
+        f"\n=== Stage 3: Tile Locator (train_boards={boards_per_epoch}/epoch, "
+        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, device={device}) ==="
+    )
+
+    pin_mem = device.type == "cuda"
+    dl_kwargs = {"multiprocessing_context": "spawn"} if (num_workers > 0 and _is_tpu_device(device)) else {}
+    train_ds = build_synthetic_board_torch_dataset(
+        train_samples,
+        num_samples=boards_per_epoch,
+        img_size=LOCATOR_INPUT_SIZE,
+        stride=LOCATOR_STRIDE,
+        seed=seed,
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
+        **dl_kwargs,
+    )
+    val_ds = build_synthetic_board_torch_dataset(
+        val_samples,
+        num_samples=val_boards,
+        img_size=LOCATOR_INPUT_SIZE,
+        stride=LOCATOR_STRIDE,
+        seed=seed + 99999,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
+        **dl_kwargs,
+    )
+
+    model = create_locator_cnn(
+        base_channels=LOCATOR_BASE_CHANNELS,
+        fpn_channels=LOCATOR_FPN_CHANNELS,
+    ).to(device)
+    criterion = create_locator_loss().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
+    )
+    use_scaler = device.type == "cuda"
+    use_amp = (device.type == "cuda") or _is_tpu_device(device)
+    scaler = _make_grad_scaler(use_scaler)
+
+    best_val_loss = float("inf")
+    best_epoch = 0
+    ckpt_path = output_dir / "tile_locator_best.pt"
+    history: List[Dict[str, float]] = []
+
+    for epoch in range(1, epochs + 1):
+        t0 = time.perf_counter()
+        if hasattr(train_ds, "set_epoch"):
+            train_ds.set_epoch(epoch)
+
+        model.train()
+        tr_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_hm_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_box_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_total = 0
+        optimizer_stepped = False
+
+        for x_batch, targets in train_loader:
+            x_batch = x_batch.to(device, non_blocking=pin_mem)
+            targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
+            optimizer.zero_grad(set_to_none=True)
+
+            with _autocast_ctx(device, use_amp):
+                preds = model(x_batch)
+            loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
+
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= scale_before:
+                    optimizer_stepped = True
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                _step_optimizer(optimizer, device)
+                optimizer_stepped = True
+
+            bs = int(x_batch.size(0))
+            tr_loss_sum = tr_loss_sum + loss.detach().float() * float(bs)
+            tr_hm_sum = tr_hm_sum + loss_parts["hm_loss"].detach().float() * float(bs)
+            tr_box_sum = tr_box_sum + loss_parts["box_loss"].detach().float() * float(bs)
+            tr_total += bs
+
+        if optimizer_stepped:
+            scheduler.step()
+
+        model.eval()
+        val_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_hm_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_box_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_total = 0
+        with torch.no_grad():
+            for x_batch, targets in val_loader:
+                x_batch = x_batch.to(device, non_blocking=pin_mem)
+                targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
+                with _autocast_ctx(device, use_amp):
+                    preds = model(x_batch)
+                loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
+                bs = int(x_batch.size(0))
+                val_loss_sum = val_loss_sum + loss.detach().float() * float(bs)
+                val_hm_sum = val_hm_sum + loss_parts["hm_loss"].detach().float() * float(bs)
+                val_box_sum = val_box_sum + loss_parts["box_loss"].detach().float() * float(bs)
+                val_total += bs
+                if _is_xla_device(device):
+                    _xla_sync()
+
+        if _is_xla_device(device):
+            _xla_sync()
+
+        tr_loss = float(tr_loss_sum.item()) / max(1, tr_total)
+        val_loss = float(val_loss_sum.item()) / max(1, val_total)
+        val_hm = float(val_hm_sum.item()) / max(1, val_total)
+        val_box = float(val_box_sum.item()) / max(1, val_total)
+        elapsed = time.perf_counter() - t0
+
+        history.append(
+            {
+                "epoch": float(epoch),
+                "train_loss": tr_loss,
+                "train_hm_loss": float(tr_hm_sum.item()) / max(1, tr_total),
+                "train_box_loss": float(tr_box_sum.item()) / max(1, tr_total),
+                "val_loss": val_loss,
+                "val_hm_loss": val_hm,
+                "val_box_loss": val_box,
+                "lr": float(optimizer.param_groups[0]["lr"]),
+            }
+        )
+        print(
+            f"[Locator Epoch {epoch:02d}/{epochs:02d}] "
+            f"train_loss={tr_loss:.4f} | val_loss={val_loss:.4f} "
+            f"(hm={val_hm:.3f}, box={val_box:.3f}) ({elapsed:.1f}s)"
+        )
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_epoch = epoch
+            torch.save(
+                {
+                    "model_state_dict": _cpu_state_dict(model),
+                    "model_type": "tile_locator",
+                    "base_channels": LOCATOR_BASE_CHANNELS,
+                    "fpn_channels": LOCATOR_FPN_CHANNELS,
+                    "input_size": LOCATOR_INPUT_SIZE,
+                    "stride": LOCATOR_STRIDE,
+                    "output_names": list(LOCATOR_OUTPUT_NAMES),
+                    "epoch": epoch,
+                    "val_loss": val_loss,
+                    "from_scratch": True,
+                },
+                ckpt_path,
+            )
+
+    onnx_diffs: Optional[Dict[str, float]] = None
+    onnx_path: Optional[Path] = None
+    if export_onnx:
+        best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        export_model = create_locator_cnn(
+            base_channels=int(best_ckpt.get("base_channels", LOCATOR_BASE_CHANNELS)),
+            fpn_channels=int(best_ckpt.get("fpn_channels", LOCATOR_FPN_CHANNELS)),
+        )
+        export_model.load_state_dict(best_ckpt["model_state_dict"])
+        onnx_path = output_dir / "tile_locator.onnx"
+        onnx_diffs = export_locator_onnx(export_model, onnx_path)
+        print(
+            f"Exported & verified locator ONNX: {onnx_path} "
+            f"(OpenCV DNN max_abs_diff={onnx_diffs})"
+        )
+
+    return {
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "checkpoint": str(ckpt_path),
+        "onnx": str(onnx_path) if onnx_path else None,
+        "onnx_max_abs_diff": onnx_diffs,
+        "history": history,
+    }
+
+
+_train_locator_stage = train_tile_locator
+
+
 def _plot_training_curves(
     output_dir: Path,
     tile_res: Optional[Dict[str, Any]],
     det_res: Optional[Dict[str, Any]],
+    locator_res: Optional[Dict[str, Any]] = None,
 ) -> Optional[Path]:
     try:
         import matplotlib
@@ -898,7 +1202,11 @@ def _plot_training_curves(
         print(f"Skipping training_curves.png (matplotlib unavailable: {exc})")
         return None
 
-    ncols = int(tile_res is not None) * 2 + int(det_res is not None)
+    ncols = (
+        int(tile_res is not None) * 2
+        + int(det_res is not None)
+        + int(locator_res is not None)
+    )
     if ncols == 0:
         return None
 
@@ -933,6 +1241,7 @@ def _plot_training_curves(
         hist = det_res["history"]
         ep = [h["epoch"] for h in hist]
         ax3 = axes[idx]
+        idx += 1
         ax3.plot(ep, [h["train_loss"] for h in hist], label="train_loss")
         ax3.plot(ep, [h["val_loss"] for h in hist], label="val_loss")
         ax3.set_title("Board Detector Loss")
@@ -940,11 +1249,67 @@ def _plot_training_curves(
         ax3.legend()
         ax3.grid(True, alpha=0.3)
 
+    if locator_res is not None:
+        hist = locator_res["history"]
+        ep = [h["epoch"] for h in hist]
+        ax4 = axes[idx]
+        idx += 1
+        ax4.plot(ep, [h["train_loss"] for h in hist], label="train_loss")
+        ax4.plot(ep, [h["val_loss"] for h in hist], label="val_loss")
+        ax4.set_title("Tile Locator Loss")
+        ax4.set_xlabel("Epoch")
+        ax4.legend()
+        ax4.grid(True, alpha=0.3)
+
     fig.tight_layout()
     out_path = output_dir / "training_curves.png"
     fig.savefig(str(out_path), dpi=140)
     plt.close(fig)
     return out_path
+
+
+def _annotate_locator_boxes(img_bgr: np.ndarray, boxes: Sequence[Any]) -> np.ndarray:
+    """Draw raw LocatorBox bounding boxes and score banner onto a copy of img_bgr."""
+    vis = img_bgr.copy()
+    h, w = vis.shape[:2]
+    for box in boxes:
+        if hasattr(box, "x1"):
+            x1, y1, x2, y2 = float(box.x1), float(box.y1), float(box.x2), float(box.y2)
+            score = float(getattr(box, "score", 0.0))
+        elif hasattr(box, "bbox_xyxy"):
+            x1, y1, x2, y2 = [float(v) for v in box.bbox_xyxy]
+            score = float(getattr(box, "detector_score", getattr(box, "score", 0.0)))
+        else:
+            continue
+        ix1 = max(0, min(w - 1, int(round(x1))))
+        iy1 = max(0, min(h - 1, int(round(y1))))
+        ix2 = max(0, min(w - 1, int(round(x2))))
+        iy2 = max(0, min(h - 1, int(round(y2))))
+        cv2.rectangle(vis, (ix1, iy1), (ix2, iy2), (60, 220, 255), 2)
+        cv2.putText(
+            vis,
+            f"{score:.2f}",
+            (ix1 + 2, max(12, iy1 - 3)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (60, 220, 255),
+            1,
+            cv2.LINE_AA,
+        )
+    banner = f"Located {len(boxes)} tiles"
+    (bw, bh), _ = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.78, 2)
+    cv2.rectangle(vis, (10, 10), (min(w - 10, 32 + bw), 22 + bh + 10), (20, 20, 20), -1)
+    cv2.putText(
+        vis,
+        banner,
+        (20, 16 + bh),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.78,
+        (60, 220, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    return vis
 
 
 def _run_sample_screenshot_inference(
@@ -957,8 +1322,17 @@ def _run_sample_screenshot_inference(
         annotate_detections_on_image,
     )
 
+    try:
+        from vision_training.infer_screenshot import TileLocatorBackend
+    except ImportError:
+        try:
+            from mahjongsoul_advisor import TileLocatorBackend
+        except Exception:
+            TileLocatorBackend = None
+
     outputs: Dict[str, Optional[str]] = {
         "sample_annotated_detector": None,
+        "sample_annotated_locator": None,
         "sample_annotated_hybrid": None,
     }
     if not sample_path.exists():
@@ -971,21 +1345,47 @@ def _run_sample_screenshot_inference(
     det_pt = output_dir / "board_detector_best.pt"
     det_model = det_onnx if det_onnx.exists() else (det_pt if det_pt.exists() else None)
 
+    loc_onnx = output_dir / "tile_locator.onnx"
+    loc_pt = output_dir / "tile_locator_best.pt"
+    loc_model = loc_onnx if loc_onnx.exists() else (loc_pt if loc_pt.exists() else None)
+
     tile_onnx = output_dir / "tile_cnn.onnx"
     tile_pt = output_dir / "tile_cnn_best.pt"
     tile_model = tile_onnx if tile_onnx.exists() else (tile_pt if tile_pt.exists() else None)
 
     if det_model is not None:
-        detector = BoardDetectorBackend(
-            detector_model_path=det_model,
-            tile_refiner_path=tile_model,
-        )
-        detections = detector.detect(img_bgr)
-        vis_det = annotate_detections_on_image(img_bgr, detections)
-        out_det = output_dir / "sample_annotated_detector.png"
-        write_image_png(out_det, vis_det)
-        outputs["sample_annotated_detector"] = str(out_det)
-        print(f"Saved sample detector annotation ({len(detections)} tiles): {out_det}")
+        try:
+            detector = BoardDetectorBackend(det_model, tile_model)
+            detections = detector.detect(img_bgr)
+            vis_det = annotate_detections_on_image(img_bgr, detections)
+            out_det = output_dir / "sample_annotated_detector.png"
+            write_image_png(out_det, vis_det)
+            outputs["sample_annotated_detector"] = str(out_det)
+            print(f"Saved sample detector annotation ({len(detections)} tiles): {out_det}")
+        except Exception as exc:
+            print(f"Skipping sample_annotated_detector.png: {exc}")
+
+    if loc_model is not None:
+        if TileLocatorBackend is None:
+            print("Skipping sample_annotated_locator.png: TileLocatorBackend unavailable")
+        else:
+            try:
+                loc_backend = TileLocatorBackend(loc_model, tile_model)
+                out_loc = output_dir / "sample_annotated_locator.png"
+                if tile_model is not None:
+                    loc_dets = loc_backend.detect(img_bgr)
+                    vis_loc = annotate_detections_on_image(img_bgr, loc_dets)
+                    write_image_png(out_loc, vis_loc)
+                    outputs["sample_annotated_locator"] = str(out_loc)
+                    print(f"Saved sample locator+classifier annotation ({len(loc_dets)} tiles): {out_loc}")
+                else:
+                    loc_boxes = loc_backend.locate(img_bgr)
+                    vis_loc = _annotate_locator_boxes(img_bgr, loc_boxes)
+                    write_image_png(out_loc, vis_loc)
+                    outputs["sample_annotated_locator"] = str(out_loc)
+                    print(f"Saved sample locator box annotation ({len(loc_boxes)} boxes): {out_loc}")
+            except Exception as exc:
+                print(f"Skipping sample_annotated_locator.png: {exc}")
 
     if tile_model is not None:
         try:
@@ -1003,57 +1403,7 @@ def _run_sample_screenshot_inference(
     return outputs
 
 
-COMMON_TRAINING_PARAMS: Tuple[str, ...] = (
-    "lr",
-    "seed",
-    "device",
-    "num_workers",
-    "export_onnx",
-)
-TILE_TRAINING_PARAMS: Tuple[str, ...] = (
-    "epochs_tile",
-    "batch_size",
-)
-DETECTOR_TRAINING_PARAMS: Tuple[str, ...] = (
-    "epochs_detector",
-    "boards_per_epoch",
-    "val_boards",
-    "detector_batch_size",
-)
-ALL_TRAINING_PARAMS: Tuple[str, ...] = (
-    "epochs_tile",
-    "epochs_detector",
-    "boards_per_epoch",
-    "val_boards",
-    "batch_size",
-    "detector_batch_size",
-    "lr",
-    "seed",
-    "device",
-    "num_workers",
-    "export_onnx",
-)
-_POSITIVE_INT_PARAMS = {
-    "epochs_tile",
-    "epochs_detector",
-    "boards_per_epoch",
-    "val_boards",
-    "batch_size",
-    "detector_batch_size",
-}
-
-
-def required_training_params_for_stage(stage: str) -> Tuple[str, ...]:
-    """Return the required training parameter keys for the given training stage."""
-    if stage not in ("all", "tile", "detector"):
-        raise ValueError(f"Unsupported stage: {stage!r} (expected 'all', 'tile', or 'detector').")
-    required: List[str] = []
-    if stage in ("all", "tile"):
-        required.extend(TILE_TRAINING_PARAMS)
-    if stage in ("all", "detector"):
-        required.extend(DETECTOR_TRAINING_PARAMS)
-    required.extend(COMMON_TRAINING_PARAMS)
-    return tuple(required)
+ALL_TRAINING_PARAMS: Tuple[str, ...] = ALLOWED_CONFIG_KEYS
 
 
 def validate_training_params(
@@ -1063,55 +1413,11 @@ def validate_training_params(
     check_required: bool = True,
 ) -> Dict[str, Any]:
     """Validate training parameter keys, types, ranges, and required completeness."""
-    if not isinstance(params, dict):
-        raise ValueError("Training config must be a JSON object mapping parameter names to values.")
-
-    unknown = sorted(set(params.keys()) - set(ALL_TRAINING_PARAMS))
-    if unknown:
-        raise ValueError(
-            f"Unknown training parameter(s): {', '.join(unknown)}. "
-            f"Allowed keys: {', '.join(ALL_TRAINING_PARAMS)}."
-        )
-
-    required_keys = required_training_params_for_stage(stage)
-    if check_required:
-        missing = [k for k in required_keys if params.get(k) is None]
-        if missing:
-            raise ValueError(
-                f"Missing required training parameter(s) for stage '{stage}': "
-                f"{', '.join(missing)}. Provide them via --config <json> and/or CLI arguments."
-            )
-
-    normalized: Dict[str, Any] = {}
-    for key, val in params.items():
-        if val is None:
-            continue
-        if key in _POSITIVE_INT_PARAMS:
-            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-                raise ValueError(f"Training parameter '{key}' must be an integer >= 1 (got {val!r}).")
-            normalized[key] = int(val)
-        elif key == "seed":
-            if isinstance(val, bool) or not isinstance(val, int):
-                raise ValueError(f"Training parameter 'seed' must be an integer (got {val!r}).")
-            normalized[key] = int(val)
-        elif key == "num_workers":
-            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                raise ValueError(f"Training parameter 'num_workers' must be an integer >= 0 (got {val!r}).")
-            normalized[key] = int(val)
-        elif key == "lr":
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
-                raise ValueError(f"Training parameter 'lr' must be a number > 0 (got {val!r}).")
-            normalized[key] = float(val)
-        elif key == "device":
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError(f"Training parameter 'device' must be a non-empty string (got {val!r}).")
-            normalized[key] = val.strip()
-        elif key == "export_onnx":
-            if not isinstance(val, bool):
-                raise ValueError(f"Training parameter 'export_onnx' must be a boolean (got {val!r}).")
-            normalized[key] = bool(val)
-
-    return normalized
+    return validate_training_config(
+        params,
+        stage=stage,
+        check_required=check_required,
+    )
 
 
 def _resolve_config_path(raw_path: str) -> Path:
@@ -1135,30 +1441,36 @@ def load_training_config(config_path: Path) -> Dict[str, Any]:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in training config '{config_path}': {exc}") from exc
-    return validate_training_params(raw, stage="all", check_required=False)
+    return validate_training_config(
+        raw,
+        stage="all",
+        check_required=False,
+        source_label=str(config_path),
+    )
 
 
 def resolve_training_params(args: argparse.Namespace) -> Tuple[Dict[str, Any], Optional[Path]]:
     """Merge optional JSON config file with CLI overrides and enforce all required training parameters."""
+    parse_training_stages(args.stage)
     merged: Dict[str, Any] = {}
     resolved_config_path: Optional[Path] = None
     if args.config:
         resolved_config_path = _resolve_config_path(args.config)
         merged.update(load_training_config(resolved_config_path))
 
-    for key in ALL_TRAINING_PARAMS:
+    for key in ALLOWED_CONFIG_KEYS:
         cli_val = getattr(args, key, None)
         if cli_val is not None:
             merged[key] = cli_val
 
-    validated = validate_training_params(merged, stage=args.stage, check_required=True)
+    validated = validate_training_config(merged, stage=args.stage, check_required=True)
     return validated, resolved_config_path
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Train Mahjong Soul Tile & Board CNNs strictly from scratch. "
+            "Train Mahjong Soul Tile, Board Detector & Tile Locator CNNs strictly from scratch. "
             "Training hyperparameters have no built-in defaults and must be supplied via --config and/or CLI flags."
         )
     )
@@ -1173,9 +1485,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=["all", "tile", "detector"],
         default="all",
-        help="Training stage to run (default: all).",
+        help=(
+            "Training stage(s) to run: 'all' (default: tile,detector,locator), "
+            "'tile', 'detector', 'locator', or a comma-separated subset like 'tile,locator'."
+        ),
     )
     parser.add_argument(
         "--data-dir",
@@ -1194,19 +1508,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--epochs-tile", type=int, default=None, help="Tile CNN epochs (overrides config).")
     parser.add_argument("--epochs-detector", type=int, default=None, help="Detector epochs (overrides config).")
+    parser.add_argument("--epochs-locator", type=int, default=None, help="Locator epochs (overrides config).")
     parser.add_argument(
         "--boards-per-epoch",
         type=int,
         default=None,
-        help="Synthetic training boards per epoch (overrides config).",
+        help="Synthetic training boards per epoch for detector/locator (overrides config).",
     )
-    parser.add_argument("--val-boards", type=int, default=None, help="Synthetic validation boards (overrides config).")
+    parser.add_argument(
+        "--val-boards",
+        type=int,
+        default=None,
+        help="Synthetic validation boards for detector/locator (overrides config).",
+    )
     parser.add_argument("--batch-size", type=int, default=None, help="Tile classifier batch size (overrides config).")
     parser.add_argument(
         "--detector-batch-size",
         type=int,
         default=None,
         help="Detector batch size (overrides config).",
+    )
+    parser.add_argument(
+        "--locator-batch-size",
+        type=int,
+        default=None,
+        help="Locator batch size (overrides config).",
     )
     parser.add_argument("--lr", type=float, default=None, help="Initial AdamW learning rate (overrides config).")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config).")
@@ -1247,6 +1573,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        selected_stages = parse_training_stages(args.stage)
+        normalized_stage = format_training_stages(selected_stages)
         training_params, resolved_config_path = resolve_training_params(args)
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1264,7 +1592,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     device, device_backend = _resolve_device_with_backend(device_name)
     _seed_everything(seed, device=device)
-    print(f"Using device={device} (backend={device_backend})")
+    print(f"Using device={device} (backend={device_backend}), stages={','.join(selected_stages)}")
 
     samples = scan_tile_dataset(data_dir)
     if not samples:
@@ -1287,8 +1615,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     tile_res: Optional[Dict[str, Any]] = None
     det_res: Optional[Dict[str, Any]] = None
+    locator_res: Optional[Dict[str, Any]] = None
 
-    if args.stage in ("all", "tile"):
+    if "tile" in selected_stages:
         tile_res = _train_tile_stage(
             train_samples,
             val_samples,
@@ -1302,7 +1631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             export_onnx=export_onnx,
         )
 
-    if args.stage in ("all", "detector"):
+    if "detector" in selected_stages:
         det_res = _train_detector_stage(
             train_samples,
             val_samples,
@@ -1318,7 +1647,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             export_onnx=export_onnx,
         )
 
-    curves_path = _plot_training_curves(output_dir, tile_res, det_res)
+    if "locator" in selected_stages:
+        locator_res = train_tile_locator(
+            train_samples,
+            val_samples,
+            output_dir,
+            epochs=int(training_params["epochs_locator"]),
+            boards_per_epoch=int(training_params["boards_per_epoch"]),
+            val_boards=int(training_params["val_boards"]),
+            batch_size=int(training_params["locator_batch_size"]),
+            lr=lr,
+            seed=seed,
+            device=device,
+            num_workers=num_workers,
+            export_onnx=export_onnx,
+        )
+
+    curves_path = _plot_training_curves(output_dir, tile_res, det_res, locator_res)
 
     sample_outputs: Dict[str, Optional[str]] = {}
     if args.sample_screenshot:
@@ -1329,7 +1674,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     total_elapsed = time.perf_counter() - start_ts
     summary_payload = {
         "from_scratch": True,
-        "stage": args.stage,
+        "stage": normalized_stage,
+        "stages": list(selected_stages),
         "config": str(resolved_config_path) if resolved_config_path else None,
         "training_params": training_params,
         "device": str(device),
@@ -1341,6 +1687,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "split_counts": {"train": len(train_samples), "val": len(val_samples)},
         "tile_classifier": tile_res,
         "board_detector": det_res,
+        "tile_locator": locator_res,
         "training_curves": str(curves_path) if curves_path else None,
         "sample_outputs": sample_outputs,
         "elapsed_sec": round(total_elapsed, 2),

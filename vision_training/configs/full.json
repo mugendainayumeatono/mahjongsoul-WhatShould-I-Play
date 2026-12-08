@@ -1,10 +1,12 @@
 {
   "epochs_tile": 60,
   "epochs_detector": 40,
+  "epochs_locator": 40,
   "boards_per_epoch": 400,
   "val_boards": 60,
   "batch_size": 64,
   "detector_batch_size": 8,
+  "locator_batch_size": 8,
   "lr": 0.001,
   "seed": 42,
   "device": "auto",

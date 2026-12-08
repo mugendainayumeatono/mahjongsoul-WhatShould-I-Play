@@ -36,13 +36,24 @@ HAS_TORCH: bool = importlib.util.find_spec("torch") is not None
 HAS_ONNX: bool = importlib.util.find_spec("onnx") is not None
 
 from vision_training.cnn.constants import (  # noqa: E402
+    ALLOWED_CONFIG_KEYS,
     BAD_CLASS,
     CLASSIFIER_CLASSES,
     DEFAULT_PAD_COLOR,
     DETECTOR_INPUT_SIZE,
     DETECTOR_STRIDE,
+    LOCATOR_BASE_CHANNELS,
+    LOCATOR_FPN_CHANNELS,
+    LOCATOR_INPUT_SIZE,
+    LOCATOR_OUTPUT_NAMES,
+    LOCATOR_STRIDE,
     TILE_CLASSES,
     TILE_INPUT_SIZE,
+    VALID_TRAINING_STAGES,
+    format_training_stages,
+    parse_training_stages,
+    required_training_params_for_stage,
+    validate_training_config,
 )
 from vision_training.cnn.dataset import (  # noqa: E402
     TileSample,
@@ -477,6 +488,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test_cnn_pipeline.py", names)
+            self.assertIn("mahjongsoul_advisor.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
@@ -501,14 +513,65 @@ class TestPackagingAndNotebook(unittest.TestCase):
             )
             self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
+            self.assertIn("sample_annotated_locator.png", code_blob)
+
+    def test_stage_parsing_and_shared_config_validation(self) -> None:
+        self.assertEqual(VALID_TRAINING_STAGES, ("tile", "detector", "locator"))
+        self.assertEqual(parse_training_stages("all"), ("tile", "detector", "locator"))
+        self.assertEqual(parse_training_stages("tile"), ("tile",))
+        self.assertEqual(parse_training_stages("detector"), ("detector",))
+        self.assertEqual(parse_training_stages("locator"), ("locator",))
+        self.assertEqual(parse_training_stages("locator,tile"), ("tile", "locator"))
+        self.assertEqual(parse_training_stages(" locator , tile , locator "), ("tile", "locator"))
+        self.assertEqual(parse_training_stages("locator,detector,tile"), ("tile", "detector", "locator"))
+        self.assertEqual(parse_training_stages("all,tile"), ("tile", "detector", "locator"))
+
+        self.assertEqual(format_training_stages("locator,tile"), "tile,locator")
+        self.assertEqual(format_training_stages("locator,detector,tile"), "all")
+        self.assertEqual(format_training_stages("locator"), "locator")
+
+        for bad_stage in ("", "   ", "tile,", ",locator", "tile,,locator", "unknown", "tile,bogus"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for stage={bad_stage!r}"):
+                parse_training_stages(bad_stage)
+
+        # Deduplicated required keys when both detector and locator share boards_per_epoch/val_boards
+        det_loc_req = required_training_params_for_stage("detector,locator")
+        self.assertEqual(len(det_loc_req), len(set(det_loc_req)))
+        self.assertIn("epochs_detector", det_loc_req)
+        self.assertIn("detector_batch_size", det_loc_req)
+        self.assertIn("epochs_locator", det_loc_req)
+        self.assertIn("locator_batch_size", det_loc_req)
+        self.assertIn("boards_per_epoch", det_loc_req)
+        self.assertIn("val_boards", det_loc_req)
+        self.assertNotIn("epochs_tile", det_loc_req)
+        self.assertNotIn("batch_size", det_loc_req)
+
+        # Locator-only config validates cleanly without tile/detector keys
+        locator_only_cfg = {
+            "epochs_locator": 10,
+            "locator_batch_size": 8,
+            "boards_per_epoch": 64,
+            "val_boards": 16,
+            "lr": 0.001,
+            "seed": 42,
+            "device": "auto",
+            "num_workers": 0,
+            "export_onnx": True,
+        }
+        validated = validate_training_config(locator_only_cfg, stage="locator")
+        self.assertEqual(validated["epochs_locator"], 10)
+        self.assertEqual(validated["locator_batch_size"], 8)
+        with self.assertRaises(ValueError):
+            validate_training_config(locator_only_cfg, stage="all")
+        with self.assertRaises(ValueError):
+            validate_training_config({**locator_only_cfg, "lr": float("nan")}, stage="locator")
+        with self.assertRaises(ValueError):
+            validate_training_config({**locator_only_cfg, "epochs_locator": True}, stage="locator")
 
     def test_train_cnn_config_loading_cli_override_and_missing_param_errors(self) -> None:
         from vision_training import train_cnn
 
         parser = train_cnn._build_arg_parser()
-        # --mode flag must no longer exist
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["--mode", "smoke"])
 
         # Missing required training parameters without config must error
         args_empty = parser.parse_args([])
@@ -516,24 +579,38 @@ class TestPackagingAndNotebook(unittest.TestCase):
             train_cnn.resolve_training_params(args_empty)
         self.assertIn("Missing required training parameter", str(missing_ctx.exception))
         self.assertEqual(train_cnn.main([]), 1)
+        self.assertEqual(train_cnn.main(["--stage", "invalid_stage"]), 1)
 
-        # Both built-in smoke.json and full.json must resolve cleanly
-        for cfg_name in ("smoke.json", "full.json"):
+        # All built-in preset configs must resolve cleanly for all stages and subsets
+        preset_names = (
+            "smoke.json",
+            "full.json",
+            "custom_tile_70epochs.json",
+            "custom_both_100epochs.json",
+        )
+        for cfg_name in preset_names:
             cfg_path = VISION_DIR / "configs" / cfg_name
-            args_cfg = parser.parse_args(["--config", str(cfg_path)])
-            params, resolved_path = train_cnn.resolve_training_params(args_cfg)
-            self.assertEqual(resolved_path, cfg_path.resolve())
-            for key in train_cnn.ALL_TRAINING_PARAMS:
-                self.assertIn(key, params)
+            for stage in ("all", "tile", "detector", "locator", "tile,locator", "locator,tile"):
+                args_cfg = parser.parse_args(["--config", str(cfg_path), "--stage", stage])
+                params, resolved_path = train_cnn.resolve_training_params(args_cfg)
+                self.assertEqual(resolved_path, cfg_path.resolve())
+                for key in ALLOWED_CONFIG_KEYS:
+                    self.assertIn(key, params)
 
-        # CLI arguments override values loaded from config file
+        # CLI arguments override values loaded from config file (including locator params)
         smoke_cfg = VISION_DIR / "configs" / "smoke.json"
         args_override = parser.parse_args(
             [
                 "--config",
                 str(smoke_cfg),
+                "--stage",
+                "locator,tile",
                 "--epochs-tile",
                 "12",
+                "--epochs-locator",
+                "9",
+                "--locator-batch-size",
+                "16",
                 "--lr",
                 "0.0005",
                 "--num-workers",
@@ -543,6 +620,8 @@ class TestPackagingAndNotebook(unittest.TestCase):
         )
         overridden, _ = train_cnn.resolve_training_params(args_override)
         self.assertEqual(overridden["epochs_tile"], 12)
+        self.assertEqual(overridden["epochs_locator"], 9)
+        self.assertEqual(overridden["locator_batch_size"], 16)
         self.assertAlmostEqual(overridden["lr"], 0.0005)
         self.assertEqual(overridden["num_workers"], 4)
         self.assertFalse(overridden["export_onnx"])
@@ -564,11 +643,257 @@ class TestPackagingAndNotebook(unittest.TestCase):
             )
             self.assertAlmostEqual(fixed["lr"], 0.002)
 
+            # Missing locator keys fails for --stage locator unless provided via CLI
+            no_loc_cfg = Path(tmpdir) / "no_loc.json"
+            no_loc_data = json.loads(smoke_cfg.read_text(encoding="utf-8"))
+            del no_loc_data["epochs_locator"]
+            del no_loc_data["locator_batch_size"]
+            no_loc_cfg.write_text(json.dumps(no_loc_data), encoding="utf-8")
+
+            # Still valid for --stage tile,detector
+            train_cnn.resolve_training_params(
+                parser.parse_args(["--config", str(no_loc_cfg), "--stage", "tile,detector"])
+            )
+            with self.assertRaises(ValueError) as loc_ctx:
+                train_cnn.resolve_training_params(
+                    parser.parse_args(["--config", str(no_loc_cfg), "--stage", "locator"])
+                )
+            self.assertIn("epochs_locator", str(loc_ctx.exception))
+            self.assertIn("locator_batch_size", str(loc_ctx.exception))
+
+            fixed_loc, _ = train_cnn.resolve_training_params(
+                parser.parse_args(
+                    [
+                        "--config",
+                        str(no_loc_cfg),
+                        "--stage",
+                        "locator",
+                        "--epochs-locator",
+                        "5",
+                        "--locator-batch-size",
+                        "4",
+                    ]
+                )
+            )
+            self.assertEqual(fixed_loc["epochs_locator"], 5)
+            self.assertEqual(fixed_loc["locator_batch_size"], 4)
+
             bad_key_cfg = Path(tmpdir) / "bad_key.json"
             bad_key_cfg.write_text(json.dumps({"unknown_opt": 1}), encoding="utf-8")
             with self.assertRaises(ValueError) as bad_ctx:
                 train_cnn.resolve_training_params(parser.parse_args(["--config", str(bad_key_cfg)]))
             self.assertIn("Unknown training parameter", str(bad_ctx.exception))
+
+    def test_labels_json_and_sample_locator_inference_fallback(self) -> None:
+        from vision_training import train_cnn
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            labels_path = train_cnn._save_labels_json(tmp)
+            payload = json.loads(labels_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["locator_input_size"], LOCATOR_INPUT_SIZE)
+            self.assertEqual(payload["locator_stride"], LOCATOR_STRIDE)
+            self.assertEqual(payload["locator_outputs"], list(LOCATOR_OUTPUT_NAMES))
+
+            # Sample screenshot inference must not crash even when TileLocatorBackend is not yet present
+            sample_img = tmp / "测试样本.png"
+            write_image_png(sample_img, np.full((120, 160, 3), (40, 80, 40), dtype=np.uint8))
+            (tmp / "tile_locator.onnx").write_bytes(b"placeholder")
+            outputs = train_cnn._run_sample_screenshot_inference(sample_img, tmp)
+            self.assertIn("sample_annotated_locator", outputs)
+
+            # With mocked TileLocatorBackend (box-only and locator+tile), sample_annotated_locator.png is written
+            fake_box = types.SimpleNamespace(x1=10.0, y1=12.0, x2=42.0, y2=60.0, score=0.91)
+            fake_det = TileDetection(
+                bbox_xyxy=(10.0, 12.0, 42.0, 60.0),
+                code="5z",
+                confidence=0.93,
+                detector_score=0.91,
+            )
+
+            class _FakeLocatorBackend:
+                def __init__(self, locator_model_path, tile_model_path=None, **_kwargs):
+                    self.locator_model_path = locator_model_path
+                    self.tile_model_path = tile_model_path
+
+                def locate(self, _img):
+                    return [fake_box]
+
+                def detect(self, _img):
+                    return [fake_det]
+
+            from vision_training import infer_screenshot as _inf_mod
+
+            cn_out = tmp / "中文输出"
+            cn_out.mkdir(parents=True)
+            (cn_out / "tile_locator.onnx").write_bytes(b"placeholder")
+            with mock.patch.object(_inf_mod, "TileLocatorBackend", _FakeLocatorBackend, create=True):
+                out_boxes = train_cnn._run_sample_screenshot_inference(sample_img, cn_out)
+                self.assertEqual(out_boxes["sample_annotated_locator"], str(cn_out / "sample_annotated_locator.png"))
+                self.assertTrue((cn_out / "sample_annotated_locator.png").is_file())
+
+                (cn_out / "tile_cnn.onnx").write_bytes(b"placeholder")
+                out_dets = train_cnn._run_sample_screenshot_inference(sample_img, cn_out)
+                self.assertEqual(out_dets["sample_annotated_locator"], str(cn_out / "sample_annotated_locator.png"))
+                self.assertTrue((cn_out / "sample_annotated_locator.png").is_file())
+
+    def test_train_cnn_stage_dispatch_and_summary_schema(self) -> None:
+        from vision_training import train_cnn
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            smoke_cfg = VISION_DIR / "configs" / "smoke.json"
+            fake_samples = [
+                TileSample(
+                    path=tmp / f"s_{i}.png",
+                    label="1m",
+                    class_idx=1,
+                    base_group=f"g_{i}",
+                    is_rot90l=False,
+                )
+                for i in range(6)
+            ]
+
+            call_order: List[str] = []
+
+            def _fake_tile(*_args, **_kwargs):
+                call_order.append("tile")
+                return {
+                    "best_epoch": 1,
+                    "best_val_acc": 0.9,
+                    "best_val_loss": 0.2,
+                    "checkpoint": "tile_cnn_best.pt",
+                    "onnx": "tile_cnn.onnx",
+                    "onnx_max_abs_diff": 1e-6,
+                    "history": [{"epoch": 1.0, "train_loss": 0.3, "train_acc": 0.8, "val_loss": 0.2, "val_acc": 0.9, "lr": 1e-3}],
+                }
+
+            def _fake_det(*_args, **_kwargs):
+                call_order.append("detector")
+                return {
+                    "best_epoch": 1,
+                    "best_val_loss": 1.1,
+                    "checkpoint": "board_detector_best.pt",
+                    "onnx": "board_detector.onnx",
+                    "onnx_max_abs_diff": {"hm_logits": 1e-6, "box_pred": 1e-6, "cls_logits": 1e-6},
+                    "history": [{"epoch": 1.0, "train_loss": 1.4, "val_loss": 1.1, "lr": 1e-3}],
+                }
+
+            def _fake_loc(*_args, **_kwargs):
+                call_order.append("locator")
+                return {
+                    "best_epoch": 1,
+                    "best_val_loss": 0.8,
+                    "checkpoint": "tile_locator_best.pt",
+                    "onnx": "tile_locator.onnx",
+                    "onnx_max_abs_diff": {"hm_logits": 1e-6, "box_pred": 1e-6},
+                    "history": [{"epoch": 1.0, "train_loss": 1.0, "val_loss": 0.8, "lr": 1e-3}],
+                }
+
+            for stage_arg, expected_order, expected_stage_str in (
+                ("all", ["tile", "detector", "locator"], "all"),
+                ("locator,tile", ["tile", "locator"], "tile,locator"),
+                ("locator", ["locator"], "locator"),
+            ):
+                call_order.clear()
+                out_dir = tmp / f"out_{stage_arg.replace(',', '_')}"
+                with mock.patch.object(train_cnn, "_resolve_device_with_backend", return_value=(types.SimpleNamespace(type="cpu"), "cpu")), mock.patch.object(
+                    train_cnn, "_seed_everything"
+                ), mock.patch.object(
+                    train_cnn, "scan_tile_dataset", return_value=fake_samples
+                ), mock.patch.object(
+                    train_cnn, "_train_tile_stage", side_effect=_fake_tile
+                ), mock.patch.object(
+                    train_cnn, "_train_detector_stage", side_effect=_fake_det
+                ), mock.patch.object(
+                    train_cnn, "train_tile_locator", side_effect=_fake_loc
+                ):
+                    rc = train_cnn.main(
+                        [
+                            "--config",
+                            str(smoke_cfg),
+                            "--stage",
+                            stage_arg,
+                            "--output-dir",
+                            str(out_dir),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(call_order, expected_order)
+                summary = json.loads((out_dir / "training_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["stage"], expected_stage_str)
+                self.assertEqual(summary["stages"], expected_order)
+                self.assertEqual(summary["tile_classifier"] is not None, "tile" in expected_order)
+                self.assertEqual(summary["board_detector"] is not None, "detector" in expected_order)
+                self.assertEqual(summary["tile_locator"] is not None, "locator" in expected_order)
+
+    def test_plot_training_curves_supports_1_to_3_stages(self) -> None:
+        from vision_training import train_cnn
+
+        created_ncols: List[int] = []
+
+        class _FakeAxis:
+            def plot(self, *_a, **_kw):
+                pass
+
+            def set_title(self, *_a, **_kw):
+                pass
+
+            def set_xlabel(self, *_a, **_kw):
+                pass
+
+            def set_ylim(self, *_a, **_kw):
+                pass
+
+            def legend(self, *_a, **_kw):
+                pass
+
+            def grid(self, *_a, **_kw):
+                pass
+
+        class _FakeFig:
+            def tight_layout(self):
+                pass
+
+            def savefig(self, out_path, **_kw):
+                Path(out_path).write_bytes(b"png")
+
+        fake_mpl = types.ModuleType("matplotlib")
+        fake_mpl.use = lambda *_a, **_kw: None
+        fake_plt = types.ModuleType("matplotlib.pyplot")
+
+        def _subplots(_nrows, ncols, **_kw):
+            created_ncols.append(ncols)
+            axes = _FakeAxis() if ncols == 1 else [_FakeAxis() for _ in range(ncols)]
+            return _FakeFig(), axes
+
+        fake_plt.subplots = _subplots
+        fake_plt.close = lambda *_a, **_kw: None
+
+        tile_res = {"history": [{"epoch": 1.0, "train_loss": 0.3, "val_loss": 0.2, "train_acc": 0.8, "val_acc": 0.9}]}
+        det_res = {"history": [{"epoch": 1.0, "train_loss": 1.2, "val_loss": 1.0}]}
+        loc_res = {"history": [{"epoch": 1.0, "train_loss": 0.9, "val_loss": 0.7}]}
+
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(
+            sys.modules, {"matplotlib": fake_mpl, "matplotlib.pyplot": fake_plt}
+        ):
+            tmp = Path(tmpdir)
+            self.assertIsNotNone(train_cnn._plot_training_curves(tmp, None, None, loc_res))
+            self.assertIsNotNone(train_cnn._plot_training_curves(tmp, tile_res, None, loc_res))
+            self.assertIsNotNone(train_cnn._plot_training_curves(tmp, tile_res, det_res, loc_res))
+        self.assertEqual(created_ncols, [1, 3, 4])
+
+    def test_constants_module_is_pure_python_zero_heavy_deps(self) -> None:
+        tree = ast.parse((VISION_DIR / "cnn" / "constants.py").read_text(encoding="utf-8"))
+        imported_roots: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_roots.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_roots.add(node.module.split(".")[0])
+        for forbidden in ("torch", "cv2", "numpy", "onnx", "matplotlib"):
+            self.assertNotIn(forbidden, imported_roots)
 
 
 class TestTpuBackendResolution(unittest.TestCase):
@@ -738,6 +1063,53 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         grads = [p.grad for p in model.parameters() if p.requires_grad]
         self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
 
+    def test_mahjong_locator_cnn_and_loss_forward_backward(self) -> None:
+        import torch
+        from vision_training.cnn.models import MahjongLocatorCNN, MahjongLocatorLoss
+
+        model = MahjongLocatorCNN(
+            base_channels=LOCATOR_BASE_CHANNELS,
+            fpn_channels=LOCATOR_FPN_CHANNELS,
+        )
+        self.assertFalse(hasattr(model, "cls_head"))
+        criterion = MahjongLocatorLoss(hm_weight=1.0, box_weight=2.0, alpha=2.0, beta=4.0)
+
+        x = torch.randn(2, 3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE, dtype=torch.float32)
+        hm_logits, box_pred = model(x)
+        fm = LOCATOR_INPUT_SIZE // LOCATOR_STRIDE
+        self.assertEqual(tuple(hm_logits.shape), (2, 1, fm, fm))
+        self.assertEqual(tuple(box_pred.shape), (2, 4, fm, fm))
+
+        boxes = np.array([[100.0, 200.0, 140.0, 260.0], [300.0, 320.0, 336.0, 372.0]], dtype=np.float32)
+        cls_ids = np.array([1, 34], dtype=np.int64)
+        np_t = encode_centernet_targets(boxes, cls_ids)
+        targets = {
+            k: torch.from_numpy(v).unsqueeze(0).repeat(2, *([1] * v.ndim))
+            for k, v in np_t.items()
+        }
+
+        total, parts = criterion.compute_loss_components((hm_logits, box_pred), targets)
+        self.assertEqual(total.ndim, 0)
+        self.assertEqual(set(parts.keys()), {"hm_loss", "box_loss", "total_loss"})
+        self.assertTrue(torch.isfinite(total).item())
+        self.assertAlmostEqual(float(parts["total_loss"].item()), float(total.item()), places=6)
+        total.backward()
+
+        grads = [p.grad for p in model.parameters() if p.requires_grad]
+        self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+
+        # Zero positive boxes + bfloat16 inputs must stay finite with box_loss == 0.0
+        empty_t = encode_centernet_targets(np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64))
+        empty_targets = {k: torch.from_numpy(v).unsqueeze(0) for k, v in empty_t.items()}
+        hm_bf16 = torch.randn((1, 1, fm, fm), dtype=torch.bfloat16, requires_grad=True)
+        box_bf16 = torch.randn((1, 4, fm, fm), dtype=torch.bfloat16, requires_grad=True)
+        total_empty, parts_empty = criterion.compute_loss_components((hm_bf16, box_bf16), empty_targets)
+        self.assertEqual(total_empty.dtype, torch.float32)
+        self.assertAlmostEqual(float(parts_empty["box_loss"].item()), 0.0, places=6)
+        total_empty.backward()
+        self.assertTrue(torch.isfinite(hm_bf16.grad).all().item())
+        self.assertTrue(torch.isfinite(box_bf16.grad).all().item())
+
     def test_mahjong_detector_cnn_and_loss_forward_backward(self) -> None:
         import torch
         from vision_training.cnn.models import MahjongDetectorCNN, MahjongDetectorLoss
@@ -767,6 +1139,53 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
 
         grads = [p.grad for p in model.parameters() if p.requires_grad]
         self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+
+    def test_mahjong_locator_cnn_and_loss_forward_backward(self) -> None:
+        import torch
+        from vision_training.cnn.models import MahjongLocatorCNN, MahjongLocatorLoss
+
+        model = MahjongLocatorCNN(
+            base_channels=LOCATOR_BASE_CHANNELS,
+            fpn_channels=LOCATOR_FPN_CHANNELS,
+        )
+        self.assertFalse(hasattr(model, "cls_head"))
+        criterion = MahjongLocatorLoss(hm_weight=1.0, box_weight=2.0, alpha=2.0, beta=4.0)
+
+        x = torch.randn(2, 3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE, dtype=torch.float32)
+        hm_logits, box_pred = model(x)
+        fm = LOCATOR_INPUT_SIZE // LOCATOR_STRIDE
+        self.assertEqual(tuple(hm_logits.shape), (2, 1, fm, fm))
+        self.assertEqual(tuple(box_pred.shape), (2, 4, fm, fm))
+
+        boxes = np.array([[100.0, 200.0, 140.0, 260.0], [300.0, 320.0, 336.0, 372.0]], dtype=np.float32)
+        cls_ids = np.array([1, 34], dtype=np.int64)
+        np_t = encode_centernet_targets(boxes, cls_ids)
+        targets = {
+            k: torch.from_numpy(v).unsqueeze(0).repeat(2, *([1] * v.ndim))
+            for k, v in np_t.items()
+        }
+
+        total, parts = criterion.compute_loss_components((hm_logits, box_pred), targets)
+        self.assertEqual(total.ndim, 0)
+        self.assertEqual(set(parts.keys()), {"hm_loss", "box_loss", "total_loss"})
+        self.assertTrue(torch.isfinite(total).item())
+        self.assertAlmostEqual(float(parts["total_loss"].item()), float(total.item()), places=6)
+        total.backward()
+
+        grads = [p.grad for p in model.parameters() if p.requires_grad]
+        self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+
+        # Zero positive boxes + bfloat16 inputs must stay finite with box_loss == 0.0
+        empty_t = encode_centernet_targets(np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64))
+        empty_targets = {k: torch.from_numpy(v).unsqueeze(0) for k, v in empty_t.items()}
+        hm_bf16 = torch.randn((1, 1, fm, fm), dtype=torch.bfloat16, requires_grad=True)
+        box_bf16 = torch.randn((1, 4, fm, fm), dtype=torch.bfloat16, requires_grad=True)
+        total_empty, parts_empty = criterion.compute_loss_components((hm_bf16, box_bf16), empty_targets)
+        self.assertEqual(total_empty.dtype, torch.float32)
+        self.assertAlmostEqual(float(parts_empty["box_loss"].item()), 0.0, places=6)
+        total_empty.backward()
+        self.assertTrue(torch.isfinite(hm_bf16.grad).all().item())
+        self.assertTrue(torch.isfinite(box_bf16.grad).all().item())
 
     def test_detector_loss_fp16_amp_numerical_stability(self) -> None:
         import contextlib
@@ -924,6 +1343,20 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             )
             dets = detector_backend.detect(board_bgr)
             self.assertIsInstance(dets, list)
+
+            # 3) Tile locator ONNX export + cv2.dnn parity ({1, 4} heads only)
+            from vision_training import train_cnn
+            from vision_training.cnn.models import MahjongLocatorCNN
+
+            loc_model = MahjongLocatorCNN(
+                base_channels=LOCATOR_BASE_CHANNELS,
+                fpn_channels=LOCATOR_FPN_CHANNELS,
+            ).eval()
+            loc_onnx_path = tmp_path / "tile_locator.onnx"
+            loc_diffs = train_cnn.export_locator_onnx(loc_model, loc_onnx_path, tol=1e-3)
+            self.assertEqual(set(loc_diffs.keys()), {"hm_logits", "box_pred"})
+            for name, diff in loc_diffs.items():
+                self.assertLess(diff, 1e-3, f"Locator ONNX {name} parity failed: {diff}")
 
     def test_detector_loss_static_masked_parity_zero_boxes_and_bfloat16(self) -> None:
         import torch

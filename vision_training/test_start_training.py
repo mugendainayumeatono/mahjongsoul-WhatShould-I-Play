@@ -630,6 +630,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test_cnn_pipeline.py", names)
+            self.assertIn("mahjongsoul_advisor.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
@@ -1981,11 +1982,6 @@ class TestColabRestApiLauncher(unittest.TestCase):
             ws.close()
 
     def test_config_required_validation_and_external_config_passthrough(self) -> None:
-        # --mode flag must no longer exist
-        with mock.patch.object(sys, "stderr", io.StringIO()):
-            with self.assertRaises(SystemExit):
-                start_training.parse_args(["--mode", "smoke"])
-
         # Missing --config fails fast for normal launch, --package-only, and --target local
         for argv in ([], ["--package-only"], ["--target", "local"]):
             err_buf = io.StringIO()
@@ -1994,10 +1990,30 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("--config", err_buf.getvalue())
 
-        # Built-in smoke and full configs must both validate for all stages
-        for cfg_name in ("smoke.json", "full.json"):
+        # Invalid --stage fails fast with clear error
+        err_stage = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_stage):
+            rc_stage = start_training.main(
+                [
+                    "--package-only",
+                    "--config",
+                    "vision_training/configs/smoke.json",
+                    "--stage",
+                    "tile,unknown",
+                ]
+            )
+        self.assertEqual(rc_stage, 1)
+        self.assertIn("Unsupported stage", err_stage.getvalue())
+
+        # All built-in configs must validate for all stages and comma-separated subsets
+        for cfg_name in (
+            "smoke.json",
+            "full.json",
+            "custom_tile_70epochs.json",
+            "custom_both_100epochs.json",
+        ):
             cfg_path = VISION_DIR / "configs" / cfg_name
-            for stage in ("all", "tile", "detector"):
+            for stage in ("all", "tile", "detector", "locator", "tile,locator", "locator,tile"):
                 start_training.validate_training_config(cfg_path, stage=stage)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2024,12 +2040,35 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_bad, 1)
-            self.assertIn("Missing required parameter", err_bad.getvalue())
+            self.assertIn("Missing required training parameter", err_bad.getvalue())
 
-            # External custom config is bundled as _selected_config.json and patched into notebook
+            # Locator-only config passes --stage locator and fails --stage all
+            locator_cfg = tmp / "locator_only.json"
+            locator_cfg.write_text(
+                json.dumps(
+                    {
+                        "epochs_locator": 4,
+                        "locator_batch_size": 8,
+                        "boards_per_epoch": 32,
+                        "val_boards": 8,
+                        "lr": 0.001,
+                        "seed": 42,
+                        "device": "auto",
+                        "num_workers": 0,
+                        "export_onnx": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            start_training.validate_training_config(locator_cfg, stage="locator")
+            with self.assertRaises(ValueError):
+                start_training.validate_training_config(locator_cfg, stage="all")
+
+            # External custom config + comma-separated stage subset is normalized & patched into notebook
             custom_cfg = tmp / "custom_exp.json"
             custom_payload = json.loads((VISION_DIR / "configs" / "smoke.json").read_text(encoding="utf-8"))
             custom_payload["epochs_tile"] = 12
+            custom_payload["epochs_locator"] = 7
             custom_cfg.write_text(json.dumps(custom_payload), encoding="utf-8")
 
             rc_ext = start_training.main(
@@ -2038,7 +2077,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     "--config",
                     str(custom_cfg),
                     "--stage",
-                    "all",
+                    "locator,tile,locator",
                     "--data-dir",
                     str(data_dir),
                     "--build-dir",
@@ -2048,9 +2087,11 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(rc_ext, 0)
             with zipfile.ZipFile(build_dir / "mahjong_cnn_bundle.zip", "r") as zf:
                 names = set(zf.namelist())
+                self.assertIn("mahjongsoul_advisor.py", names)
                 self.assertIn(start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME, names)
                 packed_custom = json.loads(zf.read(start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME).decode("utf-8"))
                 self.assertEqual(packed_custom["epochs_tile"], 12)
+                self.assertEqual(packed_custom["epochs_locator"], 7)
             nb_blob = "\n".join(
                 "".join(c.get("source", []))
                 for c in json.loads((build_dir / "colab_train_cnn.ipynb").read_text(encoding="utf-8")).get("cells", [])
@@ -2060,8 +2101,17 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 f'TRAIN_CONFIG = "{start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME}"',
                 nb_blob,
             )
+            self.assertIn('STAGE = "tile,locator"', nb_blob)
 
-            # Local training forwards --config directly to train_cnn.py
+            # Remote script normalizes comma-separated stage subsets in canonical order
+            remote_script = start_training.build_remote_training_script(
+                config_path="vision_training/configs/smoke.json",
+                stage="locator,tile",
+            )
+            ast.parse(remote_script, filename="remote_subset.py")
+            self.assertIn("STAGE = 'tile,locator'", remote_script)
+
+            # Local training forwards --config and normalized --stage directly to train_cnn.py
             with mock.patch("vision_training.start_training.importlib.util.find_spec", return_value=object()), mock.patch(
                 "vision_training.start_training.subprocess.run"
             ) as mock_run:
@@ -2073,7 +2123,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         "--config",
                         str(custom_cfg),
                         "--stage",
-                        "tile",
+                        "locator,tile",
                         "--data-dir",
                         str(data_dir),
                         "--build-dir",
@@ -2084,7 +2134,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             called_cmd = mock_run.call_args[0][0]
             self.assertIn("--config", called_cmd)
             self.assertEqual(called_cmd[called_cmd.index("--config") + 1], str(custom_cfg))
-            self.assertNotIn("--mode", called_cmd)
+            self.assertEqual(called_cmd[called_cmd.index("--stage") + 1], "tile,locator")
 
     def test_unified_accelerator_exact_colab_names_and_tpu_specs(self) -> None:
         # --variant flag must no longer exist; GPU/TPU/CPU share --accelerator

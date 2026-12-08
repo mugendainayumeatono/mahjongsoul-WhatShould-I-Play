@@ -1,6 +1,9 @@
-"""Constants for Mahjong Soul from-scratch CNN classifier and board detector."""
+"""Constants and pure-Python stage/config validators for Mahjong Soul from-scratch CNNs."""
 
-from typing import Dict, Tuple
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 TILE_CLASSES: Tuple[str, ...] = (
     "0m", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m",
@@ -31,7 +34,226 @@ TILE_INPUT_SIZE: int = 64
 DETECTOR_INPUT_SIZE: int = 640
 DETECTOR_STRIDE: int = 4
 
+LOCATOR_INPUT_SIZE: int = DETECTOR_INPUT_SIZE
+LOCATOR_STRIDE: int = DETECTOR_STRIDE
+LOCATOR_BASE_CHANNELS: int = 32
+LOCATOR_FPN_CHANNELS: int = 96
+LOCATOR_OUTPUT_NAMES: Tuple[str, ...] = ("hm_logits", "box_pred")
+
 NORM_MEAN: float = 0.5
 NORM_STD: float = 0.5
 
 DEFAULT_PAD_COLOR: Tuple[int, int, int] = (28, 38, 48)
+
+# Shared pure-Python training stage & config schema (zero torch/cv2/numpy deps)
+VALID_TRAINING_STAGES: Tuple[str, ...] = ("tile", "detector", "locator")
+
+COMMON_TRAINING_PARAMS: Tuple[str, ...] = (
+    "lr",
+    "seed",
+    "device",
+    "num_workers",
+    "export_onnx",
+)
+TILE_TRAINING_PARAMS: Tuple[str, ...] = (
+    "epochs_tile",
+    "batch_size",
+)
+DETECTOR_TRAINING_PARAMS: Tuple[str, ...] = (
+    "epochs_detector",
+    "boards_per_epoch",
+    "val_boards",
+    "detector_batch_size",
+)
+LOCATOR_TRAINING_PARAMS: Tuple[str, ...] = (
+    "epochs_locator",
+    "boards_per_epoch",
+    "val_boards",
+    "locator_batch_size",
+)
+ALLOWED_CONFIG_KEYS: Tuple[str, ...] = (
+    "epochs_tile",
+    "epochs_detector",
+    "epochs_locator",
+    "boards_per_epoch",
+    "val_boards",
+    "batch_size",
+    "detector_batch_size",
+    "locator_batch_size",
+    "lr",
+    "seed",
+    "device",
+    "num_workers",
+    "export_onnx",
+)
+POSITIVE_INT_CONFIG_KEYS = frozenset(
+    {
+        "epochs_tile",
+        "epochs_detector",
+        "epochs_locator",
+        "boards_per_epoch",
+        "val_boards",
+        "batch_size",
+        "detector_batch_size",
+        "locator_batch_size",
+    }
+)
+
+
+def parse_training_stages(stage_spec: Union[str, Sequence[str]]) -> Tuple[str, ...]:
+    """Parse a stage spec ('all', single stage, or comma-separated subset) into canonical order.
+
+    Canonical order is always ('tile', 'detector', 'locator') with duplicates removed.
+    """
+    if isinstance(stage_spec, str):
+        raw = stage_spec.strip()
+        if not raw:
+            raise ValueError(
+                "Training stage must not be empty "
+                f"(expected 'all', one of {', '.join(VALID_TRAINING_STAGES)}, "
+                "or a comma-separated subset like 'tile,locator')."
+            )
+        raw_tokens = [tok.strip().lower() for tok in raw.split(",")]
+        if any(not tok for tok in raw_tokens):
+            raise ValueError(
+                f"Invalid empty stage entry in {stage_spec!r} "
+                f"(expected 'all', one of {', '.join(VALID_TRAINING_STAGES)}, "
+                "or a comma-separated subset like 'tile,locator')."
+            )
+    elif isinstance(stage_spec, (list, tuple, set)):
+        if not stage_spec:
+            raise ValueError("Training stage sequence must not be empty.")
+        raw_tokens = []
+        for item in stage_spec:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"Invalid stage entry: {item!r}")
+            raw_tokens.append(item.strip().lower())
+    else:
+        raise ValueError(f"Unsupported stage specification type: {type(stage_spec).__name__}")
+
+    selected = set()
+    for token in raw_tokens:
+        if token == "all":
+            selected.update(VALID_TRAINING_STAGES)
+        elif token in VALID_TRAINING_STAGES:
+            selected.add(token)
+        else:
+            raise ValueError(
+                f"Unsupported stage {token!r} in {stage_spec!r} "
+                f"(expected 'all', one of {', '.join(VALID_TRAINING_STAGES)}, "
+                "or a comma-separated subset like 'tile,locator')."
+            )
+
+    return tuple(stage for stage in VALID_TRAINING_STAGES if stage in selected)
+
+
+def format_training_stages(stage_spec: Union[str, Sequence[str]]) -> str:
+    """Return canonical stage CLI string ('all' when all 3 stages are selected, else comma-joined)."""
+    stages = parse_training_stages(stage_spec)
+    if stages == VALID_TRAINING_STAGES:
+        return "all"
+    return ",".join(stages)
+
+
+def required_training_params_for_stage(stage: Union[str, Sequence[str]]) -> Tuple[str, ...]:
+    """Return the deduplicated required training parameter keys for the given stage spec."""
+    stages = parse_training_stages(stage)
+    required: List[str] = []
+    seen = set()
+
+    def _extend_unique(keys: Tuple[str, ...]) -> None:
+        for key in keys:
+            if key not in seen:
+                required.append(key)
+                seen.add(key)
+
+    if "tile" in stages:
+        _extend_unique(TILE_TRAINING_PARAMS)
+    if "detector" in stages:
+        _extend_unique(DETECTOR_TRAINING_PARAMS)
+    if "locator" in stages:
+        _extend_unique(LOCATOR_TRAINING_PARAMS)
+    _extend_unique(COMMON_TRAINING_PARAMS)
+    return tuple(required)
+
+
+def validate_training_config(
+    cfg: Dict[str, Any],
+    stage: Union[str, Sequence[str]] = "all",
+    *,
+    check_required: bool = True,
+    source_label: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate training parameter dict keys, types, ranges, and stage-required completeness."""
+    stages = parse_training_stages(stage)
+    stage_display = format_training_stages(stages)
+    src_suffix = f" in '{source_label}'" if source_label else ""
+
+    if not isinstance(cfg, dict):
+        raise ValueError(
+            f"Training config{src_suffix} must be a JSON object mapping parameter names to values."
+        )
+
+    unknown = sorted(set(cfg.keys()) - set(ALLOWED_CONFIG_KEYS))
+    if unknown:
+        raise ValueError(
+            f"Unknown training parameter(s){src_suffix}: {', '.join(unknown)}. "
+            f"Allowed keys: {', '.join(ALLOWED_CONFIG_KEYS)}."
+        )
+
+    if check_required:
+        required_keys = required_training_params_for_stage(stages)
+        missing = [k for k in required_keys if cfg.get(k) is None]
+        if missing:
+            raise ValueError(
+                f"Missing required training parameter(s){src_suffix} for stage '{stage_display}': "
+                f"{', '.join(missing)}. Provide them via --config <json> and/or CLI arguments."
+            )
+
+    normalized: Dict[str, Any] = {}
+    for key, val in cfg.items():
+        if val is None:
+            continue
+        if key in POSITIVE_INT_CONFIG_KEYS:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(
+                    f"Training parameter '{key}' must be an integer >= 1 (got {val!r})."
+                )
+            normalized[key] = int(val)
+        elif key == "seed":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(
+                    f"Training parameter 'seed' must be an integer (got {val!r})."
+                )
+            normalized[key] = int(val)
+        elif key == "num_workers":
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(
+                    f"Training parameter 'num_workers' must be an integer >= 0 (got {val!r})."
+                )
+            normalized[key] = int(val)
+        elif key == "lr":
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValueError(
+                    f"Training parameter 'lr' must be a finite number > 0 (got {val!r})."
+                )
+            normalized[key] = float(val)
+        elif key == "device":
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"Training parameter 'device' must be a non-empty string (got {val!r})."
+                )
+            normalized[key] = val.strip()
+        elif key == "export_onnx":
+            if not isinstance(val, bool):
+                raise ValueError(
+                    f"Training parameter 'export_onnx' must be a boolean (got {val!r})."
+                )
+            normalized[key] = bool(val)
+
+    return normalized

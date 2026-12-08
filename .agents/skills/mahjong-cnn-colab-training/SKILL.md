@@ -2,7 +2,7 @@
 name: mahjong-cnn-colab-training
 description: >-
   Project-specific operational runbook for training Mahjong Soul CNN models
-  (MahjongTileCNN & MahjongDetectorCNN) via vision_training/start_training.py
+  (MahjongTileCNN, MahjongDetectorCNN & MahjongLocatorCNN) via vision_training/start_training.py
   on Google Colab REST API using separated code (mahjong_cnn_bundle.zip) and
   Google Drive dataset (data_set.zip via rclone). Use when the user asks to
   train or retrain the vision CNN models, create a custom training config,
@@ -12,7 +12,7 @@ description: >-
 
 # 雀魂 CNN 模型 Colab 端到端训练操作手册
 
-适用于本仓库 `vision_training/` 下从零训练 `MahjongTileCNN`（38 类单牌分类器）与 `MahjongDetectorCNN`（37 类 CenterNet-FPN 全盘检测器）的标准端到端云端训练流程。
+适用于本仓库 `vision_training/` 下从零训练 `MahjongTileCNN`（38 类单牌分类器）、`MahjongDetectorCNN`（37 类 CenterNet-FPN 全盘检测器）与 `MahjongLocatorCNN`（无类别 CenterNet-FPN 麻将牌定位器）的标准端到端云端训练流程。
 
 ## 核心架构约定（必守）
 
@@ -34,22 +34,23 @@ description: >-
 ### 1.1 训练配置选择与自定义配置文件生成
 
 若用户未提及训练参数，必须先向用户确认选用哪种方式：
-- **预设 `full.json`**（`vision_training/configs/full.json`）：正式全量训练（60 轮单牌 + 40 轮检测器 × 400 棋盘）。
-- **预设 `smoke.json`**（`vision_training/configs/smoke.json`）：冒烟验证（5 轮单牌 + 3 轮检测器 × 64 棋盘，T4 约 1 分钟）。
+- **预设 `full.json`**（`vision_training/configs/full.json`）：正式全量训练（60 轮单牌 + 40 轮检测器 + 40 轮定位器 × 400 棋盘）。
+- **预设 `smoke.json`**（`vision_training/configs/smoke.json`）：冒烟验证（5 轮单牌 + 3 轮检测器 + 3 轮定位器 × 64 棋盘，T4 约 1–2 分钟）。
 - **用户单独指定 config 参数**：
   1. 先读取 `vision_training/configs/full.json` 与 `vision_training/configs/smoke.json` 作为参考基线，核对所选 `--stage` 必需的全部参数：
      - **公共必需参数（所有 stage）**：`lr`（`> 0` 浮点数）、`seed`（整数）、`device`（非空字符串，通常 `"auto"`）、`num_workers`（`>= 0` 整数）、`export_onnx`（布尔值）。
-     - **单牌分类器必需参数（`stage` 为 `all` 或 `tile`）**：`epochs_tile`（`>= 1` 整数）、`batch_size`（`>= 1` 整数）。
-     - **全盘检测器必需参数（`stage` 为 `all` 或 `detector`）**：`epochs_detector`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数）、`val_boards`（`>= 1` 整数）、`detector_batch_size`（`>= 1` 整数）。
+     - **单牌分类器必需参数（包含 `tile` 或 `all`）**：`epochs_tile`（`>= 1` 整数）、`batch_size`（`>= 1` 整数）。
+     - **全盘检测器必需参数（包含 `detector` 或 `all`）**：`epochs_detector`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数）、`val_boards`（`>= 1` 整数）、`detector_batch_size`（`>= 1` 整数）。
+     - **麻将牌定位器必需参数（包含 `locator` 或 `all`）**：`epochs_locator`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数，与检测器共用）、`val_boards`（`>= 1` 整数，与检测器共用）、`locator_batch_size`（`>= 1` 整数）。
   2. **逐项检查缺失参数并持续向用户确认**：对照上述必需键，列出用户尚未指定的参数（可附上 `full.json` / `smoke.json` 中的参考值方便决策），**严禁未经确认擅自默默补齐缺省值**；必须继续与用户确认，直到全部必需参数齐备。
   3. **创建新配置文件并校验完整性**：在 `vision_training/configs/` 下新建 JSON 配置文件（如 `vision_training/configs/<custom_name>.json`，不覆盖 `full.json` 与 `smoke.json`），将全部确认后的参数写入，并校验配置文件格式与参数完备性（运行 `validate_training_config` 校验通过，确认无缺项、无非法类型或未知键）：
      ```bash
-     .venv/bin/python -c "from pathlib import Path; from vision_training.start_training import validate_training_config; print(validate_training_config(Path('vision_training/configs/<custom_name>.json'), stage='<all|tile|detector>'))"
+     .venv/bin/python -c "from pathlib import Path; from vision_training.start_training import validate_training_config; print(validate_training_config(Path('vision_training/configs/<custom_name>.json'), stage='<all|tile|detector|locator|tile,locator>'))"
      ```
 
 ### 1.2 其余启动项与 GPU 缺货回退策略（均须事先确认）
 
-1. **训练阶段（`--stage`）**：`all`（默认，单牌 + 检测器）、`tile`（仅单牌）或 `detector`（仅检测器）。
+1. **训练阶段（`--stage`）**：`all`（默认，依次训练 `tile -> detector -> locator`）、`tile`（仅单牌）、`detector`（仅全盘检测器）、`locator`（仅牌位置定位器）或逗号分隔子集（如 `tile,locator`）。
 2. **数据集是否需要重新打包上传 Drive**：
    - 无新切片：直接复用 Drive 现有的 `gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip`（跳过步骤 3）。
    - 本地 `vision_training/data_set/` 有新增或清洗：需先执行步骤 3 生成并更新 Drive 上的 `data_set.zip`。
@@ -116,7 +117,7 @@ description: >-
    set -o pipefail
    .venv/bin/python -u vision_training/start_training.py \
      --config vision_training/configs/<config_name>.json \
-     --stage <all|tile|detector> \
+     --stage <all|tile|detector|locator|tile,locator> \
      --drive-mount-method rclone \
      --accelerator <A100|L4|G4|T4|V5E1|V6E1|NONE|AUTO> \
      2>&1 | tee <scratch_dir>/colab_train.log
@@ -137,18 +138,18 @@ description: >-
    - PyTorch CUDA 或 TPU（`torch_tpu` / `torch_xla`）可用，各阶段训练无 `NaN`/异常中断，ONNX vs PyTorch 数值一致性最大误差均 `< 1e-3`。
    - 成功下载并解压 `mahjong_cnn_outputs.zip` 至 `vision_training/outputs/`，且日志末尾出现 `Releasing Colab runtime: ...`。
 2. **产物与指标汇报**：
-   - 检查 `vision_training/outputs/` 包含：`tile_cnn.onnx`、`board_detector.onnx`（按 `--stage`）、`labels.json`、`training_summary.json`、`training_curves.png`、`sample_annotated_detector.png` 及 `.pt` 权重。
-   - 读取 `vision_training/outputs/training_summary.json`，向用户汇报：总样本数与 train/val 划分、单牌分类器最佳 `val_acc` / `val_loss`、检测器最佳 `val_loss`（`hm`/`box`/`cls`）、ONNX 数值误差、总耗时与实际使用的加速设备/后端（`device` / `device_backend`）。
+   - 检查 `vision_training/outputs/` 包含：`tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`（按 `--stage`）、`labels.json`、`training_summary.json`、`training_curves.png`、`sample_annotated_detector.png`、`sample_annotated_locator.png` 及 `.pt` 权重。
+   - 读取 `vision_training/outputs/training_summary.json`，向用户汇报：总样本数与 train/val 划分、单牌分类器最佳 `val_acc` / `val_loss`、检测器最佳 `val_loss`（`hm`/`box`/`cls`）、定位器最佳 `val_loss`（`hm`/`box`）、ONNX 数值误差、总耗时与实际使用的加速设备/后端（`device` / `device_backend`）。
 3. **本地 OpenCV DNN 冒烟推理验证**（无需 PyTorch）：
    ```bash
    .venv/bin/python vision_training/infer_screenshot.py \
      --image "test_data/测试图_12.png" \
-     --mode detector \
-     --detector-model vision_training/outputs/board_detector.onnx \
+     --mode locator \
+     --locator-model vision_training/outputs/tile_locator.onnx \
      --tile-model vision_training/outputs/tile_cnn.onnx \
-     --out <scratch_dir>/smoke_detector_vis.png
+     --out <scratch_dir>/smoke_locator_vis.png
    ```
-   - 确认退出码 `0` 且输出有效 PNG，验证后清理临时图片。
+   - 确认退出码 `0` 且输出有效 PNG，验证后清理临时图片（如训练了 `detector`，也可用 `--mode detector --detector-model vision_training/outputs/board_detector.onnx` 冒烟验证）。
 
 ---
 

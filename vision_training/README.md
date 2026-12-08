@@ -183,7 +183,10 @@ vision_training/
   - 输入：letterbox 至 `640×640` RGB。
   - 结构：4 阶段从零初始化残差编码器（`C2..C5`）+ FPN（`96` 通道，最近邻上采样至步长 `stride=4` 的 `160×160` 特征图 `P2`）+ 三个检测头：`hm_head`（1 通道中心点热力图）、`box_head`（4 通道中心偏移与宽高对数回归）、`cls_head`（37 通道 MPSZ 分类）。
   - 合成训练棋盘（`vision_training/cnn/synthetic_board.py`）：动态拼装多尺度手牌、四家牌河（含横置立直牌与摸切暗化）、副露、宝牌指示带、散落多尺度牌（`20–76px`）及 `bad` 难负样本干扰块（无正框监督）。
-- **OpenCV DNN 兼容 ONNX 导出**：训练脚本导出 `opset_version=13` 的 `tile_cnn.onnx` 与 `board_detector.onnx`（避免 `AdaptiveAvgPool2d` 与动态算子），并自动校验 `cv2.dnn.readNetFromONNX` 与 PyTorch 数值一致性（误差 `< 1e-3`）。
+- **无类别全盘麻将牌定位器 (`MahjongLocatorCNN`, `vision_training/cnn/models.py`)**
+  - 输入：letterbox 至 `640×640` RGB。
+  - 结构：与 `MahjongDetectorCNN` 同规格的 4 阶段从零初始化残差骨干（`base_channels=32`）+ FPN（`fpn_channels=96`，步长 `stride=4` 的 `160×160` 特征图 `P2`），但**仅保留两个定位头**：`hm_head`（1 通道牌中心点热力图）与 `box_head`（4 通道中心偏移与宽高对数回归），**不含牌面分类头（`cls_head`）**；损失函数为 FP32 静态形状 CenterNet Focal + 掩码 Smooth-L1（`MahjongLocatorLoss`），专注检测全盘所有麻将牌位置，随后由 `MahjongTileCNN` 识别牌面。
+- **OpenCV DNN 兼容 ONNX 导出**：训练脚本导出 `opset_version=13` 的 `tile_cnn.onnx`、`board_detector.onnx` 与 `tile_locator.onnx`（避免 `AdaptiveAvgPool2d` 与动态算子），并自动校验 `cv2.dnn.readNetFromONNX` 与 PyTorch 数值一致性（误差 `< 1e-3`）。
 
 ### 2. 一键打包与 Colab REST API 自动化训练 (`start_training.py`)
 
@@ -220,9 +223,11 @@ python vision_training/start_training.py --config vision_training/configs/full.j
 # 3.1 加速卡不可用或分配超时时自动等待重试（默认每 30 秒重试 1 次、最多重试 50 次；--wait-retries 0 可关闭重试）
 python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V6E1 --drive-mount-method rclone --wait-interval 30 --wait-retries 50
 
-# 4. 仅训练单牌分类器或全盘检测器，或仅在远端执行单测后退出（不开始真正训练）
+# 4. 指定训练单个或多个模型阶段（支持 tile / detector / locator / all 或逗号子集如 tile,locator），或仅在远端执行单测后退出
 python vision_training/start_training.py --config vision_training/configs/full.json --stage tile
 python vision_training/start_training.py --config vision_training/configs/full.json --stage detector
+python vision_training/start_training.py --config vision_training/configs/full.json --stage locator
+python vision_training/start_training.py --config vision_training/configs/full.json --stage tile,locator
 python vision_training/start_training.py --run-remote-tests
 
 # 5. 复用已有运行时或训练后保留运行时（--runtime-name / --keep-runtime）
@@ -247,17 +252,17 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 
 #### 2.2.1 训练参数配置文件（`vision_training/configs/`）
 
-`train_cnn.py` 已移除 `--mode` 与全部训练超参数内置默认值，改为通过 JSON 配置文件 + 命令行覆盖的方式提供参数，**缺少任意必需训练参数将直接报错退出**：
+`train_cnn.py` 已移除全部训练超参数内置默认值，改为通过 JSON 配置文件 + 命令行覆盖的方式提供参数，**缺少任意必需训练参数将直接报错退出**；`--stage` 支持 `tile`、`detector`、`locator`、`all`（依次训练全部 3 个模型：`tile -> detector -> locator`）以及逗号分隔子集（如 `tile,locator`，自动去重并按规范顺序执行）：
 
-- `vision_training/configs/smoke.json`：冒烟验证配置（单牌 5 epoch、检测器 3 epoch × 64 合成图/轮、验证 16 图、`batch_size=64`、`detector_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=0`、`export_onnx=true`）。
-- `vision_training/configs/full.json`：完整训练配置（单牌 60 epoch、检测器 40 epoch × 400 合成图/轮、验证 60 图、`batch_size=64`、`detector_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=2`、`export_onnx=true`）。
-- **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 的 `--config` 会先在本地校验配置文件完整性，并将配置打包透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
+- `vision_training/configs/smoke.json`：冒烟验证配置（单牌 5 epoch、检测器 3 epoch、定位器 3 epoch × 64 合成图/轮、验证 16 图、`batch_size=64`、`detector_batch_size=8`、`locator_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=0`、`export_onnx=true`）。
+- `vision_training/configs/full.json`：完整训练配置（单牌 60 epoch、检测器 40 epoch、定位器 40 epoch × 400 合成图/轮、验证 60 图、`batch_size=64`、`detector_batch_size=8`、`locator_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=2`、`export_onnx=true`）。
+- **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--epochs-detector`、`--epochs-locator`、`--locator-batch-size`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 与 `train_cnn.py` 复用 `vision_training/cnn/constants.py` 的同一套纯 Python 校验逻辑，先在本地校验配置文件完整性再透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
 
 打包及下载产物路径（代码与数据集分离打包，均已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
+- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`mahjongsoul_advisor.py`、`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
 - `vision_training/build/data_set.zip`：**独立数据集压缩包**，按 `<class>/<img.png>` 存放 `data_dir` 下的类别切片图像（若本地 `data_dir` 含 0 张图像，仍会生成合法的空 `data_set.zip` 并输出提示日志，确保 `--package-only` 始终产出完整的 3 个文件）。远端与 Notebook 解压器均具备 Zip-Slip 路径穿越校验，且同时兼容 `<class>/<img.png>`、`data_set/<class>/<img.png>` 与 `vision_training/data_set/<class>/<img.png>` 三种目录布局。
 - `vision_training/build/colab_train_cnn.ipynb`：按 `--config` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
-- `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json`、`training_summary.json` 等）。
+- `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json`、`training_summary.json`、`training_curves.png` 等）。
 
 #### 2.3 Google Drive 挂载方式选择（`drive.mount()` vs `rclone`）与 `rclone` 配置说明
 
@@ -338,12 +343,12 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 
 1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `G4` / `A100`）** 或 **TPU（`V5E1` / `V6E1`）**。
 2. 按顺序运行 Cell 2 – Cell 6：
-   - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE` / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU (`torch.cuda.is_available()`) 或 TPU（自动探测/按需安装 `torch_tpu` / `torch_xla[tpu]`）、安装 `onnx`。
+   - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE`（`"all"`、`"tile"`、`"detector"`、`"locator"` 或逗号子集如 `"tile,locator"`） / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU (`torch.cuda.is_available()`) 或 TPU（自动探测/按需安装 `torch_tpu` / `torch_xla[tpu]`）、安装 `onnx`。
    - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载纯代码包 `mahjong_cnn_bundle.zip`（`/content/` → `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip` → `files.upload()`）并安全解压至 `/content/mahjong_cnn_work/`；随后按优先级加载数据集至 `vision_training/data_set/`：本地 `/content/data_set.zip` → Drive `data_set.zip`（`{DRIVE_PROJECT_DIR}/data_set.zip`、`{DRIVE_DATA_DIR}` 若为 `.zip`、`{DRIVE_DATA_DIR}.zip`、`{DRIVE_DATA_DIR}/data_set.zip`，`rclone` 模式自动使用 `rclone copyto` 高速拉取并校验 Zip-Slip 解压）→ 未打包 Drive 目录回退 → 网页端手动上传 `data_set.zip`。
    - **Cell 4**：运行 `vision_training/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
    - **Cell 5**：实时流式执行 `vision_training/train_cnn.py` 完成训练与 ONNX 导出。
-   - **Cell 6**：内联展示 `training_curves.png` 与示例截图检测图，打包 `mahjong_cnn_outputs.zip` 同步到 Google Drive 并触发浏览器下载。
-3. 将下载或同步得到的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`labels.json` 等，目录已加入 `.gitignore`）解压至本地 `vision_training/outputs/`。
+   - **Cell 6**：内联展示 `training_curves.png` 与示例截图检测图（含 `sample_annotated_detector.png`、`sample_annotated_locator.png`、`sample_annotated_hybrid.png`），打包 `mahjong_cnn_outputs.zip` 同步到 Google Drive 并触发浏览器下载。
+3. 将下载或同步得到的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json` 等，目录已加入 `.gitignore`）解压至本地 `vision_training/outputs/`。
 
 ### 4. 本地 ONNX 推理与接入主程序 (`infer_screenshot.py` / `mahjongsoul_advisor.py`)
 
@@ -364,8 +369,17 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
   --mode hybrid `
   --tile-model "vision_training/outputs/tile_cnn.onnx"
 
-# 3. 在主程序 advisor 中启用 CNN 单牌分类器（支持 --image 与 --watch）
+# 3. 两阶段定位器 + 单牌分类器推理（通过 infer_screenshot.py 或主程序 advisor）
+.venv\Scripts\python.exe vision_training\infer_screenshot.py `
+  --image "test_data/测试图_12.png" `
+  --mode locator `
+  --locator-model "vision_training/outputs/tile_locator.onnx" `
+  --tile-model "vision_training/outputs/tile_cnn.onnx" `
+  --out "debug_output/cnn_locator_vis.png"
+
+# 4. 在主程序 advisor 中启用 CNN 单牌分类器（支持 --image 与 --watch；叠加 --locator-model 启用两阶段 CNN 定位与牌面识别）
 .venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --cnn-model "vision_training/outputs/tile_cnn.onnx"
+.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --locator-model "vision_training/outputs/tile_locator.onnx" --cnn-model "vision_training/outputs/tile_cnn.onnx"
 ```
 
 ### 5. 数据集扩充与精度提升建议

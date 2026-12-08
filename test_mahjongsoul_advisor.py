@@ -11,6 +11,7 @@ import ctypes
 import dataclasses
 import io
 import itertools
+import json
 import math
 import os
 import random
@@ -4802,6 +4803,610 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertAlmostEqual(clock[0] - t0, 8.0285, places=4)
             self.assertIn("识别耗时: 28.5 ms", buf.getvalue())
+
+
+class TestCnnLocatorAndIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.clf = rm.RiichiTileClassifier()
+        cls.chipeng_full = _read_bgr(TEST_DATA_DIR / "下家&对家副露.png")
+        cls.minggan_full = _read_bgr(TEST_DATA_DIR / "自家副露_明杆.png")
+        cls.t12_full = _read_bgr(TEST_DATA_DIR / "测试图_12.png")
+        cls.riichi_r_full = _read_bgr(TEST_DATA_DIR / "下家立直.png")
+        cls.riichi_a_full = _read_bgr(TEST_DATA_DIR / "对家立直.png")
+
+    def _build_gt_boxes_and_stub_classifier(
+        self,
+        img_name: str,
+        img_bgr: np.ndarray,
+        *,
+        omit_face_down_boxes: bool = False,
+        extra_boxes: Optional[List[rm.LocatorBox]] = None,
+    ) -> Tuple[List[rm.LocatorBox], object]:
+        """从已知真实截图与 EXPECTED_TEST_DATA 构造确定性定位框和按图块匹配的桩分类器。"""
+        exp = EXPECTED_TEST_DATA[img_name]
+        cv_res = rm.analyze_mahjong_image(img_bgr, classifier=self.clf, compute_advice=False)
+        sx1, sy1, sx2, sy2 = cv_res.stage_rect
+        stage = img_bgr[sy1:sy2, sx1:sx2]
+        cq = np.array(cv_res.compass_quad_stage, dtype=np.float32)
+        warp_ctx = rm._build_table_warp_context(stage, cq, canvas_size=2400)
+        assert warp_ctx is not None
+        seat_meta = {s: (rc, se) for s, rc, se in rm._LOCATOR_SEAT_CONFIGS}
+
+        boxes: List[rm.LocatorBox] = []
+        # 记录每个预期裁剪切片对应的真实 MPSZ 标签（按像素字节哈希精确映射，避免依赖平台字体或外部模型权重）
+        crop_label_map: Dict[bytes, str] = {}
+
+        # 1) Hand boxes & true labels
+        for t, gt_code in zip(cv_res.tiles, exp["hand_codes"]):
+            x1, y1, x2, y2 = t.bbox_stage
+            boxes.append(rm.LocatorBox(float(x1), float(y1), float(x2), float(y2), 0.96))
+            crop = stage[y1:y2, x1:x2]
+            crop_label_map[crop.tobytes()] = str(gt_code)
+
+        # 2) Four rivers boxes & true labels
+        for seat in rm.RIVER_SEAT_ORDER:
+            rot_code, south_edge = seat_meta[seat]
+            for dt, gt_code in zip(cv_res.rivers[seat].tiles, exp["rivers"][seat]):
+                x1, y1, x2, y2 = dt.bbox_stage
+                boxes.append(rm.LocatorBox(float(x1), float(y1), float(x2), float(y2), 0.93))
+                proj = rm._project_stage_box_to_seat(
+                    (float(x1), float(y1), float(x2), float(y2)),
+                    warp_ctx.H_mat, rot_code, warp_ctx.canvas_size, warp_ctx.center, warp_ctx.square_size,
+                )
+                assert proj is not None
+                _, clean_c, _, _ = rm._extract_locator_warped_tile_crop(
+                    stage, warp_ctx, dt.bbox_stage, proj, rot_code, south_edge, rotate_90cw=dt.is_riichi
+                )
+                crop_label_map[clean_c.tobytes()] = str(gt_code)
+
+        # 3) Four melds boxes & true labels
+        for seat in rm.RIVER_SEAT_ORDER:
+            rot_code, south_edge = seat_meta[seat]
+            exp_melds_seat = exp["melds"][seat]
+            for grp, (mtype, mpsz_str, _called) in zip(cv_res.melds[seat].melds, exp_melds_seat):
+                # Parse mpsz_str (e.g. "406p", "2222p", "3333z") into ordered codes matching grp.tiles
+                suit_ch = mpsz_str[-1]
+                digits = list(mpsz_str[:-1])
+                tile_codes = [f"{d}{suit_ch}" for d in digits]
+                # For chi (distinct digits), map called tile -> _called and remaining upright tiles -> remaining codes
+                non_called_codes = list(tile_codes)
+                if _called is not None and _called in non_called_codes:
+                    non_called_codes.remove(str(_called))
+                non_called_iter = iter(non_called_codes)
+                for mt in grp.tiles:
+                    if mt.is_face_down and omit_face_down_boxes:
+                        continue
+                    x1, y1, x2, y2 = mt.bbox_stage
+                    boxes.append(rm.LocatorBox(float(x1), float(y1), float(x2), float(y2), 0.91))
+                    if mt.is_face_down:
+                        continue
+                    proj = rm._project_stage_box_to_seat(
+                        (float(x1), float(y1), float(x2), float(y2)),
+                        warp_ctx.H_mat, rot_code, warp_ctx.canvas_size, warp_ctx.center, warp_ctx.square_size,
+                    )
+                    assert proj is not None
+                    _, clean_c, _, _ = rm._extract_locator_warped_tile_crop(
+                        stage, warp_ctx, mt.bbox_stage, proj, rot_code, south_edge,
+                        rotate_90cw=bool(mt.is_called or mt.is_kakan_added),
+                    )
+                    if len(set(digits)) == 1:
+                        gt_mcode = tile_codes[0]
+                    elif mt.is_called and _called is not None:
+                        gt_mcode = str(_called)
+                    else:
+                        gt_mcode = next(non_called_iter, tile_codes[0])
+                    crop_label_map[clean_c.tobytes()] = gt_mcode
+
+        if extra_boxes:
+            boxes.extend(extra_boxes)
+
+        class _MapStubClassifier:
+            def _predict_probs_summary(self, crop_bgr: np.ndarray):
+                if crop_bgr is None or crop_bgr.size == 0:
+                    return rm.CNN_BAD_CLASS, 1.0, 1.0, "5z", 0.05, True
+                code = crop_label_map.get(crop_bgr.tobytes())
+                if code is None:
+                    # 未知/牌背/背景切片返回高 bad_prob
+                    return rm.CNN_BAD_CLASS, 0.92, 0.92, "5z", 0.05, True
+                return code, 0.97, 0.01, code, 0.97, False
+
+            def _predict_probs_summary_batch(self, crops_bgr):
+                return [self._predict_probs_summary(c) for c in crops_bgr]
+
+        return boxes, _MapStubClassifier()
+
+    def test_lazy_mss_import_when_mss_absent(self) -> None:
+        code = (
+            "import sys\n"
+            "sys.modules['mss'] = None\n"
+            "import mahjongsoul_advisor as rm\n"
+            "import vision_training.infer_screenshot as inf\n"
+            "assert 'mss' not in rm.__dict__, 'mss should not be eagerly imported'\n"
+            "assert rm.list_display_monitors() == []\n"
+            "try:\n"
+            "    rm.capture_screen_buffer_bgr()\n"
+            "    raise SystemExit(2)\n"
+            "except RuntimeError as exc:\n"
+            "    assert 'mss' in str(exc)\n"
+            "assert inf.TileLocatorBackend is rm.TileLocatorBackend\n"
+            "print('LAZY_MSS_OK')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_DIR),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("LAZY_MSS_OK", proc.stdout)
+
+    def test_decode_locator_outputs_nms_unletterbox_and_dual_contracts(self) -> None:
+        orig_h, orig_w = 720, 1280
+        fm = rm.CNN_LOCATOR_INPUT_SIZE // rm.CNN_LOCATOR_STRIDE  # 160
+        hm_logits = np.full((1, 1, fm, fm), -8.0, dtype=np.float32)
+        box_pred = np.zeros((1, 4, fm, fm), dtype=np.float32)
+
+        # Peak 1 at (x=40, y=60) -> input cx=160, cy=240 -> orig (320, 200), size 80x120
+        hm_logits[0, 0, 60, 40] = 4.0
+        box_pred[0, :, 60, 40] = [0.0, 0.0, float(np.log(40.0 / 4.0)), float(np.log(60.0 / 4.0))]
+
+        # Overlapping weaker peak 2 cells away -> must be suppressed by greedy NMS
+        hm_logits[0, 0, 60, 42] = 2.0
+        box_pred[0, :, 60, 42] = [0.0, 0.0, float(np.log(40.0 / 4.0)), float(np.log(60.0 / 4.0))]
+
+        # Peak 2 separated at (x=120, y=100) -> orig (960, 520), size 48x72
+        hm_logits[0, 0, 100, 120] = 3.0
+        box_pred[0, :, 100, 120] = [0.0, 0.0, float(np.log(24.0 / 4.0)), float(np.log(36.0 / 4.0))]
+
+        # Default meta=None
+        boxes = rm.decode_locator_outputs(
+            hm_logits, box_pred, (orig_h, orig_w), score_thresh=0.35, nms_iou=0.45, stride=4
+        )
+        self.assertEqual(len(boxes), 2)
+        self.assertIsInstance(boxes[0], rm.LocatorBox)
+        self.assertGreater(boxes[0].score, boxes[1].score)
+        self.assertAlmostEqual(boxes[0].x1, 280.0, places=2)
+        self.assertAlmostEqual(boxes[0].y1, 140.0, places=2)
+        self.assertAlmostEqual(boxes[0].x2, 360.0, places=2)
+        self.assertAlmostEqual(boxes[0].y2, 260.0, places=2)
+        self.assertEqual(boxes[0].bbox_xyxy, (boxes[0].x1, boxes[0].y1, boxes[0].x2, boxes[0].y2))
+
+        # Explicit meta dict and tuple produce identical boxes
+        scale, pad_x, pad_y = rm._compute_letterbox_params((orig_h, orig_w), 640)
+        boxes_dict = rm.decode_locator_outputs(
+            hm_logits, box_pred, (orig_h, orig_w),
+            meta={"scale": scale, "pad_x": pad_x, "pad_y": pad_y},
+            score_thresh=0.35, nms_iou=0.45, stride=4,
+        )
+        boxes_tup = rm.decode_locator_outputs(
+            hm_logits, box_pred, (orig_h, orig_w),
+            meta=(scale, pad_x, pad_y),
+            score_thresh=0.35, nms_iou=0.45, stride=4,
+        )
+        self.assertEqual(boxes_dict, boxes)
+        self.assertEqual(boxes_tup, boxes)
+
+        # Verify TileDetection supports both legacy (bbox_xyxy, code, ...) and contract (x1..y2, label, ...)
+        d_old = rm.TileDetection(bbox_xyxy=(10.0, 20.0, 50.0, 80.0), code="1m", confidence=0.88, detector_score=0.95)
+        self.assertEqual((d_old.x1, d_old.y1, d_old.x2, d_old.y2), (10.0, 20.0, 50.0, 80.0))
+        self.assertEqual(d_old.label, "1m")
+        self.assertAlmostEqual(d_old.det_score, 0.95)
+
+        d_new = rm.TileDetection(10.0, 20.0, 50.0, 80.0, "7z", 0.90, 0.95, 0.92)
+        self.assertEqual(d_new.bbox_xyxy, (10.0, 20.0, 50.0, 80.0))
+        self.assertEqual(d_new.code, "7z")
+        self.assertEqual(d_new.label, "7z")
+        self.assertAlmostEqual(d_new.detector_score, 0.95)
+        self.assertAlmostEqual(d_new.cls_score, 0.92)
+
+        # Verify decode_detector_outputs supports both old (input_size, stride) and new (meta, class_names) signatures
+        cls_logits = np.zeros((1, len(rm.CNN_TILE_CLASSES), fm, fm), dtype=np.float32)
+        cls_logits[0, 1, 60, 40] = 8.0   # 1m
+        cls_logits[0, 35, 100, 120] = 8.0  # 6z
+        dets_contract = rm.decode_detector_outputs(
+            hm_logits, box_pred, cls_logits, (orig_h, orig_w),
+            {"scale": scale, "pad_x": pad_x, "pad_y": pad_y},
+            list(rm.CNN_TILE_CLASSES),
+            score_thresh=0.35, nms_iou=0.45, stride=4,
+        )
+        self.assertEqual(len(dets_contract), 2)
+        self.assertEqual({d.label for d in dets_contract}, {"1m", "6z"})
+
+    def test_tile_locator_backend_locate_and_detect_with_mocked_onnx(self) -> None:
+        fm = rm.CNN_LOCATOR_INPUT_SIZE // rm.CNN_LOCATOR_STRIDE
+        hm = np.full((1, 1, fm, fm), -8.0, dtype=np.float32)
+        bx = np.zeros((1, 4, fm, fm), dtype=np.float32)
+        # Box 1 (good tile) & Box 2 (bad background crop)
+        hm[0, 0, 50, 40] = 4.0
+        bx[0, :, 50, 40] = [0.0, 0.0, float(np.log(32.0 / 4.0)), float(np.log(48.0 / 4.0))]
+        hm[0, 0, 100, 110] = 3.5
+        bx[0, :, 100, 110] = [0.0, 0.0, float(np.log(32.0 / 4.0)), float(np.log(48.0 / 4.0))]
+
+        class _FakeOnnxNet:
+            def __init__(self, reverse_order: bool = False) -> None:
+                self._rev = reverse_order
+                self.last_input_shape = None
+
+            def getUnconnectedOutLayersNames(self):
+                return ["box_pred", "hm_logits"] if self._rev else ["hm_logits", "box_pred"]
+
+            def setInput(self, blob):
+                self.last_input_shape = blob.shape
+
+            def forward(self, names=None):
+                return [bx, hm] if self._rev else [hm, bx]
+
+        class _StubTileClf:
+            def _predict_probs_summary_batch(self, crops):
+                out = []
+                for idx, _c in enumerate(crops):
+                    if idx == 0:
+                        out.append(("5p", 0.94, 0.02, "5p", 0.94, False))
+                    else:
+                        out.append(("bad", 0.88, 0.88, "1m", 0.08, True))
+                return out
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_onnx = Path(tmpdir) / "tile_locator.onnx"
+            fake_onnx.write_bytes(b"stub")
+
+            # Verify both output head orders match by channel dim {1, 4}
+            for rev in (False, True):
+                fake_net = _FakeOnnxNet(reverse_order=rev)
+                with mock.patch.object(rm, "_load_onnx_net", return_value=fake_net):
+                    loc_only = rm.TileLocatorBackend(fake_onnx)
+                    loc_with_clf = rm.TileLocatorBackend(
+                        fake_onnx, tile_classifier=_StubTileClf(), bad_reject_thresh=0.55
+                    )
+
+                img = np.full((360, 640, 3), (40, 90, 50), dtype=np.uint8)
+                boxes = loc_only.locate(img, score_thresh=0.35, nms_iou=0.45)
+                self.assertEqual(fake_net.last_input_shape, (1, 3, 640, 640))
+                self.assertEqual(len(boxes), 2)
+
+                dets_unlabeled = loc_only.detect(img)
+                self.assertEqual(len(dets_unlabeled), 2)
+                self.assertTrue(all(d.label == "tile" for d in dets_unlabeled))
+
+                dets_labeled = loc_with_clf.detect(img)
+                self.assertEqual(len(dets_labeled), 1)
+                self.assertEqual(dets_labeled[0].label, "5p")
+                self.assertAlmostEqual(dets_labeled[0].cls_score, 0.94, places=3)
+
+            with self.assertRaises(ValueError):
+                rm.TileLocatorBackend(Path(tmpdir) / "bad_ext.bin")
+            with self.assertRaises(FileNotFoundError):
+                rm.TileLocatorBackend(Path(tmpdir) / "missing.onnx")
+
+    def test_locator_pipeline_compass_missing_strict_no_fallback(self) -> None:
+        # 构造无记分盘画面（含底部亮白块，验证定位器路径绝不回退比例 ROI）
+        fake_non_game = np.full((720, 1280, 3), 36, dtype=np.uint8)
+        for i in range(13):
+            x1 = 120 + i * 64
+            cv2.rectangle(fake_non_game, (x1, 580), (x1 + 54, 668), (240, 240, 240), -1)
+
+        class _CountingLocator:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def locate(self, stage_bgr, score_thresh=0.35, nms_iou=0.45):
+                self.calls += 1
+                return [rm.LocatorBox(120.0, 580.0, 174.0, 668.0, 0.99)]
+
+        for from_screen in (False, True):
+            loc = _CountingLocator()
+            res = rm.analyze_mahjong_image(
+                fake_non_game,
+                classifier=self.clf,
+                locator=loc,
+                from_screen=from_screen,
+            )
+            self.assertFalse(res.mahjong_detected)
+            self.assertEqual(res.tiles, [])
+            self.assertIsNone(res.drawn_tile)
+            self.assertEqual(res.rivers, {})
+            self.assertEqual(res.melds, {})
+            self.assertIsNone(res.compass_quad_stage)
+            self.assertIsNone(res.discard_advice)
+            self.assertIsNotNone(res.recognition_time_ms)
+            assert res.recognition_time_ms is not None
+            self.assertGreaterEqual(res.recognition_time_ms, 0.0)
+            self.assertEqual(loc.calls, 0, "Locator must NOT be called when compass is absent")
+
+    def test_locator_pipeline_structured_recognition_on_real_screenshots(self) -> None:
+        class _StubLocator:
+            def __init__(self, boxes: List[rm.LocatorBox]) -> None:
+                self._boxes = boxes
+
+            def locate(self, stage_bgr, score_thresh=0.35, nms_iou=0.45):
+                return list(self._boxes)
+
+        # 1) 下家&对家副露.png: 14-tile hand + drawn 6m, 4 rivers + tsumogiri, melds, dora/wall rejection, advice & outputs
+        sx1, sy1, sx2, sy2 = rm.extract_active_stage(self.chipeng_full)[1]
+        sw, sh = sx2 - sx1, sy2 - sy1
+        dora_and_wall_distractors = [
+            rm.LocatorBox(0.05 * sw, 0.04 * sh, 0.09 * sw, 0.09 * sh, 0.91),   # top-left dora indicator
+            rm.LocatorBox(0.10 * sw, 0.04 * sh, 0.14 * sw, 0.09 * sh, 0.89),   # top-left dora indicator 2
+            rm.LocatorBox(0.45 * sw, 0.18 * sh, 0.49 * sw, 0.22 * sh, 0.85),   # wall distractor
+        ]
+        boxes_cp, stub_clf_cp = self._build_gt_boxes_and_stub_classifier(
+            "下家&对家副露.png", self.chipeng_full, extra_boxes=dora_and_wall_distractors
+        )
+        res_cp = rm.analyze_mahjong_image(
+            self.chipeng_full,
+            classifier=stub_clf_cp,
+            locator=_StubLocator(boxes_cp),
+            collect_tile_crops=True,
+        )
+        exp_cp = EXPECTED_TEST_DATA["下家&对家副露.png"]
+        self.assertTrue(res_cp.mahjong_detected)
+        self.assertIsNotNone(res_cp.compass_quad_stage)
+        self.assertEqual([t.code for t in res_cp.tiles], exp_cp["hand_codes"])
+        self.assertIsNotNone(res_cp.drawn_tile)
+        assert res_cp.drawn_tile is not None
+        self.assertEqual(res_cp.drawn_tile.code, exp_cp["drawn_code"])
+        self.assertEqual(res_cp.mpsz_split_drawn, exp_cp["split_mpsz"])
+        for seat in rm.RIVER_SEAT_ORDER:
+            self.assertEqual([t.code for t in res_cp.rivers[seat].tiles], exp_cp["rivers"][seat], seat)
+            got_m = [(m.meld_type, m.mpsz, m.called_tile) for m in res_cp.melds[seat].melds]
+            self.assertEqual(got_m, exp_cp["melds"][seat], seat)
+        self.assertEqual(rm.format_table_visible_mpsz(res_cp), exp_cp["table_visible_mpsz"])
+        # Verify tsumogiri brightness detection
+        self.assertFalse(res_cp.rivers["self"].tiles[0].is_tsumogiri)
+        self.assertTrue(res_cp.rivers["self"].tiles[3].is_tsumogiri)
+        self.assertTrue(res_cp.rivers["right"].tiles[4].is_tsumogiri)
+        self.assertTrue(res_cp.rivers["left"].tiles[1].is_tsumogiri)
+        # Verify discard advice, debug visualization, boxes.txt, and Chinese-path tile crop export
+        self.assertIsNotNone(res_cp.discard_advice)
+        assert res_cp.discard_advice is not None
+        self.assertGreater(len(res_cp.discard_advice.options), 0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cn_vis = Path(tmpdir) / "中文标注" / "定位测试_debug.png"
+            cn_txt = Path(tmpdir) / "中文标注" / "定位测试_boxes.txt"
+            cn_ds = Path(tmpdir) / "中文切片集"
+            rm.save_debug_visualization(self.chipeng_full, res_cp, cn_vis)
+            rm.save_debug_boxes_txt(self.chipeng_full, res_cp, cn_txt)
+            saved_crops = rm.save_tile_crops_dataset(res_cp, cn_ds, source_tag="定位测试", client_bgr=self.chipeng_full)
+            self.assertTrue(cn_vis.is_file())
+            self.assertEqual(_read_bgr(cn_vis).shape, self.chipeng_full.shape)
+            self.assertEqual(len(cn_txt.read_text(encoding="utf-8").splitlines()), 1 + 53)
+            self.assertEqual(len(saved_crops), 53)
+
+        # 2) 下家立直.png & 对家立直.png: sideways riichi tiles + self pon 555z
+        for name, img in (("下家立直.png", self.riichi_r_full), ("对家立直.png", self.riichi_a_full)):
+            exp = EXPECTED_TEST_DATA[name]
+            b_r, clf_r = self._build_gt_boxes_and_stub_classifier(name, img)
+            res_r = rm.analyze_mahjong_image(img, classifier=clf_r, locator=_StubLocator(b_r))
+            self.assertTrue(res_r.mahjong_detected, name)
+            self.assertEqual([t.code for t in res_r.tiles], exp["hand_codes"], name)
+            for seat in rm.RIVER_SEAT_ORDER:
+                self.assertEqual([t.code for t in res_r.rivers[seat].tiles], exp["rivers"][seat], f"{name}:{seat}")
+                got_ri = [i for i, t in enumerate(res_r.rivers[seat].tiles) if t.is_riichi]
+                self.assertEqual(got_ri, exp["riichi_indices"][seat], f"{name}:{seat} riichi")
+                got_m = [(m.meld_type, m.mpsz, m.called_tile) for m in res_r.melds[seat].melds]
+                self.assertEqual(got_m, exp["melds"][seat], f"{name}:{seat} melds")
+
+        # 3) 自家副露_明杆.png: 11-tile hand + drawn 8m + stacked self kakan 3333z
+        b_mg, clf_mg = self._build_gt_boxes_and_stub_classifier("自家副露_明杆.png", self.minggan_full)
+        res_mg = rm.analyze_mahjong_image(self.minggan_full, classifier=clf_mg, locator=_StubLocator(b_mg))
+        exp_mg = EXPECTED_TEST_DATA["自家副露_明杆.png"]
+        self.assertEqual([t.code for t in res_mg.tiles], exp_mg["hand_codes"])
+        self.assertIsNotNone(res_mg.drawn_tile)
+        assert res_mg.drawn_tile is not None
+        self.assertEqual(res_mg.drawn_tile.code, "8m")
+        self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_mg.melds["self"].melds], exp_mg["melds"]["self"])
+
+        # 4) 测试图_12.png: embedded desktop stage + ankan 2222p BOTH with face-down boxes AND with omitted face-down boxes
+        exp_t12 = EXPECTED_TEST_DATA["测试图_12.png"]
+        for omit_backs in (False, True):
+            b_12, clf_12 = self._build_gt_boxes_and_stub_classifier(
+                "测试图_12.png", self.t12_full, omit_face_down_boxes=omit_backs
+            )
+            res_12 = rm.analyze_mahjong_image(self.t12_full, classifier=clf_12, locator=_StubLocator(b_12))
+            self.assertTrue(res_12.mahjong_detected, f"omit_backs={omit_backs}")
+            self.assertEqual([t.code for t in res_12.tiles], exp_t12["hand_codes"], f"omit_backs={omit_backs}")
+            got_right_melds = [(m.meld_type, m.mpsz, m.called_tile) for m in res_12.melds["right"].melds]
+            self.assertEqual(got_right_melds, exp_t12["melds"]["right"], f"omit_backs={omit_backs}")
+
+        # 5) Elevated/hovered drawn tile (dy=28px upward lift) detected as is_drawn_tile=True
+        stage_cp, _ = rm.extract_active_stage(self.chipeng_full)
+        boxes_elev = list(boxes_cp)
+        # Lift the 14th hand box (index 13) by 28px upward
+        b14 = boxes_elev[13]
+        elev_stage = stage_cp.copy()
+        patch_14 = stage_cp[int(b14.y1):int(b14.y2), int(b14.x1):int(b14.x2)].copy()
+        elev_stage[int(b14.y1) - 28:int(b14.y2) - 28, int(b14.x1):int(b14.x2)] = patch_14
+        boxes_elev[13] = rm.LocatorBox(b14.x1, b14.y1 - 28.0, b14.x2, b14.y2 - 28.0, 0.95)
+        res_elev = rm.analyze_mahjong_image(
+            elev_stage, classifier=stub_clf_cp, locator=_StubLocator(boxes_elev),
+            recognize_rivers=False, recognize_melds=False,
+        )
+        self.assertEqual(len(res_elev.tiles), 14)
+        self.assertIsNotNone(res_elev.drawn_tile)
+        assert res_elev.drawn_tile is not None
+        self.assertEqual(res_elev.drawn_tile.code, "6m")
+        self.assertTrue(res_elev.tiles[-1].is_drawn_tile)
+
+        # 6) Optional real tile_cnn.onnx end-to-end check when weights are present locally
+        tile_onnx = REPO_DIR / "vision_training" / "outputs" / "tile_cnn.onnx"
+        if tile_onnx.is_file():
+            real_cnn = rm.TileCnnBackend(tile_onnx)
+            res_real = rm.analyze_mahjong_image(
+                self.minggan_full, classifier=real_cnn, locator=_StubLocator(b_mg)
+            )
+            self.assertEqual([t.code for t in res_real.tiles], exp_mg["hand_codes"])
+            self.assertEqual(
+                [(m.meld_type, m.mpsz, m.called_tile) for m in res_real.melds["self"].melds],
+                exp_mg["melds"]["self"],
+            )
+
+    def test_locator_cli_validation_wiring_and_watch_reuse(self) -> None:
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
+        minggan_path = TEST_DATA_DIR / "自家副露_明杆.png"
+
+        # 1) --help exposes all new locator CLI flags
+        proc_help = subprocess.run(
+            [sys.executable, script, "--help"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
+        for flag in ("--locator-model", "--locator-score-thresh", "--locator-nms-iou", "--locator-bad-thresh"):
+            self.assertIn(flag, proc_help.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_loc = Path(tmpdir) / "loc.onnx"
+            fake_cnn = Path(tmpdir) / "tile.onnx"
+            fake_loc.write_bytes(b"loc")
+            fake_cnn.write_bytes(b"tile")
+
+            # 2) --locator-model WITHOUT --cnn-model must fail with clear Chinese error
+            proc_err = subprocess.run(
+                [sys.executable, script, "--image", str(minggan_path), "--locator-model", str(fake_loc)],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc_err.returncode, 0)
+            self.assertIn("--cnn-model", proc_err.stderr)
+
+            # 3) Missing locator file with existing cnn file -> rc=1
+            proc_missing = subprocess.run(
+                [
+                    sys.executable, script, "--image", str(minggan_path),
+                    "--cnn-model", str(fake_cnn), "--locator-model", str(Path(tmpdir) / "missing.onnx"),
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_missing.returncode, 1)
+            self.assertIn("找不到定位模型文件", proc_missing.stderr)
+
+            # 4) --locator-model + --cnn-model wiring loads models ONCE outside analyze_mahjong_image
+            b_mg, stub_clf_mg = self._build_gt_boxes_and_stub_classifier("自家副露_明杆.png", self.minggan_full)
+
+            class _FakeLocBackend:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.init_kwargs = kwargs
+
+                def locate(self, stage_bgr, score_thresh=0.35, nms_iou=0.45):
+                    return list(b_mg)
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(rm, "TileCnnBackend", return_value=stub_clf_mg) as mock_cnn_cls,
+                mock.patch.object(rm, "TileLocatorBackend", side_effect=_FakeLocBackend) as mock_loc_cls,
+                redirect_stdout(buf),
+            ):
+                rc = rm.main([
+                    "--image", str(minggan_path),
+                    "--cnn-model", str(fake_cnn),
+                    "--locator-model", str(fake_loc),
+                    "--locator-score-thresh", "0.40",
+                    "--locator-nms-iou", "0.50",
+                    "--locator-bad-thresh", "0.60",
+                ])
+            self.assertEqual(rc, 0)
+            mock_cnn_cls.assert_called_once_with(fake_cnn)
+            mock_loc_cls.assert_called_once()
+            self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], buf.getvalue())
+            self.assertIn("加杠[3333z](鸣3z)", buf.getvalue())
+
+            # 5) --watch --screen loads TileCnnBackend & TileLocatorBackend ONCE across multiple ticks
+            watch_sleeps: List[float] = []
+
+            def _watch_sleep(sec: float) -> None:
+                watch_sleeps.append(sec)
+                if len(watch_sleeps) >= 2:
+                    raise KeyboardInterrupt
+
+            buf_w = io.StringIO()
+            with (
+                mock.patch.object(rm, "capture_screen_buffer_bgr", return_value=(self.minggan_full.copy(), (0, 0, 1920, 1080))),
+                mock.patch.object(rm, "TileCnnBackend", return_value=stub_clf_mg) as mock_cnn_w,
+                mock.patch.object(rm, "TileLocatorBackend", side_effect=_FakeLocBackend) as mock_loc_w,
+                mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.02)),
+                mock.patch.object(rm.time, "sleep", side_effect=_watch_sleep),
+                redirect_stdout(buf_w),
+            ):
+                rc_w = rm.main([
+                    "--watch", "--interval", "0.2", "--screen",
+                    "--cnn-model", str(fake_cnn),
+                    "--locator-model", str(fake_loc),
+                ])
+            self.assertEqual(rc_w, 0)
+            self.assertEqual(len(watch_sleeps), 2)
+            mock_cnn_w.assert_called_once()
+            mock_loc_w.assert_called_once()
+            self.assertIn("加杠[3333z](鸣3z)", buf_w.getvalue())
+
+    def test_infer_screenshot_reexports_and_locator_mode_cli(self) -> None:
+        import vision_training.infer_screenshot as inf
+
+        # 1) Verify all compatibility re-exports point directly to mahjongsoul_advisor
+        for sym in (
+            "LocatorBox",
+            "TileDetection",
+            "TileCnnBackend",
+            "BoardDetectorBackend",
+            "TileLocatorBackend",
+            "decode_detector_outputs",
+            "decode_locator_outputs",
+            "annotate_detections_on_image",
+        ):
+            self.assertIs(getattr(inf, sym), getattr(rm, sym), f"Re-export mismatch for {sym}")
+
+        # 2) --mode locator without --tile-model fails cleanly
+        minggan_path = TEST_DATA_DIR / "自家副露_明杆.png"
+        with self.assertRaises(SystemExit) as cm:
+            inf.main(["--image", str(minggan_path), "--mode", "locator"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # 3) --mode locator end-to-end with Chinese output paths (PNG + JSON)
+        b_mg, stub_clf_mg = self._build_gt_boxes_and_stub_classifier("自家副露_明杆.png", self.minggan_full)
+
+        class _StubLocBackend:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def locate(self, stage_bgr, score_thresh=0.35, nms_iou=0.45):
+                return list(b_mg)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_loc = Path(tmpdir) / "tile_locator.onnx"
+            fake_tile = Path(tmpdir) / "tile_cnn.onnx"
+            fake_loc.write_bytes(b"loc")
+            fake_tile.write_bytes(b"tile")
+            out_png = Path(tmpdir) / "中文输出" / "两阶段标注.png"
+            out_json = Path(tmpdir) / "中文输出" / "两阶段结果.json"
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(inf, "TileCnnBackend", return_value=stub_clf_mg),
+                mock.patch.object(inf, "TileLocatorBackend", side_effect=_StubLocBackend),
+                redirect_stdout(buf),
+            ):
+                rc = inf.main([
+                    "--image", str(minggan_path),
+                    "--mode", "locator",
+                    "--locator-model", str(fake_loc),
+                    "--tile-model", str(fake_tile),
+                    "--out", str(out_png),
+                    "--json-out", str(out_json),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], buf.getvalue())
+            self.assertIn("加杠[3333z](鸣3z)", buf.getvalue())
+            self.assertTrue(out_png.is_file())
+            self.assertEqual(_read_bgr(out_png).shape, self.minggan_full.shape)
+            self.assertTrue(out_json.is_file())
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["mode"], "locator")
+            self.assertTrue(payload["mahjong_detected"])
+            self.assertEqual(payload["hand_mpsz"], EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"])
+            self.assertEqual(payload["melds"]["self"], ["3333z"])
+            self.assertEqual(payload["rivers"]["across"], ["9p", "1s"])
+            self.assertIsNotNone(payload["discard_advice"])
+            self.assertGreater(len(payload["discard_advice"]["options"]), 0)
 
 
 if __name__ == "__main__":

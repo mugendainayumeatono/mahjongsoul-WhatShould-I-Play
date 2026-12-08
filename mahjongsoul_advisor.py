@@ -28,6 +28,7 @@ import argparse
 import ctypes
 from functools import lru_cache
 import hashlib
+import json
 import math
 import os
 import re
@@ -38,12 +39,32 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
-import mss
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+
+def _require_mss() -> object:
+    """惰性按需加载 mss（仅在 --screen 屏幕缓冲截屏或枚举显示器时导入，便于无 mss 的 Colab 环境导入本模块）。"""
+    existing = globals().get("mss")
+    if existing is not None:
+        return existing
+    try:
+        import mss as _mss_mod  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            "未安装 mss 库，无法使用屏幕缓冲区截屏（--screen）。请安装 mss 后重试。"
+        ) from exc
+    globals()["mss"] = _mss_mod
+    return _mss_mod
+
+
+def __getattr__(name: str) -> object:
+    if name == "mss":
+        return _require_mss()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Windows 平台按需导入只读窗口查询 (pywin32) 与 WGC 捕获库 (windows-capture)
 if sys.platform == "win32":
@@ -1172,7 +1193,8 @@ def list_display_monitors() -> List[Tuple[int, int, int, int]]:
     """
     enable_dpi_awareness()
     try:
-        with mss.MSS() as sct:
+        mss_mod = _require_mss()
+        with mss_mod.MSS() as sct:  # type: ignore[attr-defined]
             return _sorted_physical_monitors_from_mss(sct)
     except Exception:
         return []
@@ -1208,7 +1230,8 @@ def capture_screen_buffer_bgr(
 
     enable_dpi_awareness()
 
-    with mss.MSS() as sct:
+    mss_mod = _require_mss()
+    with mss_mod.MSS() as sct:  # type: ignore[attr-defined]
         if bbox is not None:
             left, top, right, bottom = (int(v) for v in bbox)
         elif monitor_index == 0:
@@ -4483,6 +4506,1198 @@ class RiichiTileClassifier:
 
 
 # ============================================================================
+# CNN 牌位定位、整图检测与单牌分类推理后端（支持 .onnx 零 Torch 与 .pt 检查点）
+# ============================================================================
+
+CNN_TILE_CLASSES: Tuple[str, ...] = (
+    "0m", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m",
+    "0p", "1p", "2p", "3p", "4p", "5p", "6p", "7p", "8p", "9p",
+    "0s", "1s", "2s", "3s", "4s", "5s", "6s", "7s", "8s", "9s",
+    "1z", "2z", "3z", "4z", "5z", "6z", "7z",
+)
+CNN_BAD_CLASS: str = "bad"
+CNN_CLASSIFIER_CLASSES: Tuple[str, ...] = CNN_TILE_CLASSES + (CNN_BAD_CLASS,)
+CNN_TILE_INPUT_SIZE: int = 64
+CNN_DETECTOR_INPUT_SIZE: int = 640
+CNN_DETECTOR_STRIDE: int = 4
+CNN_LOCATOR_INPUT_SIZE: int = 640
+CNN_LOCATOR_STRIDE: int = 4
+CNN_NORM_MEAN: float = 0.5
+CNN_NORM_STD: float = 0.5
+CNN_PAD_COLOR: Tuple[int, int, int] = (28, 38, 48)
+
+
+def _read_image_bgr_safe(path: Union[str, Path]) -> np.ndarray:
+    """安全读取任意路径（兼容 Windows 中文路径）图像并统一转为 3 通道 BGR uint8。"""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Image file not found: {file_path}")
+    raw = np.fromfile(str(file_path), dtype=np.uint8)
+    if raw.size == 0:
+        raise ValueError(f"Empty image file: {file_path}")
+    img = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+    if img is None or img.size == 0:
+        raise ValueError(f"Failed to decode image: {file_path}")
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.ndim == 3 and img.shape[2] == 4:
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    if img.ndim == 3 and img.shape[2] == 3:
+        return img
+    raise ValueError(f"Unsupported image shape {img.shape} for {file_path}")
+
+
+def _write_image_png_safe(path: Union[str, Path], img_bgr: np.ndarray) -> None:
+    """安全写入 PNG 图像（兼容 Windows 中文路径）。"""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", img_bgr)
+    if not ok:
+        raise RuntimeError(f"Failed to encode PNG image for {out_path}")
+    out_path.write_bytes(buf.tobytes())
+
+
+def _letterbox_square_rgb(
+    bgr: np.ndarray,
+    size: int = CNN_TILE_INPUT_SIZE,
+    pad_color: Tuple[int, int, int] = CNN_PAD_COLOR,
+) -> np.ndarray:
+    """按比例缩放 BGR 图像并居中填充至 size x size 的 RGB uint8 画布。"""
+    if bgr.ndim == 2:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+    elif bgr.ndim == 3 and bgr.shape[2] == 4:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_BGRA2BGR)
+
+    src_h, src_w = bgr.shape[:2]
+    if src_h <= 0 or src_w <= 0:
+        raise ValueError(f"Invalid crop dimensions: {bgr.shape}")
+
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    scale = min(float(size) / float(src_h), float(size) / float(src_w))
+    new_w = max(1, min(size, int(round(src_w * scale))))
+    new_h = max(1, min(size, int(round(src_h * scale))))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(rgb, (new_w, new_h), interpolation=interp)
+
+    canvas = np.empty((size, size, 3), dtype=np.uint8)
+    canvas[:, :, 0] = pad_color[0]
+    canvas[:, :, 1] = pad_color[1]
+    canvas[:, :, 2] = pad_color[2]
+
+    y0 = (size - new_h) // 2
+    x0 = (size - new_w) // 2
+    canvas[y0:y0 + new_h, x0:x0 + new_w] = resized
+    return canvas
+
+
+def _normalize_rgb_chw(rgb_u8: np.ndarray) -> np.ndarray:
+    """将 uint8 RGB 图像 (H, W, 3) 归一化为 [-1, 1] 区间 float32 CHW 张量。"""
+    arr = (rgb_u8.astype(np.float32) / 255.0 - CNN_NORM_MEAN) / CNN_NORM_STD
+    chw = np.transpose(arr, (2, 0, 1))
+    return np.ascontiguousarray(chw, dtype=np.float32)
+
+
+def _cnn_softmax(logits: np.ndarray) -> np.ndarray:
+    x = np.asarray(logits, dtype=np.float32)
+    shifted = x - float(np.max(x))
+    exp_x = np.exp(shifted)
+    denom = float(np.sum(exp_x))
+    if denom <= 0.0 or not math.isfinite(denom):
+        return np.full_like(x, 1.0 / max(1, x.size), dtype=np.float32)
+    return (exp_x / denom).astype(np.float32)
+
+
+def _cnn_sigmoid(x: np.ndarray) -> np.ndarray:
+    clipped = np.clip(np.asarray(x, dtype=np.float32), -40.0, 40.0)
+    return (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
+
+
+def _load_onnx_net(model_path: Union[str, Path]) -> cv2.dnn.Net:
+    """从内存字节流加载 ONNX 网络（兼容 Windows 中文路径，零 PyTorch 依赖）。"""
+    path = Path(model_path)
+    if not path.exists():
+        raise FileNotFoundError(f"ONNX model not found: {path}")
+    raw = path.read_bytes()
+    buf = np.frombuffer(raw, dtype=np.uint8)
+    return cv2.dnn.readNetFromONNX(buf)
+
+
+def _load_torch_checkpoint(model_path: Union[str, Path]) -> Dict[str, object]:
+    """惰性导入 PyTorch 并以二进制文件流加载 .pt/.pth 检查点（兼容中文路径）。"""
+    path = Path(model_path)
+    if not path.exists():
+        raise FileNotFoundError(f"PyTorch checkpoint not found: {path}")
+    import torch
+
+    with path.open("rb") as f:
+        obj = torch.load(f, map_location="cpu", weights_only=False)
+    if isinstance(obj, dict) and (
+        "model_state_dict" in obj or "model_state" in obj or "state_dict" in obj
+    ):
+        return obj
+    if isinstance(obj, dict):
+        return {"model_state_dict": obj}
+    raise ValueError(f"Unsupported checkpoint payload in {path}: {type(obj)}")
+
+
+def _extract_state_dict(ckpt: Dict[str, object]) -> object:
+    for key in ("model_state_dict", "model_state", "state_dict"):
+        val = ckpt.get(key)
+        if val is not None:
+            return val
+    return ckpt
+
+
+def _load_labels_from_file(labels_file: Union[str, Path]) -> Optional[List[str]]:
+    path = Path(labels_file)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(payload, list) and all(isinstance(x, str) for x in payload):
+        return list(payload)
+    if isinstance(payload, dict):
+        for key in ("classifier_classes", "classes", "labels"):
+            val = payload.get(key)
+            if isinstance(val, list) and all(isinstance(x, str) for x in val):
+                return list(val)
+    return None
+
+
+def _load_sibling_labels(model_path: Union[str, Path]) -> Optional[List[str]]:
+    return _load_labels_from_file(Path(model_path).parent / "labels.json")
+
+
+def _compute_letterbox_params(
+    orig_hw: Tuple[int, int], input_size: int
+) -> Tuple[float, int, int]:
+    orig_h, orig_w = max(1, int(orig_hw[0])), max(1, int(orig_hw[1]))
+    scale = min(float(input_size) / float(orig_w), float(input_size) / float(orig_h))
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    pad_x = (int(input_size) - new_w) // 2
+    pad_y = (int(input_size) - new_h) // 2
+    return scale, pad_x, pad_y
+
+
+def _resolve_letterbox_meta(
+    orig_hw: Tuple[int, int],
+    meta: Optional[object],
+    default_input_size: int,
+) -> Tuple[float, float, float]:
+    """解析 letterbox 元信息，支持 None、int(input_size)、dict 或 (scale, pad_x, pad_y) 元组。"""
+    if meta is None:
+        scale, pad_x, pad_y = _compute_letterbox_params(orig_hw, int(default_input_size))
+        return float(scale), float(pad_x), float(pad_y)
+    if isinstance(meta, (int, np.integer)):
+        scale, pad_x, pad_y = _compute_letterbox_params(orig_hw, int(meta))
+        return float(scale), float(pad_x), float(pad_y)
+    if isinstance(meta, dict):
+        if "scale" in meta and "pad_x" in meta and "pad_y" in meta:
+            return float(meta["scale"]), float(meta["pad_x"]), float(meta["pad_y"])
+        inp = int(meta.get("input_size", default_input_size))
+        scale, pad_x, pad_y = _compute_letterbox_params(orig_hw, inp)
+        return float(scale), float(pad_x), float(pad_y)
+    if isinstance(meta, (tuple, list)) and len(meta) == 3:
+        return float(meta[0]), float(meta[1]), float(meta[2])
+    raise ValueError(f"Unsupported letterbox meta: {meta!r}")
+
+
+def _greedy_nms_xyxy(
+    boxes: np.ndarray, scores: np.ndarray, iou_thresh: float
+) -> List[int]:
+    """对 xyxy 格式候选框 [N, 4] 执行类别无关贪心 NMS。"""
+    if boxes.shape[0] == 0:
+        return []
+    x1 = boxes[:, 0]
+    y1 = boxes[:, 1]
+    x2 = boxes[:, 2]
+    y2 = boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = np.argsort(-scores, kind="mergesort")
+
+    keep: List[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[rest] - inter
+        iou = np.where(union > 1e-6, inter / union, 0.0)
+        order = rest[iou <= float(iou_thresh)]
+    return keep
+
+
+@dataclass
+class LocatorBox:
+    """单张纯定位候选框（无牌面类别，原图/舞台像素坐标）。"""
+
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    score: float
+
+    @property
+    def bbox_xyxy(self) -> Tuple[float, float, float, float]:
+        return (self.x1, self.y1, self.x2, self.y2)
+
+
+@dataclass(init=False)
+class TileDetection:
+    """原图像素坐标系下的单张麻将牌检测结果（兼容 bbox_xyxy/code 与 x1..y2/label 两种接口）。"""
+
+    bbox_xyxy: Tuple[float, float, float, float]
+    code: str
+    confidence: float
+    detector_score: float
+    cls_score: float = 1.0
+
+    def __init__(
+        self,
+        *args: object,
+        bbox_xyxy: Optional[Tuple[float, float, float, float]] = None,
+        code: Optional[str] = None,
+        confidence: Optional[float] = None,
+        detector_score: Optional[float] = None,
+        x1: Optional[float] = None,
+        y1: Optional[float] = None,
+        x2: Optional[float] = None,
+        y2: Optional[float] = None,
+        label: Optional[str] = None,
+        det_score: Optional[float] = None,
+        cls_score: Optional[float] = None,
+    ) -> None:
+        if args:
+            if len(args) in (4, 5) and isinstance(args[0], (tuple, list, np.ndarray)) and len(args[0]) == 4:
+                b0 = args[0]
+                bbox_xyxy = (float(b0[0]), float(b0[1]), float(b0[2]), float(b0[3]))
+                code = str(args[1]) if code is None else code
+                confidence = float(args[2]) if confidence is None else confidence
+                detector_score = float(args[3]) if detector_score is None else detector_score
+                if len(args) == 5 and cls_score is None:
+                    cls_score = float(args[4])
+            elif len(args) == 8:
+                x1, y1, x2, y2 = float(args[0]), float(args[1]), float(args[2]), float(args[3])
+                label = str(args[4]) if label is None else label
+                confidence = float(args[5]) if confidence is None else confidence
+                det_score = float(args[6]) if det_score is None else det_score
+                cls_score = float(args[7]) if cls_score is None else cls_score
+            else:
+                raise TypeError(
+                    f"TileDetection expected (bbox_xyxy, code, confidence, detector_score) or "
+                    f"(x1, y1, x2, y2, label, confidence, det_score, cls_score), got {len(args)} positional args"
+                )
+
+        if bbox_xyxy is not None:
+            bx = (float(bbox_xyxy[0]), float(bbox_xyxy[1]), float(bbox_xyxy[2]), float(bbox_xyxy[3]))
+        elif x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+            bx = (float(x1), float(y1), float(x2), float(y2))
+        else:
+            raise TypeError("TileDetection requires either bbox_xyxy or (x1, y1, x2, y2)")
+
+        resolved_code = code if code is not None else label
+        if resolved_code is None:
+            raise TypeError("TileDetection requires code or label")
+        resolved_det = detector_score if detector_score is not None else det_score
+        if resolved_det is None:
+            resolved_det = float(confidence) if confidence is not None else 0.0
+        resolved_conf = float(confidence) if confidence is not None else float(resolved_det)
+        if cls_score is None:
+            resolved_cls = (
+                min(1.0, max(0.0, resolved_conf / float(resolved_det)))
+                if float(resolved_det) > 1e-6
+                else 1.0
+            )
+        else:
+            resolved_cls = float(cls_score)
+
+        self.bbox_xyxy = bx
+        self.code = str(resolved_code)
+        self.confidence = float(resolved_conf)
+        self.detector_score = float(resolved_det)
+        self.cls_score = float(resolved_cls)
+
+    @property
+    def x1(self) -> float:
+        return self.bbox_xyxy[0]
+
+    @property
+    def y1(self) -> float:
+        return self.bbox_xyxy[1]
+
+    @property
+    def x2(self) -> float:
+        return self.bbox_xyxy[2]
+
+    @property
+    def y2(self) -> float:
+        return self.bbox_xyxy[3]
+
+    @property
+    def label(self) -> str:
+        return self.code
+
+    @property
+    def det_score(self) -> float:
+        return self.detector_score
+
+
+def decode_locator_outputs(
+    hm_logits: np.ndarray,
+    box_pred: np.ndarray,
+    orig_hw: Tuple[int, int],
+    meta: Optional[object] = None,
+    score_thresh: float = 0.35,
+    nms_iou: float = 0.45,
+    stride: int = CNN_LOCATOR_STRIDE,
+    input_size: int = CNN_LOCATOR_INPUT_SIZE,
+) -> List[LocatorBox]:
+    """将 2-head CenterNet 牌位定位模型输出解码为原图像素坐标下的 LocatorBox 列表。"""
+    hm = np.asarray(hm_logits, dtype=np.float32)
+    box = np.asarray(box_pred, dtype=np.float32)
+
+    if hm.ndim == 4:
+        hm = hm[0]
+    if hm.ndim == 3:
+        hm = hm[0]
+    if box.ndim == 4:
+        box = box[0]
+
+    if hm.ndim != 2 or box.ndim != 3 or box.shape[0] < 4:
+        raise ValueError(
+            f"Unexpected locator head shapes: hm={hm.shape}, box={box.shape}"
+        )
+
+    hm_prob = _cnn_sigmoid(hm)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    hm_max = cv2.dilate(hm_prob, kernel)
+    peak_mask = (hm_prob >= hm_max) & (hm_prob >= float(score_thresh))
+    ys, xs = np.where(peak_mask)
+    if ys.size == 0:
+        return []
+
+    orig_h, orig_w = max(1, int(orig_hw[0])), max(1, int(orig_hw[1]))
+    scale, pad_x, pad_y = _resolve_letterbox_meta((orig_h, orig_w), meta, int(input_size))
+
+    cand_boxes: List[Tuple[float, float, float, float]] = []
+    cand_scores: List[float] = []
+    for y_idx, x_idx in zip(ys.tolist(), xs.tolist()):
+        dx = float(box[0, y_idx, x_idx])
+        dy = float(box[1, y_idx, x_idx])
+        lw = float(np.clip(box[2, y_idx, x_idx], -6.0, 6.0))
+        lh = float(np.clip(box[3, y_idx, x_idx], -6.0, 6.0))
+
+        cx_in = (float(x_idx) + dx) * float(stride)
+        cy_in = (float(y_idx) + dy) * float(stride)
+        bw_in = math.exp(lw) * float(stride)
+        bh_in = math.exp(lh) * float(stride)
+
+        x1 = max(0.0, min(float(orig_w), (cx_in - 0.5 * bw_in - pad_x) / scale))
+        y1 = max(0.0, min(float(orig_h), (cy_in - 0.5 * bh_in - pad_y) / scale))
+        x2 = max(0.0, min(float(orig_w), (cx_in + 0.5 * bw_in - pad_x) / scale))
+        y2 = max(0.0, min(float(orig_h), (cy_in + 0.5 * bh_in - pad_y) / scale))
+        if (x2 - x1) < 2.0 or (y2 - y1) < 2.0:
+            continue
+
+        cand_boxes.append((x1, y1, x2, y2))
+        cand_scores.append(float(hm_prob[y_idx, x_idx]))
+
+    if not cand_boxes:
+        return []
+
+    boxes_arr = np.asarray(cand_boxes, dtype=np.float32)
+    scores_arr = np.asarray(cand_scores, dtype=np.float32)
+    keep_indices = _greedy_nms_xyxy(boxes_arr, scores_arr, iou_thresh=nms_iou)
+
+    return [
+        LocatorBox(
+            x1=float(cand_boxes[idx][0]),
+            y1=float(cand_boxes[idx][1]),
+            x2=float(cand_boxes[idx][2]),
+            y2=float(cand_boxes[idx][3]),
+            score=float(cand_scores[idx]),
+        )
+        for idx in keep_indices
+    ]
+
+
+def decode_detector_outputs(
+    hm_logits: np.ndarray,
+    box_pred: np.ndarray,
+    cls_logits: np.ndarray,
+    orig_hw: Tuple[int, int],
+    *args: object,
+    input_size: Optional[int] = None,
+    stride: Optional[int] = None,
+    meta: Optional[object] = None,
+    class_names: Optional[Sequence[str]] = None,
+    score_thresh: float = 0.35,
+    nms_iou: float = 0.45,
+) -> List[TileDetection]:
+    """将 3-head CenterNet 整图检测模型输出解码为原图像素坐标下的 TileDetection 列表。"""
+    # 兼容新旧两种参数调用约定：
+    # 1) decode_detector_outputs(hm, box, cls, orig_hw, input_size=640, stride=4, score_thresh=0.35, nms_iou=0.45)
+    # 2) decode_detector_outputs(hm, box, cls, orig_hw, meta, class_names, score_thresh=0.35, nms_iou=0.45, stride=4)
+    resolved_meta: Optional[object] = meta
+    resolved_input_size: int = CNN_DETECTOR_INPUT_SIZE if input_size is None else int(input_size)
+    resolved_stride: int = CNN_DETECTOR_STRIDE if stride is None else int(stride)
+    resolved_classes: Sequence[str] = class_names if class_names is not None else CNN_TILE_CLASSES
+
+    if args:
+        arg0 = args[0]
+        if isinstance(arg0, (int, np.integer)) and not isinstance(arg0, bool):
+            # Legacy positional: (input_size, stride, score_thresh, nms_iou)
+            if input_size is None:
+                resolved_input_size = int(arg0)
+            if len(args) >= 2 and stride is None:
+                resolved_stride = int(args[1])  # type: ignore[arg-type]
+            if len(args) >= 3:
+                score_thresh = float(args[2])  # type: ignore[arg-type]
+            if len(args) >= 4:
+                nms_iou = float(args[3])  # type: ignore[arg-type]
+        else:
+            # Contract positional: (meta, class_names, score_thresh, nms_iou, stride)
+            if resolved_meta is None:
+                resolved_meta = arg0
+            if len(args) >= 2 and class_names is None and args[1] is not None:
+                resolved_classes = args[1]  # type: ignore[assignment]
+            if len(args) >= 3:
+                score_thresh = float(args[2])  # type: ignore[arg-type]
+            if len(args) >= 4:
+                nms_iou = float(args[3])  # type: ignore[arg-type]
+            if len(args) >= 5 and stride is None:
+                resolved_stride = int(args[4])  # type: ignore[arg-type]
+
+    hm = np.asarray(hm_logits, dtype=np.float32)
+    box = np.asarray(box_pred, dtype=np.float32)
+    cls = np.asarray(cls_logits, dtype=np.float32)
+
+    if hm.ndim == 4:
+        hm = hm[0]
+    if hm.ndim == 3:
+        hm = hm[0]
+    if box.ndim == 4:
+        box = box[0]
+    if cls.ndim == 4:
+        cls = cls[0]
+
+    if hm.ndim != 2 or box.ndim != 3 or cls.ndim != 3:
+        raise ValueError(
+            f"Unexpected detector head shapes: hm={hm.shape}, box={box.shape}, cls={cls.shape}"
+        )
+
+    hm_prob = _cnn_sigmoid(hm)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    hm_max = cv2.dilate(hm_prob, kernel)
+    peak_mask = (hm_prob >= hm_max) & (hm_prob >= float(score_thresh))
+    ys, xs = np.where(peak_mask)
+    if ys.size == 0:
+        return []
+
+    orig_h, orig_w = max(1, int(orig_hw[0])), max(1, int(orig_hw[1]))
+    scale, pad_x, pad_y = _resolve_letterbox_meta((orig_h, orig_w), resolved_meta, resolved_input_size)
+
+    cand_boxes: List[Tuple[float, float, float, float]] = []
+    cand_det_scores: List[float] = []
+    cand_cls_scores: List[float] = []
+    cand_confidences: List[float] = []
+    cand_codes: List[str] = []
+
+    num_cls = cls.shape[0]
+    for y_idx, x_idx in zip(ys.tolist(), xs.tolist()):
+        dx = float(box[0, y_idx, x_idx])
+        dy = float(box[1, y_idx, x_idx])
+        lw = float(np.clip(box[2, y_idx, x_idx], -6.0, 6.0))
+        lh = float(np.clip(box[3, y_idx, x_idx], -6.0, 6.0))
+
+        cx_in = (float(x_idx) + dx) * float(resolved_stride)
+        cy_in = (float(y_idx) + dy) * float(resolved_stride)
+        bw_in = math.exp(lw) * float(resolved_stride)
+        bh_in = math.exp(lh) * float(resolved_stride)
+
+        x1 = max(0.0, min(float(orig_w), (cx_in - 0.5 * bw_in - pad_x) / scale))
+        y1 = max(0.0, min(float(orig_h), (cy_in - 0.5 * bh_in - pad_y) / scale))
+        x2 = max(0.0, min(float(orig_w), (cx_in + 0.5 * bw_in - pad_x) / scale))
+        y2 = max(0.0, min(float(orig_h), (cy_in + 0.5 * bh_in - pad_y) / scale))
+        if (x2 - x1) < 2.0 or (y2 - y1) < 2.0:
+            continue
+
+        cls_probs = _cnn_softmax(cls[:, y_idx, x_idx])
+        cls_id = int(np.argmax(cls_probs))
+        cls_prob = float(cls_probs[cls_id])
+        det_score = float(hm_prob[y_idx, x_idx])
+        if num_cls > len(resolved_classes) and cls_id >= len(resolved_classes):
+            continue
+        code = resolved_classes[cls_id] if cls_id < len(resolved_classes) else str(cls_id)
+
+        cand_boxes.append((x1, y1, x2, y2))
+        cand_det_scores.append(det_score)
+        cand_cls_scores.append(cls_prob)
+        cand_confidences.append(det_score * cls_prob)
+        cand_codes.append(code)
+
+    if not cand_boxes:
+        return []
+
+    boxes_arr = np.asarray(cand_boxes, dtype=np.float32)
+    scores_arr = np.asarray(cand_det_scores, dtype=np.float32)
+    keep_indices = _greedy_nms_xyxy(boxes_arr, scores_arr, iou_thresh=nms_iou)
+
+    detections: List[TileDetection] = []
+    for idx in keep_indices:
+        x1, y1, x2, y2 = cand_boxes[idx]
+        detections.append(
+            TileDetection(
+                bbox_xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                code=cand_codes[idx],
+                confidence=float(cand_confidences[idx]),
+                detector_score=float(cand_det_scores[idx]),
+                cls_score=float(cand_cls_scores[idx]),
+            )
+        )
+    return detections
+
+
+class TileCnnBackend:
+    """64x64 单张麻将牌 CNN 分类器（支持 .onnx OpenCV DNN 无 Torch 推理与 .pt 检查点）。"""
+
+    def __init__(
+        self,
+        model_path: Union[str, Path],
+        labels_path: Optional[Union[str, Path, float]] = None,
+        device: str = "cpu",
+        *,
+        bad_threshold: float = 0.5,
+        labels: Optional[Sequence[str]] = None,
+    ) -> None:
+        self.model_path = Path(model_path)
+        if isinstance(labels_path, (int, float)) and not isinstance(labels_path, bool):
+            bad_threshold = float(labels_path)
+            labels_path = None
+        self.labels_path: Optional[Path] = Path(labels_path) if labels_path is not None else None
+        self.device: str = str(device or "cpu")
+        self.bad_threshold = float(bad_threshold)
+        self.input_size: int = CNN_TILE_INPUT_SIZE
+        self._net: Optional[cv2.dnn.Net] = None
+        self._torch_model = None
+        self._torch = None
+        self._torch_device = None
+
+        explicit_labels: Optional[List[str]] = (
+            list(labels)
+            if labels is not None
+            else (_load_labels_from_file(self.labels_path) if self.labels_path is not None else None)
+        )
+
+        suffix = self.model_path.suffix.lower()
+        if suffix == ".onnx":
+            inferred_labels = (
+                explicit_labels
+                if explicit_labels is not None
+                else _load_sibling_labels(self.model_path)
+            )
+            self.labels: List[str] = (
+                inferred_labels if inferred_labels is not None else list(CNN_CLASSIFIER_CLASSES)
+            )
+            self._net = _load_onnx_net(self.model_path)
+        elif suffix in {".pt", ".pth"}:
+            ckpt = _load_torch_checkpoint(self.model_path)
+            ckpt_labels = ckpt.get("classes") or ckpt.get("labels")
+            if explicit_labels is not None:
+                self.labels = explicit_labels
+            elif isinstance(ckpt_labels, (list, tuple)) and all(isinstance(x, str) for x in ckpt_labels):
+                self.labels = list(ckpt_labels)
+            else:
+                sibling = _load_sibling_labels(self.model_path)
+                self.labels = sibling if sibling is not None else list(CNN_CLASSIFIER_CLASSES)
+
+            import torch
+            from vision_training.cnn.models import create_tile_cnn
+
+            width_mult = float(ckpt.get("width_mult", 1.0)) if isinstance(ckpt, dict) else 1.0
+            dropout = float(ckpt.get("dropout", 0.3)) if isinstance(ckpt, dict) else 0.3
+            self.input_size = int(ckpt.get("input_size", CNN_TILE_INPUT_SIZE)) if isinstance(ckpt, dict) else CNN_TILE_INPUT_SIZE
+            state_dict = _extract_state_dict(ckpt)
+            model = create_tile_cnn(
+                num_classes=len(self.labels),
+                width_mult=width_mult,
+                dropout=dropout,
+            )
+            model.load_state_dict(state_dict)
+            torch_dev = torch.device(self.device)
+            model.to(torch_dev)
+            model.eval()
+            self._torch = torch
+            self._torch_model = model
+            self._torch_device = torch_dev
+        else:
+            raise ValueError(f"Unsupported tile model extension '{suffix}': {self.model_path}")
+
+        self._bad_idx: Optional[int] = (
+            self.labels.index(CNN_BAD_CLASS) if CNN_BAD_CLASS in self.labels else None
+        )
+        self._tile_indices: List[int] = [
+            i for i, name in enumerate(self.labels) if name != CNN_BAD_CLASS
+        ]
+
+    def _preprocess_crop_chw(self, crop_bgr: np.ndarray) -> np.ndarray:
+        rgb_u8 = _letterbox_square_rgb(crop_bgr, size=self.input_size, pad_color=CNN_PAD_COLOR)
+        return _normalize_rgb_chw(rgb_u8)
+
+    def _forward_probs(self, crop_bgr: np.ndarray) -> np.ndarray:
+        chw = self._preprocess_crop_chw(crop_bgr)
+        nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
+
+        if self._net is not None:
+            self._net.setInput(nchw)
+            logits = np.asarray(self._net.forward(), dtype=np.float32).reshape(-1)
+        else:
+            assert self._torch is not None and self._torch_model is not None
+            with self._torch.no_grad():
+                tensor_in = self._torch.from_numpy(nchw).to(self._torch_device)
+                logits = self._torch_model(tensor_in).cpu().numpy().reshape(-1)
+        return _cnn_softmax(logits)
+
+    def _forward_probs_batch(
+        self, crops_bgr: Sequence[np.ndarray], batch_size: int = 16
+    ) -> List[np.ndarray]:
+        """批量前向推理多个牌面切片（若底层 ONNX 拒绝 batch>1 自动无缝回退逐张前向）。"""
+        if not crops_bgr:
+            return []
+        if len(crops_bgr) == 1:
+            return [self._forward_probs(crops_bgr[0])]
+
+        results: List[np.ndarray] = []
+        bs = max(1, int(batch_size))
+        for start in range(0, len(crops_bgr), bs):
+            chunk = crops_bgr[start:start + bs]
+            batch_nchw = np.stack(
+                [self._preprocess_crop_chw(c) for c in chunk], axis=0
+            ).astype(np.float32, copy=False)
+            try:
+                if self._net is not None:
+                    self._net.setInput(batch_nchw)
+                    out = np.asarray(self._net.forward(), dtype=np.float32)
+                else:
+                    assert self._torch is not None and self._torch_model is not None
+                    with self._torch.no_grad():
+                        tensor_in = self._torch.from_numpy(batch_nchw).to(self._torch_device)
+                        out = self._torch_model(tensor_in).cpu().numpy().astype(np.float32)
+                if out.ndim == 2 and out.shape[0] == len(chunk):
+                    for row in out:
+                        results.append(_cnn_softmax(row))
+                    continue
+            except Exception:
+                pass
+            for c in chunk:
+                results.append(self._forward_probs(c))
+        return results
+
+    def _summarize_probs(self, probs: np.ndarray) -> Tuple[str, float, float, str, float, bool]:
+        bad_prob = float(probs[self._bad_idx]) if self._bad_idx is not None else 0.0
+        top_idx = int(np.argmax(probs))
+        top_label = self.labels[top_idx]
+        top_conf = float(probs[top_idx])
+
+        if self._tile_indices:
+            tile_probs = probs[self._tile_indices]
+            best_pos = int(np.argmax(tile_probs))
+            best_tile_idx = self._tile_indices[best_pos]
+            best_tile = self.labels[best_tile_idx]
+            best_tile_prob = float(probs[best_tile_idx])
+        else:
+            best_tile = "5z"
+            best_tile_prob = 0.05
+
+        is_bad = (top_label == CNN_BAD_CLASS) or (
+            self._bad_idx is not None and bad_prob >= self.bad_threshold
+        )
+        if is_bad and top_label != CNN_BAD_CLASS:
+            top_label = CNN_BAD_CLASS
+            top_conf = bad_prob
+        return top_label, top_conf, bad_prob, best_tile, best_tile_prob, is_bad
+
+    def _predict_probs_summary(
+        self, crop_bgr: np.ndarray
+    ) -> Tuple[str, float, float, str, float, bool]:
+        """返回 (top_label, top_conf, bad_prob, best_tile, best_tile_prob, is_bad)。"""
+        if crop_bgr is None or crop_bgr.size == 0 or crop_bgr.shape[0] < 4 or crop_bgr.shape[1] < 4:
+            fallback_tile = self.labels[self._tile_indices[0]] if self._tile_indices else "5z"
+            return CNN_BAD_CLASS, 1.0, 1.0, fallback_tile, 0.05, True
+        return self._summarize_probs(self._forward_probs(crop_bgr))
+
+    def _predict_probs_summary_batch(
+        self, crops_bgr: Sequence[Optional[np.ndarray]], batch_size: int = 16
+    ) -> List[Tuple[str, float, float, str, float, bool]]:
+        """批量预测多张切片的概率摘要，跳过无效切片并保持索引一一对应。"""
+        fallback_tile = self.labels[self._tile_indices[0]] if self._tile_indices else "5z"
+        fallback_tuple = (CNN_BAD_CLASS, 1.0, 1.0, fallback_tile, 0.05, True)
+        summaries: List[Tuple[str, float, float, str, float, bool]] = [fallback_tuple] * len(crops_bgr)
+        valid_indices: List[int] = []
+        valid_crops: List[np.ndarray] = []
+        for idx, crop in enumerate(crops_bgr):
+            if crop is not None and crop.size > 0 and crop.shape[0] >= 4 and crop.shape[1] >= 4:
+                valid_indices.append(idx)
+                valid_crops.append(crop)
+        if valid_crops:
+            probs_list = self._forward_probs_batch(valid_crops, batch_size=batch_size)
+            for idx, probs in zip(valid_indices, probs_list):
+                summaries[idx] = self._summarize_probs(probs)
+        return summaries
+
+    def predict_crop(self, crop_bgr: np.ndarray) -> Tuple[str, float, float]:
+        """对单张切片做 38 类分类（37 种牌面 + `bad`），返回 (label, confidence, bad_prob)。"""
+        top_label, top_conf, bad_prob, _, _, _ = self._predict_probs_summary(crop_bgr)
+        return top_label, top_conf, bad_prob
+
+    def classify_tile(
+        self, crop_bgr: np.ndarray, is_low_res: bool = False
+    ) -> Tuple[str, float]:
+        """与 RiichiTileClassifier.classify_tile 兼容的接口，返回 (tile_code, confidence)。"""
+        _ = is_low_res
+        _, _, _, best_tile, best_tile_prob, is_bad = self._predict_probs_summary(crop_bgr)
+        if is_bad:
+            return best_tile, min(best_tile_prob, 0.25)
+        return best_tile, best_tile_prob
+
+
+class BoardDetectorBackend:
+    """3-head 整图麻将牌检测器（支持可选 64x64 单牌分类精修器）。"""
+
+    def __init__(
+        self,
+        detector_model_path: Union[str, Path],
+        tile_model_path: Optional[Union[str, Path]] = None,
+        labels_path: Optional[Union[str, Path]] = None,
+        device: str = "cpu",
+        bad_reject_thresh: float = 0.55,
+        *,
+        tile_refiner_path: Optional[Union[str, Path]] = None,
+        score_thresh: float = 0.35,
+        nms_iou: float = 0.45,
+    ) -> None:
+        self.detector_model_path = Path(detector_model_path)
+        self.device: str = str(device or "cpu")
+        self.score_thresh = float(score_thresh)
+        self.nms_iou = float(nms_iou)
+        self.bad_reject_thresh = float(bad_reject_thresh)
+        self.input_size: int = CNN_DETECTOR_INPUT_SIZE
+        self.stride: int = CNN_DETECTOR_STRIDE
+
+        self._net: Optional[cv2.dnn.Net] = None
+        self._output_names: List[str] = []
+        self._torch = None
+        self._torch_model = None
+        self._torch_device = None
+
+        suffix = self.detector_model_path.suffix.lower()
+        if suffix == ".onnx":
+            self._net = _load_onnx_net(self.detector_model_path)
+            self._output_names = list(self._net.getUnconnectedOutLayersNames())
+        elif suffix in {".pt", ".pth"}:
+            ckpt = _load_torch_checkpoint(self.detector_model_path)
+            import torch
+            from vision_training.cnn.models import create_detector_cnn
+
+            num_classes = (
+                int(ckpt.get("num_classes", len(CNN_TILE_CLASSES)))
+                if isinstance(ckpt, dict)
+                else len(CNN_TILE_CLASSES)
+            )
+            base_channels = int(ckpt.get("base_channels", 32)) if isinstance(ckpt, dict) else 32
+            self.input_size = int(ckpt.get("input_size", CNN_DETECTOR_INPUT_SIZE)) if isinstance(ckpt, dict) else CNN_DETECTOR_INPUT_SIZE
+            self.stride = int(ckpt.get("stride", CNN_DETECTOR_STRIDE)) if isinstance(ckpt, dict) else CNN_DETECTOR_STRIDE
+            state_dict = _extract_state_dict(ckpt)
+            model = create_detector_cnn(num_classes=num_classes, base_channels=base_channels)
+            model.load_state_dict(state_dict)
+            torch_dev = torch.device(self.device)
+            model.to(torch_dev)
+            model.eval()
+            self._torch = torch
+            self._torch_model = model
+            self._torch_device = torch_dev
+        else:
+            raise ValueError(
+                f"Unsupported detector model extension '{suffix}': {self.detector_model_path}"
+            )
+
+        resolved_tile_path = tile_model_path if tile_model_path is not None else tile_refiner_path
+        self.tile_refiner: Optional[TileCnnBackend] = (
+            TileCnnBackend(
+                Path(resolved_tile_path),
+                labels_path=labels_path,
+                device=self.device,
+                bad_threshold=self.bad_reject_thresh,
+            )
+            if resolved_tile_path is not None
+            else None
+        )
+
+    def _forward_heads(
+        self, img_bgr: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rgb_u8 = _letterbox_square_rgb(
+            img_bgr, size=self.input_size, pad_color=CNN_PAD_COLOR
+        )
+        chw = _normalize_rgb_chw(rgb_u8)
+        nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
+
+        if self._net is not None:
+            self._net.setInput(nchw)
+            raw_outs = self._net.forward(self._output_names) if self._output_names else [self._net.forward()]
+            if not isinstance(raw_outs, (list, tuple)):
+                raw_outs = [raw_outs]
+            hm_logits = box_pred = cls_logits = None
+            for out in raw_outs:
+                arr = np.asarray(out, dtype=np.float32)
+                if arr.ndim == 4 and arr.shape[1] == 1:
+                    hm_logits = arr
+                elif arr.ndim == 4 and arr.shape[1] == 4:
+                    box_pred = arr
+                elif arr.ndim == 4 and arr.shape[1] == len(CNN_TILE_CLASSES):
+                    cls_logits = arr
+            if hm_logits is None or box_pred is None or cls_logits is None:
+                if len(raw_outs) == 3:
+                    hm_logits, box_pred, cls_logits = (
+                        np.asarray(raw_outs[0], dtype=np.float32),
+                        np.asarray(raw_outs[1], dtype=np.float32),
+                        np.asarray(raw_outs[2], dtype=np.float32),
+                    )
+                else:
+                    raise RuntimeError(
+                        f"Could not match ONNX detector outputs: shapes={[np.asarray(x).shape for x in raw_outs]}"
+                    )
+            return hm_logits, box_pred, cls_logits
+
+        assert self._torch is not None and self._torch_model is not None
+        with self._torch.no_grad():
+            hm_t, box_t, cls_t = self._torch_model(
+                self._torch.from_numpy(nchw).to(self._torch_device)
+            )
+        return (
+            hm_t.cpu().numpy().astype(np.float32),
+            box_t.cpu().numpy().astype(np.float32),
+            cls_t.cpu().numpy().astype(np.float32),
+        )
+
+    def detect(
+        self,
+        img_bgr: np.ndarray,
+        score_thresh: Optional[float] = None,
+        nms_iou: Optional[float] = None,
+    ) -> List[TileDetection]:
+        """检测并识别输入截图中的全部可见麻将牌。"""
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+        eff_score = self.score_thresh if score_thresh is None else float(score_thresh)
+        eff_iou = self.nms_iou if nms_iou is None else float(nms_iou)
+        orig_h, orig_w = img_bgr.shape[:2]
+        hm_logits, box_pred, cls_logits = self._forward_heads(img_bgr)
+        detections = decode_detector_outputs(
+            hm_logits=hm_logits,
+            box_pred=box_pred,
+            cls_logits=cls_logits,
+            orig_hw=(orig_h, orig_w),
+            input_size=self.input_size,
+            stride=self.stride,
+            score_thresh=eff_score,
+            nms_iou=eff_iou,
+        )
+
+        if self.tile_refiner is None or not detections:
+            return detections
+
+        crops: List[Optional[np.ndarray]] = []
+        for det in detections:
+            x1, y1, x2, y2 = det.bbox_xyxy
+            ix1 = max(0, min(orig_w - 1, int(math.floor(x1))))
+            iy1 = max(0, min(orig_h - 1, int(math.floor(y1))))
+            ix2 = max(ix1 + 1, min(orig_w, int(math.ceil(x2))))
+            iy2 = max(iy1 + 1, min(orig_h, int(math.ceil(y2))))
+            crop = img_bgr[iy1:iy2, ix1:ix2]
+            crops.append(crop if (crop.shape[0] >= 4 and crop.shape[1] >= 4) else None)
+
+        summaries = self.tile_refiner._predict_probs_summary_batch(crops)
+        refined: List[TileDetection] = []
+        for det, crop, (_, _, bad_prob, best_tile, tile_prob, _) in zip(detections, crops, summaries):
+            if crop is None or bad_prob >= self.bad_reject_thresh:
+                continue
+            combined_conf = float(math.sqrt(max(0.0, det.detector_score) * max(0.0, tile_prob)))
+            refined.append(
+                TileDetection(
+                    bbox_xyxy=det.bbox_xyxy,
+                    code=best_tile,
+                    confidence=combined_conf,
+                    detector_score=det.detector_score,
+                    cls_score=tile_prob,
+                )
+            )
+        refined.sort(key=lambda d: d.confidence, reverse=True)
+        return refined
+
+
+class TileLocatorBackend:
+    """2-head 牌位定位器后端（仅预测 hm_logits[ch=1] + box_pred[ch=4]），可级联 TileCnnBackend。"""
+
+    def __init__(
+        self,
+        locator_model_path: Union[str, Path],
+        tile_model_path: Optional[Union[str, Path]] = None,
+        labels_path: Optional[Union[str, Path]] = None,
+        device: str = "cpu",
+        bad_reject_thresh: float = 0.55,
+        *,
+        tile_classifier: Optional[TileCnnBackend] = None,
+        score_thresh: float = 0.35,
+        nms_iou: float = 0.45,
+    ) -> None:
+        self.locator_model_path = Path(locator_model_path)
+        self.device: str = str(device or "cpu")
+        self.bad_reject_thresh = float(bad_reject_thresh)
+        self.score_thresh = float(score_thresh)
+        self.nms_iou = float(nms_iou)
+        self.input_size: int = CNN_LOCATOR_INPUT_SIZE
+        self.stride: int = CNN_LOCATOR_STRIDE
+
+        self._net: Optional[cv2.dnn.Net] = None
+        self._output_names: List[str] = []
+        self._torch = None
+        self._torch_model = None
+        self._torch_device = None
+
+        suffix = self.locator_model_path.suffix.lower()
+        if suffix == ".onnx":
+            self._net = _load_onnx_net(self.locator_model_path)
+            self._output_names = list(self._net.getUnconnectedOutLayersNames())
+        elif suffix in {".pt", ".pth"}:
+            ckpt = _load_torch_checkpoint(self.locator_model_path)
+            import torch
+            from vision_training.cnn.models import create_locator_cnn
+
+            base_channels = int(ckpt.get("base_channels", 32)) if isinstance(ckpt, dict) else 32
+            fpn_channels = int(ckpt.get("fpn_channels", 96)) if isinstance(ckpt, dict) else 96
+            self.input_size = int(ckpt.get("input_size", CNN_LOCATOR_INPUT_SIZE)) if isinstance(ckpt, dict) else CNN_LOCATOR_INPUT_SIZE
+            self.stride = int(ckpt.get("stride", CNN_LOCATOR_STRIDE)) if isinstance(ckpt, dict) else CNN_LOCATOR_STRIDE
+            state_dict = _extract_state_dict(ckpt)
+            model = create_locator_cnn(base_channels=base_channels, fpn_channels=fpn_channels)
+            model.load_state_dict(state_dict)
+            torch_dev = torch.device(self.device)
+            model.to(torch_dev)
+            model.eval()
+            self._torch = torch
+            self._torch_model = model
+            self._torch_device = torch_dev
+        else:
+            raise ValueError(
+                f"Unsupported locator model extension '{suffix}': {self.locator_model_path}"
+            )
+
+        if tile_classifier is not None:
+            self.tile_classifier: Optional[TileCnnBackend] = tile_classifier
+        elif tile_model_path is not None:
+            self.tile_classifier = TileCnnBackend(
+                Path(tile_model_path),
+                labels_path=labels_path,
+                device=self.device,
+                bad_threshold=self.bad_reject_thresh,
+            )
+        else:
+            self.tile_classifier = None
+
+    def _forward_heads(self, img_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        rgb_u8 = _letterbox_square_rgb(
+            img_bgr, size=self.input_size, pad_color=CNN_PAD_COLOR
+        )
+        chw = _normalize_rgb_chw(rgb_u8)
+        nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
+
+        if self._net is not None:
+            self._net.setInput(nchw)
+            raw_outs = self._net.forward(self._output_names) if self._output_names else [self._net.forward()]
+            if not isinstance(raw_outs, (list, tuple)):
+                raw_outs = [raw_outs]
+            hm_logits = box_pred = None
+            for out in raw_outs:
+                arr = np.asarray(out, dtype=np.float32)
+                if arr.ndim == 4 and arr.shape[1] == 1:
+                    hm_logits = arr
+                elif arr.ndim == 4 and arr.shape[1] == 4:
+                    box_pred = arr
+            if hm_logits is None or box_pred is None:
+                if len(raw_outs) == 2:
+                    hm_logits = np.asarray(raw_outs[0], dtype=np.float32)
+                    box_pred = np.asarray(raw_outs[1], dtype=np.float32)
+                else:
+                    raise RuntimeError(
+                        f"Could not match ONNX locator outputs: shapes={[np.asarray(x).shape for x in raw_outs]}"
+                    )
+            return hm_logits, box_pred
+
+        assert self._torch is not None and self._torch_model is not None
+        with self._torch.no_grad():
+            hm_t, box_t = self._torch_model(
+                self._torch.from_numpy(nchw).to(self._torch_device)
+            )
+        return (
+            hm_t.cpu().numpy().astype(np.float32),
+            box_t.cpu().numpy().astype(np.float32),
+        )
+
+    def locate(
+        self,
+        img_bgr: np.ndarray,
+        score_thresh: Optional[float] = None,
+        nms_iou: Optional[float] = None,
+    ) -> List[LocatorBox]:
+        """定位输入图像中所有麻将牌候选框（返回原图坐标下的 LocatorBox 列表）。"""
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+        eff_score = self.score_thresh if score_thresh is None else float(score_thresh)
+        eff_iou = self.nms_iou if nms_iou is None else float(nms_iou)
+        orig_h, orig_w = img_bgr.shape[:2]
+        hm_logits, box_pred = self._forward_heads(img_bgr)
+        return decode_locator_outputs(
+            hm_logits=hm_logits,
+            box_pred=box_pred,
+            orig_hw=(orig_h, orig_w),
+            score_thresh=eff_score,
+            nms_iou=eff_iou,
+            stride=self.stride,
+            input_size=self.input_size,
+        )
+
+    def detect(
+        self,
+        img_bgr: np.ndarray,
+        score_thresh: Optional[float] = None,
+        nms_iou: Optional[float] = None,
+    ) -> List[TileDetection]:
+        """两阶段扁平检测：先定位牌框，再调用单牌分类器识别牌面并过滤 `bad` 误检。"""
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+        boxes = self.locate(img_bgr, score_thresh=score_thresh, nms_iou=nms_iou)
+        if not boxes:
+            return []
+        if self.tile_classifier is None:
+            return [
+                TileDetection(
+                    x1=b.x1,
+                    y1=b.y1,
+                    x2=b.x2,
+                    y2=b.y2,
+                    label="tile",
+                    confidence=b.score,
+                    det_score=b.score,
+                    cls_score=1.0,
+                )
+                for b in boxes
+            ]
+
+        orig_h, orig_w = img_bgr.shape[:2]
+        crops: List[Optional[np.ndarray]] = []
+        for b in boxes:
+            ix1 = max(0, min(orig_w - 1, int(math.floor(b.x1))))
+            iy1 = max(0, min(orig_h - 1, int(math.floor(b.y1))))
+            ix2 = max(ix1 + 1, min(orig_w, int(math.ceil(b.x2))))
+            iy2 = max(iy1 + 1, min(orig_h, int(math.ceil(b.y2))))
+            crop = img_bgr[iy1:iy2, ix1:ix2]
+            crops.append(crop if (crop.shape[0] >= 4 and crop.shape[1] >= 4) else None)
+
+        summaries = self.tile_classifier._predict_probs_summary_batch(crops)
+        detections: List[TileDetection] = []
+        for b, crop, (_, _, bad_prob, best_tile, tile_prob, _) in zip(boxes, crops, summaries):
+            if crop is None or bad_prob >= self.bad_reject_thresh:
+                continue
+            combined_conf = float(math.sqrt(max(0.0, b.score) * max(0.0, tile_prob)))
+            detections.append(
+                TileDetection(
+                    x1=b.x1,
+                    y1=b.y1,
+                    x2=b.x2,
+                    y2=b.y2,
+                    label=best_tile,
+                    confidence=combined_conf,
+                    det_score=b.score,
+                    cls_score=tile_prob,
+                )
+            )
+        detections.sort(key=lambda d: d.confidence, reverse=True)
+        return detections
+
+
+def _cnn_suit_color(code: str) -> Tuple[int, int, int]:
+    if code.endswith("m"):
+        return (40, 140, 255)
+    if code.endswith("p"):
+        return (255, 200, 40)
+    if code.endswith("s"):
+        return (70, 225, 90)
+    return (240, 110, 255)
+
+
+def annotate_detections_on_image(
+    img_bgr: np.ndarray, detections: Sequence[TileDetection]
+) -> np.ndarray:
+    """在原图上绘制扁平 CNN 检测框、MPSZ 标签、置信度与汇总横幅。"""
+    vis = img_bgr.copy()
+    h, w = vis.shape[:2]
+
+    for det in detections:
+        x1, y1, x2, y2 = det.bbox_xyxy
+        ix1 = max(0, min(w - 1, int(round(x1))))
+        iy1 = max(0, min(h - 1, int(round(y1))))
+        ix2 = max(0, min(w - 1, int(round(x2))))
+        iy2 = max(0, min(h - 1, int(round(y2))))
+        color = _cnn_suit_color(det.code)
+        cv2.rectangle(vis, (ix1, iy1), (ix2, iy2), color, 2)
+
+        label = f"{det.code} {det.confidence:.2f}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        ty_top = max(0, iy1 - th - 6)
+        cv2.rectangle(
+            vis,
+            (ix1, ty_top),
+            (min(w - 1, ix1 + tw + 6), ty_top + th + 6),
+            (20, 20, 20),
+            -1,
+        )
+        cv2.putText(
+            vis,
+            label,
+            (ix1 + 3, ty_top + th + 3),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+    banner = f"Detected {len(detections)} tiles"
+    (bw, bh), _ = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.78, 2)
+    cv2.rectangle(vis, (10, 10), (min(w - 10, 32 + bw), 22 + bh + 10), (20, 20, 20), -1)
+    cv2.putText(
+        vis,
+        banner,
+        (20, 16 + bh),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.78,
+        (80, 255, 120),
+        2,
+        cv2.LINE_AA,
+    )
+    return vis
+
+
+# ============================================================================
 # 日麻牌理向听计算与最优切牌建议
 # ============================================================================
 
@@ -5635,9 +6850,1105 @@ def compute_discard_advice_from_recognition(
 # 完整识别流水线与调试可视化
 # ============================================================================
 
+_LOCATOR_SEAT_CONFIGS: Tuple[Tuple[str, Optional[int], str], ...] = (
+    ("self", None, "bottom"),
+    ("right", cv2.ROTATE_90_CLOCKWISE, "left"),
+    ("across", cv2.ROTATE_180, "top"),
+    ("left", cv2.ROTATE_90_COUNTERCLOCKWISE, "right"),
+)
+
+_LOCATOR_MELD_ZONE_CFGS: Dict[str, Dict[str, float]] = {
+    "self": {"y_min": 1.66, "y_max": 2.55, "x_min": 0.22, "x_max": 2.46, "anchor_min": 1.62, "tw_up": 0.194},
+    "right": {"y_min": 1.56, "y_max": 2.42, "x_min": 0.08, "x_max": 2.20, "anchor_min": 1.48, "tw_up": 0.180},
+    "across": {"y_min": 1.44, "y_max": 2.12, "x_min": 0.08, "x_max": 2.14, "anchor_min": 1.48, "tw_up": 0.170},
+    "left": {"y_min": 1.76, "y_max": 2.72, "x_min": 0.08, "x_max": 2.32, "anchor_min": 1.48, "tw_up": 0.202},
+}
+
+
+def _forward_rotate_points(pts: np.ndarray, rot_code: Optional[int], size: int) -> np.ndarray:
+    """将 size x size 正方形画布坐标按 rot_code 正向旋转（_inverse_rotate_points 的精确逆变换）。"""
+    if rot_code is None:
+        return pts.astype(np.float32, copy=True)
+    out = np.empty_like(pts, dtype=np.float32)
+    last = float(size - 1)
+    if rot_code == cv2.ROTATE_90_CLOCKWISE:
+        out[:, 0] = last - pts[:, 1]
+        out[:, 1] = pts[:, 0]
+    elif rot_code == cv2.ROTATE_180:
+        out[:, 0] = last - pts[:, 0]
+        out[:, 1] = last - pts[:, 1]
+    elif rot_code == cv2.ROTATE_90_COUNTERCLOCKWISE:
+        out[:, 0] = pts[:, 1]
+        out[:, 1] = last - pts[:, 0]
+    else:
+        return pts.astype(np.float32, copy=True)
+    return out
+
+
+def _project_stage_box_to_seat(
+    bbox: Tuple[float, float, float, float],
+    h_mat: np.ndarray,
+    rot_code: Optional[int],
+    canvas_size: int,
+    center: float,
+    square_size: float,
+) -> Optional[Dict[str, float]]:
+    """将 stage_bgr 像素框投影到指定座位的标准旋转透视坐标系，剥离透视斜切外扩并返回中心/宽高/纵横比与内切矩形。"""
+    x1, y1, x2, y2 = bbox
+    cx = 0.5 * (x1 + x2)
+    cy = 0.5 * (y1 + y2)
+    pts = np.array(
+        [
+            [x1, cy], [x2, cy], [cx, y1], [cx, y2], [cx, cy],
+            [x1, y1], [x2, y1], [x2, y2], [x1, y2],
+        ],
+        dtype=np.float32,
+    ).reshape(1, 9, 2)
+    wp = cv2.perspectiveTransform(pts, h_mat).reshape(9, 2)
+    if not np.isfinite(wp).all():
+        return None
+    rp = _forward_rotate_points(wp, rot_code, canvas_size)
+    rc_x = float(rp[4, 0])
+    rc_y = float(rp[4, 1])
+    if rot_code in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        mid_w = float(np.linalg.norm(rp[3] - rp[2]))
+        mid_h = float(np.linalg.norm(rp[1] - rp[0]))
+    else:
+        mid_w = float(np.linalg.norm(rp[1] - rp[0]))
+        mid_h = float(np.linalg.norm(rp[3] - rp[2]))
+    if mid_w <= 1.0 or mid_h <= 1.0:
+        return None
+
+    # 投影四角在旋转规范画布中构成受透视斜切影响的平行四边形，取中间两分位构成的内切轴对齐矩形可精确剥离斜切外扩
+    c_xs = sorted(float(v) for v in rp[5:9, 0])
+    c_ys = sorted(float(v) for v in rp[5:9, 1])
+    in_x1, in_x2 = c_xs[1], c_xs[2]
+    in_y1, in_y2 = c_ys[1], c_ys[2]
+    in_w = in_x2 - in_x1
+    in_h = in_y2 - in_y1
+
+    if in_w >= 0.45 * mid_w and in_w <= 1.15 * mid_w:
+        wx1, wx2, cw_px = in_x1, in_x2, in_w
+    else:
+        wx1, wx2, cw_px = rc_x - 0.5 * mid_w, rc_x + 0.5 * mid_w, mid_w
+
+    if in_h >= 0.45 * mid_h and in_h <= 1.15 * mid_h:
+        wy1, wy2, ch_px = in_y1, in_y2, in_h
+    else:
+        wy1, wy2, ch_px = rc_y - 0.5 * mid_h, rc_y + 0.5 * mid_h, mid_h
+
+    s_inv = 1.0 / max(float(square_size), 1.0)
+    return {
+        "ux": (0.5 * (wx1 + wx2) - center) * s_inv,
+        "uy": (0.5 * (wy1 + wy2) - center) * s_inv,
+        "cw_s": cw_px * s_inv,
+        "ch_s": ch_px * s_inv,
+        "aspect": cw_px / max(ch_px, 1e-4),
+        "wx1": float(wx1),
+        "wy1": float(wy1),
+        "wx2": float(wx2),
+        "wy2": float(wy2),
+    }
+
+
+def _classify_crops_with_backend(
+    classifier: object,
+    crops: Sequence[Optional[np.ndarray]],
+    bad_reject_thresh: float,
+    *,
+    is_low_res: bool = False,
+) -> List[Tuple[str, float, float, bool]]:
+    """统一调用 TileCnnBackend / RiichiTileClassifier / 自定义分类器桩，返回 [(code, conf, bad_prob, is_bad), ...]。"""
+    if not crops:
+        return []
+    if hasattr(classifier, "_predict_probs_summary_batch"):
+        summaries = classifier._predict_probs_summary_batch(crops)  # type: ignore[attr-defined]
+        out_batch: List[Tuple[str, float, float, bool]] = []
+        for crop, (_, _, bad_prob, best_tile, tile_prob, _) in zip(crops, summaries):
+            invalid = crop is None or crop.size == 0 or crop.shape[0] < 4 or crop.shape[1] < 4
+            is_bad = invalid or (float(bad_prob) >= float(bad_reject_thresh))
+            out_batch.append((str(best_tile), float(tile_prob), float(bad_prob), is_bad))
+        return out_batch
+
+    out: List[Tuple[str, float, float, bool]] = []
+    has_summary = hasattr(classifier, "_predict_probs_summary")
+    has_predict_crop = hasattr(classifier, "predict_crop")
+    for crop in crops:
+        if crop is None or crop.size == 0 or crop.shape[0] < 4 or crop.shape[1] < 4:
+            out.append(("5z", 0.0, 1.0, True))
+            continue
+        if has_summary:
+            _, _, bad_prob, best_tile, tile_prob, _ = classifier._predict_probs_summary(crop)  # type: ignore[attr-defined]
+            out.append((str(best_tile), float(tile_prob), float(bad_prob), float(bad_prob) >= float(bad_reject_thresh)))
+        elif has_predict_crop:
+            lbl, conf, bad_prob = classifier.predict_crop(crop)  # type: ignore[attr-defined]
+            is_bad = (str(lbl) == CNN_BAD_CLASS) or (float(bad_prob) >= float(bad_reject_thresh))
+            out.append((str(lbl), float(conf), float(bad_prob), is_bad))
+        else:
+            code, conf = classifier.classify_tile(crop, is_low_res=is_low_res)  # type: ignore[attr-defined]
+            out.append((str(code), float(conf), 0.0, False))
+    return out
+
+
+def _extract_locator_warped_tile_crop(
+    stage_bgr: np.ndarray,
+    warp_ctx: _TableWarpContext,
+    bbox_stage: Tuple[int, int, int, int],
+    proj: Dict[str, float],
+    rot_code: Optional[int],
+    south_edge: str,
+    rotate_90cw: bool,
+) -> Tuple[np.ndarray, np.ndarray, float, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]]]:
+    """从透视校正画布（越界时回退到 stage_bgr 旋转裁剪）提取正立牌面切片，返回 (raw_crop, clean_crop, face_v, quad_stage)。"""
+    sh, sw = stage_bgr.shape[:2]
+    canvas = warp_ctx.canvas_size
+    wx1 = int(round(proj["wx1"]))
+    wy1 = int(round(proj["wy1"]))
+    wx2 = int(round(proj["wx2"]))
+    wy2 = int(round(proj["wy2"]))
+    if 0 <= wx1 < wx2 <= canvas and 0 <= wy1 < wy2 <= canvas and (wx2 - wx1) >= 10 and (wy2 - wy1) >= 10:
+        raw_crop = _slice_rotated_roi(warp_ctx.warped_bgr, rot_code, wy1, wy2, wx1, wx2)
+        quad_stage, _ = _project_warped_rect_to_stage(
+            wx1, wy1, wx2, wy2, rot_code, canvas, warp_ctx.H_inv, sw, sh
+        )
+    else:
+        ix1, iy1, ix2, iy2 = bbox_stage
+        raw_patch = stage_bgr[iy1:iy2, ix1:ix2]
+        raw_crop = raw_patch if rot_code is None else cv2.rotate(raw_patch, rot_code)
+        quad_stage = ((ix1, iy1), (ix2, iy1), (ix2, iy2), (ix1, iy2))
+
+    clean_crop, face_v = _trim_discard_tile_face(raw_crop, south_edge=south_edge)
+    if rotate_90cw:
+        clean_crop = cv2.rotate(clean_crop, cv2.ROTATE_90_CLOCKWISE)
+    return raw_crop, clean_crop, float(face_v), quad_stage
+
+
+def _select_locator_hand_candidates(
+    stage_bgr: np.ndarray,
+    boxes: Sequence[Tuple[int, int, int, int, float]],
+) -> Tuple[List[int], float, float, float]:
+    """基于手牌带几何尺度与高度过滤定位候选框，返回 (按 cx 排序的索引列表, ref_h, y_top_med, y_bot_med)。"""
+    sh, sw = stage_bgr.shape[:2]
+    broad: List[int] = []
+    for idx, (x1, y1, x2, y2, _score) in enumerate(boxes):
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < 6 or bh < 8:
+            continue
+        cx = 0.5 * (x1 + x2)
+        if not (0.01 * sw <= cx <= 0.98 * sw):
+            continue
+        if y1 < 0.60 * sh or y2 < 0.72 * sh:
+            continue
+        if not (0.075 * sh <= bh <= 0.22 * sh):
+            continue
+        if not (0.025 * sw <= bw <= 0.095 * sw):
+            continue
+        aspect = float(bw) / float(bh)
+        if not (0.45 <= aspect <= 1.05):
+            continue
+        broad.append(idx)
+
+    if not broad:
+        return [], 0.0, 0.0, 0.0
+
+    # 优先以画面左中区域立牌高度作为手牌参考高度，避免右侧较小副露干扰
+    left_mid_hs = [
+        float(boxes[i][3] - boxes[i][1])
+        for i in broad
+        if 0.5 * (boxes[i][0] + boxes[i][2]) < 0.80 * sw
+    ]
+    ref_pool = left_mid_hs if left_mid_hs else [float(boxes[i][3] - boxes[i][1]) for i in broad]
+    ref_h = float(np.percentile(ref_pool, 75))
+
+    height_ok = [
+        i for i in broad
+        if (0.82 * ref_h <= float(boxes[i][3] - boxes[i][1]) <= 1.22 * ref_h)
+    ]
+    if not height_ok:
+        return [], ref_h, 0.0, 0.0
+
+    y_bot_med = float(np.percentile([boxes[i][3] for i in height_ok], 75))
+    base_row = [i for i in height_ok if abs(float(boxes[i][3]) - y_bot_med) <= 0.28 * ref_h]
+    y_top_med = (
+        float(np.median([boxes[i][1] for i in base_row]))
+        if base_row
+        else float(np.median([boxes[i][1] for i in height_ok]))
+    )
+
+    aligned: List[int] = []
+    for i in height_ok:
+        _, y1, _, y2, _ = boxes[i]
+        on_row = abs(float(y2) - y_bot_med) <= 0.35 * ref_h
+        lifted = (
+            float(y1) >= (y_top_med - 0.90 * ref_h)
+            and float(y2) >= (y_top_med + 0.08 * ref_h)
+            and float(y2) <= (y_bot_med + 0.25 * ref_h)
+        )
+        if on_row or lifted:
+            aligned.append(i)
+
+    if not aligned:
+        return [], ref_h, y_top_med, y_bot_med
+
+    aligned.sort(key=lambda i: 0.5 * (boxes[i][0] + boxes[i][2]))
+    med_w = float(np.median([boxes[i][2] - boxes[i][0] for i in aligned]))
+
+    # 去重水平中心极近的重叠候选框（保留置信度更高者）
+    deduped: List[int] = []
+    for idx in aligned:
+        if not deduped:
+            deduped.append(idx)
+            continue
+        prev = deduped[-1]
+        cx_cur = 0.5 * (boxes[idx][0] + boxes[idx][2])
+        cx_prev = 0.5 * (boxes[prev][0] + boxes[prev][2])
+        if abs(cx_cur - cx_prev) < 0.45 * med_w:
+            if boxes[idx][4] > boxes[prev][4]:
+                deduped[-1] = idx
+        else:
+            deduped.append(idx)
+
+    # 剔除远在主手牌右侧 (> 0.95 * med_w) 的离散孤立杂框
+    if len(deduped) >= 2:
+        while len(deduped) >= 2:
+            last_i = deduped[-1]
+            prev_i = deduped[-2]
+            gap = float(boxes[last_i][0] - boxes[prev_i][2])
+            if gap > 0.95 * med_w and float(boxes[last_i][0]) > 0.72 * sw:
+                deduped.pop()
+            else:
+                break
+
+    if len(deduped) > 14:
+        deduped = deduped[:14]
+
+    return deduped, ref_h, y_top_med, y_bot_med
+
+
+def _build_locator_hand_tiles(
+    stage_bgr: np.ndarray,
+    boxes: Sequence[Tuple[int, int, int, int, float]],
+    hand_indices: Sequence[int],
+    ref_h: float,
+    y_top_med: float,
+    classifier: object,
+    bad_reject_thresh: float,
+    collect_tile_crops: bool,
+) -> List[DetectedTile]:
+    """对定位到的手牌候选框执行分类、去 bad 与第 14 张摸牌间距/抬起判定。"""
+    if not hand_indices:
+        return []
+    crops: List[Optional[np.ndarray]] = []
+    for idx in hand_indices:
+        x1, y1, x2, y2, _ = boxes[idx]
+        crops.append(stage_bgr[y1:y2, x1:x2])
+
+    preds = _classify_crops_with_backend(
+        classifier, crops, bad_reject_thresh=bad_reject_thresh, is_low_res=False
+    )
+
+    kept: List[Tuple[Tuple[int, int, int, int], str, float, np.ndarray]] = []
+    for idx, crop, (code, conf, _bad_p, is_bad) in zip(hand_indices, crops, preds):
+        if is_bad or crop is None or code not in TILE_CN_NAMES:
+            continue
+        x1, y1, x2, y2, _ = boxes[idx]
+        kept.append(((x1, y1, x2, y2), code, conf, crop))
+
+    if not kept:
+        return []
+
+    med_w = float(np.median([b[2] - b[0] for b, _, _, _ in kept]))
+    detected: List[DetectedTile] = []
+    for pos, (bbox, code, conf, crop) in enumerate(kept):
+        is_drawn = False
+        if pos == len(kept) - 1 and len(kept) >= 2:
+            prev_x2 = kept[pos - 1][0][2]
+            gap = float(bbox[0] - prev_x2)
+            dy_lift = float(y_top_med) - float(bbox[1])
+            if (0.14 * med_w <= gap <= 0.85 * med_w) or (
+                gap >= 0.08 * med_w and ref_h > 0.0 and dy_lift >= 0.15 * ref_h
+            ):
+                is_drawn = True
+        detected.append(
+            DetectedTile(
+                code=code,
+                confidence=conf,
+                bbox_stage=bbox,
+                is_drawn_tile=is_drawn,
+                crop_bgr=(crop.copy() if collect_tile_crops else None),
+            )
+        )
+    return detected
+
+
+def _build_locator_rivers(
+    stage_bgr: np.ndarray,
+    warp_ctx: _TableWarpContext,
+    boxes: Sequence[Tuple[int, int, int, int, float]],
+    used_indices: set[int],
+    classifier: object,
+    bad_reject_thresh: float,
+    collect_tile_crops: bool,
+) -> Dict[str, PlayerRiverResult]:
+    """将定位框映射到四家牌河，完成分行排序、立直横置判定、正立裁剪分类与模切明暗检测。"""
+    canvas = warp_ctx.canvas_size
+    center = warp_ctx.center
+    sq = warp_ctx.square_size
+    h_mat = warp_ctx.H_mat
+
+    seat_cands: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
+    for idx, (x1, y1, x2, y2, score) in enumerate(boxes):
+        if idx in used_indices:
+            continue
+        best_seat: Optional[str] = None
+        best_proj: Optional[Dict[str, float]] = None
+        best_dist = float("inf")
+        for seat, rot_code, _south in _LOCATOR_SEAT_CONFIGS:
+            proj = _project_stage_box_to_seat(
+                (float(x1), float(y1), float(x2), float(y2)),
+                h_mat, rot_code, canvas, center, sq,
+            )
+            if proj is None:
+                continue
+            ux, uy, cw_s, ch_s = proj["ux"], proj["uy"], proj["cw_s"], proj["ch_s"]
+            if not (0.48 <= uy <= 1.45):
+                continue
+            x_hi = 0.72 if uy <= 1.07 else 1.48
+            if not (-0.72 <= ux <= x_hi):
+                continue
+            if not (0.08 <= cw_s <= 0.42 and 0.08 <= ch_s <= 0.42):
+                continue
+            du = max(0.0, -0.45 - ux, ux - 0.50)
+            dv = max(0.0, 0.65 - uy, uy - 1.20)
+            dist = du + dv
+            if dist < best_dist:
+                best_dist = dist
+                best_seat = seat
+                best_proj = proj
+        if best_seat is not None and best_proj is not None:
+            seat_cands[best_seat].append(
+                {
+                    "idx": idx,
+                    "bbox_stage": (x1, y1, x2, y2),
+                    "score": score,
+                    "proj": best_proj,
+                }
+            )
+            used_indices.add(idx)
+
+    seat_meta = {s: (rot_code, south) for s, rot_code, south in _LOCATOR_SEAT_CONFIGS}
+    prepared_items: List[Dict[str, object]] = []
+
+    for seat in RIVER_SEAT_ORDER:
+        items = seat_cands[seat]
+        if not items:
+            continue
+
+        # 同一牌位去重（保留定位置信度更高的框）
+        items.sort(key=lambda it: float(it["score"]), reverse=True)
+        deduped: List[Dict[str, object]] = []
+        for it in items:
+            p = it["proj"]  # type: ignore[assignment]
+            dup = False
+            for kept in deduped:
+                kp = kept["proj"]  # type: ignore[assignment]
+                if abs(p["ux"] - kp["ux"]) < 0.09 and abs(p["uy"] - kp["uy"]) < 0.12:  # type: ignore[index]
+                    dup = True
+                    break
+            if not dup:
+                deduped.append(it)
+
+        # 按规范 y 聚为最多 3 排（排距约 0.245*S，间距 > 0.13*S 触发新排）
+        deduped.sort(key=lambda it: float(it["proj"]["uy"]))  # type: ignore[index]
+        rows: List[List[Dict[str, object]]] = []
+        for it in deduped:
+            uy = float(it["proj"]["uy"])  # type: ignore[index]
+            if not rows:
+                rows.append([it])
+                continue
+            cur_mean_y = float(np.mean([x["proj"]["uy"] for x in rows[-1]]))  # type: ignore[index]
+            if (uy - cur_mean_y) > 0.13 and len(rows) < 3:
+                rows.append([it])
+            else:
+                rows[-1].append(it)
+
+        ordered: List[Tuple[int, Dict[str, object]]] = []
+        for r_idx, row_items in enumerate(rows):
+            row_items.sort(key=lambda it: float(it["proj"]["ux"]))  # type: ignore[index]
+            for it in row_items:
+                ordered.append((r_idx, it))
+
+        # 检测本家横置立直宣言牌（每家最多 1 张）
+        aspects = [float(it["proj"]["aspect"]) for _, it in ordered]  # type: ignore[index]
+        cws = [float(it["proj"]["cw_s"]) for _, it in ordered]  # type: ignore[index]
+        if len(aspects) >= 2:
+            sorted_ar = sorted(aspects)
+            sorted_w = sorted(cws)
+            cut = max(1, int(math.ceil(0.75 * len(sorted_ar))))
+            med_ar = float(np.median(sorted_ar[:cut]))
+            med_w = float(np.median(sorted_w[:cut]))
+        else:
+            med_ar, med_w = 0.75, 0.185
+
+        riichi_pos: Optional[int] = None
+        best_riichi_ar = 0.0
+        for pos, (_, it) in enumerate(ordered):
+            ar = float(it["proj"]["aspect"])  # type: ignore[index]
+            cw_s = float(it["proj"]["cw_s"])  # type: ignore[index]
+            if ar >= 1.05 and (ar >= max(1.05, med_ar * 1.25) or cw_s >= med_w * 1.15):
+                if ar > best_riichi_ar:
+                    best_riichi_ar = ar
+                    riichi_pos = pos
+
+        rot_code, south_edge = seat_meta[seat]
+        for pos, (r_idx, it) in enumerate(ordered):
+            is_riichi = (pos == riichi_pos)
+            _, clean_crop, face_v, quad_stage = _extract_locator_warped_tile_crop(
+                stage_bgr,
+                warp_ctx,
+                it["bbox_stage"],  # type: ignore[arg-type]
+                it["proj"],  # type: ignore[arg-type]
+                rot_code,
+                south_edge,
+                rotate_90cw=is_riichi,
+            )
+            prepared_items.append(
+                {
+                    "seat": seat,
+                    "row": r_idx,
+                    "is_riichi": is_riichi,
+                    "bbox_stage": it["bbox_stage"],
+                    "quad_stage": quad_stage,
+                    "crop_bgr": clean_crop,
+                    "face_v": face_v,
+                }
+            )
+
+    crops_all = [it["crop_bgr"] for it in prepared_items]
+    preds = _classify_crops_with_backend(
+        classifier, crops_all, bad_reject_thresh=bad_reject_thresh, is_low_res=True  # type: ignore[arg-type]
+    )
+
+    surviving_by_seat: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
+    all_face_vs: List[float] = []
+    for it, (code, conf, _bad_p, is_bad) in zip(prepared_items, preds):
+        if is_bad or code not in TILE_CN_NAMES:
+            continue
+        it["code"] = code
+        it["conf"] = conf
+        surviving_by_seat[str(it["seat"])].append(it)
+        all_face_vs.append(float(it["face_v"]))
+
+    v_bright = float(np.percentile(all_face_vs, 90)) if all_face_vs else 0.0
+    rivers: Dict[str, PlayerRiverResult] = {}
+    for seat in RIVER_SEAT_ORDER:
+        discard_tiles: List[DiscardTile] = []
+        row_counters: Dict[int, int] = {}
+        for it in surviving_by_seat[seat]:
+            r_idx = int(it["row"])
+            idx_in_row = row_counters.get(r_idx, 0)
+            row_counters[r_idx] = idx_in_row + 1
+            is_tsumo = (v_bright >= 195.0) and (float(it["face_v"]) < 0.87 * v_bright)
+            crop = it["crop_bgr"]
+            discard_tiles.append(
+                DiscardTile(
+                    code=str(it["code"]),
+                    confidence=float(it["conf"]),
+                    bbox_stage=it["bbox_stage"],  # type: ignore[arg-type]
+                    quad_stage=it["quad_stage"],  # type: ignore[arg-type]
+                    seat=seat,
+                    row=r_idx,
+                    index_in_row=idx_in_row,
+                    is_riichi=bool(it["is_riichi"]),
+                    is_tsumogiri=is_tsumo,
+                    crop_bgr=(crop.copy() if (collect_tile_crops and crop is not None) else None),  # type: ignore[union-attr]
+                )
+            )
+        seat_codes = [t.code for t in discard_tiles]
+        rivers[seat] = PlayerRiverResult(
+            seat=seat,
+            seat_cn=RIVER_SEAT_CN[seat],
+            tiles=discard_tiles,
+            mpsz_ordered=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=False),
+            mpsz_sorted=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=True),
+        )
+    return rivers
+
+
+def _probe_flank_ankan_back_slot(
+    warp_ctx: _TableWarpContext,
+    rot_code: Optional[int],
+    flank_ux: float,
+    ref_uy: float,
+    tw_s: float,
+    th_s: float,
+    sw: int,
+    sh: int,
+) -> Optional[Dict[str, object]]:
+    """探测暗杠中间两张亮牌左右两侧的规范区域是否确为青绿色牌背，匹配时合成 'back' 槽位。"""
+    canvas = warp_ctx.canvas_size
+    center = warp_ctx.center
+    sq = warp_ctx.square_size
+    cx_w = center + flank_ux * sq
+    cy_w = center + ref_uy * sq
+    hw = 0.5 * tw_s * sq
+    hh = 0.5 * th_s * sq
+    wx1 = int(round(cx_w - hw))
+    wx2 = int(round(cx_w + hw))
+    wy1 = int(round(cy_w - hh))
+    wy2 = int(round(cy_w + hh))
+    if not (0 <= wx1 < wx2 <= canvas and 0 <= wy1 < wy2 <= canvas and (wx2 - wx1) >= 10 and (wy2 - wy1) >= 12):
+        return None
+    patch = _slice_rotated_roi(warp_ctx.warped_bgr, rot_code, wy1, wy2, wx1, wx2)
+    if patch.size == 0:
+        return None
+    back_frac = float((_build_tile_back_mask(patch) > 0).mean())
+    face_frac = float((_build_river_tile_face_mask(patch) > 0).mean())
+    if back_frac < 0.22 or face_frac >= 0.40:
+        return None
+    quad_s, bbox_s = _project_warped_rect_to_stage(
+        wx1, wy1, wx2, wy2, rot_code, canvas, warp_ctx.H_inv, sw, sh
+    )
+    return {
+        "kind": "back",
+        "x_center": cx_w,
+        "ux": flank_ux,
+        "uy": ref_uy,
+        "cw_s": tw_s,
+        "ch_s": th_s,
+        "tiles_classified": [
+            MeldTile(
+                code="5z",
+                confidence=0.0,
+                bbox_stage=bbox_s,
+                quad_stage=quad_s,
+                is_called=False,
+                is_kakan_added=False,
+                is_face_down=True,
+                crop_bgr=None,
+            )
+        ],
+    }
+
+
+def _synthesize_missing_ankan_backs(
+    slots: List[Dict[str, object]],
+    warp_ctx: _TableWarpContext,
+    rot_code: Optional[int],
+    tw_default: float,
+    sw: int,
+    sh: int,
+) -> List[Dict[str, object]]:
+    """当定位器仅检出暗杠中间两张亮牌而忽略两端扣放牌背时，借助牌背掩码补齐两侧 B 槽位供 DP 组合。"""
+    if len(slots) < 2:
+        return slots
+    out_slots = list(slots)
+    i = 0
+    while i < len(out_slots) - 1:
+        s1 = out_slots[i]
+        s2 = out_slots[i + 1]
+        if s1["kind"] != "upright" or s2["kind"] != "upright":
+            i += 1
+            continue
+        t1_list = s1["tiles_classified"]  # type: ignore[assignment]
+        t2_list = s2["tiles_classified"]  # type: ignore[assignment]
+        if not t1_list or not t2_list:
+            i += 1
+            continue
+        if _norm_meld_code(t1_list[0].code) != _norm_meld_code(t2_list[0].code):  # type: ignore[index]
+            i += 1
+            continue
+        ux1, ux2 = float(s1["ux"]), float(s2["ux"])
+        if (ux2 - ux1) > 0.30:
+            i += 1
+            continue
+        # 若相邻位置已有 back 槽位则无需重复合成
+        if (i > 0 and out_slots[i - 1]["kind"] == "back") or (
+            i + 2 < len(out_slots) and out_slots[i + 2]["kind"] == "back"
+        ):
+            i += 1
+            continue
+
+        tw_est = max(0.14, min(0.24, 0.5 * (float(s1["cw_s"]) + float(s2["cw_s"])) if s1["cw_s"] else tw_default))
+        th_est = max(0.18, min(0.32, 0.5 * (float(s1["ch_s"]) + float(s2["ch_s"]))))
+        ref_uy = 0.5 * (float(s1["uy"]) + float(s2["uy"]))
+        left_ux = ux1 - max(tw_est, ux2 - ux1)
+        right_ux = ux2 + max(tw_est, ux2 - ux1)
+
+        # 确认左右两侧预期槽位未被其它已检出牌占据
+        occupied = any(
+            abs(float(other["ux"]) - left_ux) < 0.12 or abs(float(other["ux"]) - right_ux) < 0.12
+            for k, other in enumerate(out_slots)
+            if k not in (i, i + 1)
+        )
+        if occupied:
+            i += 1
+            continue
+
+        left_back = _probe_flank_ankan_back_slot(warp_ctx, rot_code, left_ux, ref_uy, tw_est, th_est, sw, sh)
+        right_back = _probe_flank_ankan_back_slot(warp_ctx, rot_code, right_ux, ref_uy, tw_est, th_est, sw, sh)
+        if left_back is not None and right_back is not None:
+            out_slots.insert(i + 2, right_back)
+            out_slots.insert(i, left_back)
+            i += 4
+            continue
+        i += 1
+    return out_slots
+
+
+def _build_locator_melds(
+    stage_bgr: np.ndarray,
+    warp_ctx: _TableWarpContext,
+    boxes: Sequence[Tuple[int, int, int, int, float]],
+    used_indices: set[int],
+    classifier: object,
+    bad_reject_thresh: float,
+    collect_tile_crops: bool,
+) -> Dict[str, PlayerMeldsResult]:
+    """将剩余定位框映射到四家副露带，识别横置/加杠叠牌/暗杠牌背，并复用 _group_meld_slots 动态规划分组。"""
+    sh, sw = stage_bgr.shape[:2]
+    canvas = warp_ctx.canvas_size
+    center = warp_ctx.center
+    sq = warp_ctx.square_size
+    h_mat = warp_ctx.H_mat
+
+    seat_cands: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
+    for idx, (x1, y1, x2, y2, score) in enumerate(boxes):
+        if idx in used_indices:
+            continue
+        best_seat: Optional[str] = None
+        best_proj: Optional[Dict[str, float]] = None
+        best_dist = float("inf")
+        for seat, rot_code, _south in _LOCATOR_SEAT_CONFIGS:
+            cfg = _LOCATOR_MELD_ZONE_CFGS[seat]
+            proj = _project_stage_box_to_seat(
+                (float(x1), float(y1), float(x2), float(y2)),
+                h_mat, rot_code, canvas, center, sq,
+            )
+            if proj is None:
+                continue
+            ux, uy, cw_s, ch_s = proj["ux"], proj["uy"], proj["cw_s"], proj["ch_s"]
+            if not (cfg["y_min"] <= uy <= cfg["y_max"] and cfg["x_min"] <= ux <= cfg["x_max"]):
+                continue
+            if not (0.08 <= cw_s <= 0.45 and 0.08 <= ch_s <= 0.45):
+                continue
+            y_mid = 0.5 * (cfg["y_min"] + cfg["y_max"])
+            dist = abs(uy - y_mid) + max(0.0, cfg["anchor_min"] - ux) * 0.2
+            if dist < best_dist:
+                best_dist = dist
+                best_seat = seat
+                best_proj = proj
+        if best_seat is not None and best_proj is not None:
+            seat_cands[best_seat].append(
+                {
+                    "idx": idx,
+                    "bbox_stage": (x1, y1, x2, y2),
+                    "score": score,
+                    "proj": best_proj,
+                }
+            )
+
+    seat_meta = {s: (rot_code, south) for s, rot_code, south in _LOCATOR_SEAT_CONFIGS}
+    melds: Dict[str, PlayerMeldsResult] = {}
+
+    # 收集待分类的所有副露单张以支持整帧批量推理
+    seat_slot_specs: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
+    all_crop_tasks: List[Tuple[str, int, int, np.ndarray, np.ndarray, bool, bool]] = []
+    # tuple: (seat, slot_idx, tile_idx, raw_crop, clean_crop, is_stacked, is_sideways)
+
+    for seat in RIVER_SEAT_ORDER:
+        items = seat_cands[seat]
+        if not items:
+            continue
+        cfg = _LOCATOR_MELD_ZONE_CFGS[seat]
+        rot_code, south_edge = seat_meta[seat]
+
+        # 同位置去重（不合并垂直堆叠的加杠上下两张牌）
+        items.sort(key=lambda it: float(it["score"]), reverse=True)
+        deduped: List[Dict[str, object]] = []
+        for it in items:
+            p = it["proj"]  # type: ignore[assignment]
+            dup = False
+            for kept in deduped:
+                kp = kept["proj"]  # type: ignore[assignment]
+                if abs(p["ux"] - kp["ux"]) < 0.08 and abs(p["uy"] - kp["uy"]) < 0.08:  # type: ignore[index]
+                    dup = True
+                    break
+            if not dup:
+                deduped.append(it)
+
+        # 从座位最右侧锚点向左连续追踪，隔离中段牌墙或其它杂项
+        deduped.sort(key=lambda it: float(it["proj"]["ux"]), reverse=True)  # type: ignore[index]
+        if float(deduped[0]["proj"]["ux"]) < cfg["anchor_min"]:  # type: ignore[index]
+            continue
+
+        chained: List[Dict[str, object]] = [deduped[0]]
+        cur_min_ux = float(deduped[0]["proj"]["ux"])  # type: ignore[index]
+        for it in deduped[1:]:
+            ux = float(it["proj"]["ux"])  # type: ignore[index]
+            if (cur_min_ux - ux) <= 0.55:
+                chained.append(it)
+                cur_min_ux = min(cur_min_ux, ux)
+            else:
+                break
+
+        # 1) 识别垂直堆叠的加杠 (stacked) 双牌对
+        chained.sort(key=lambda it: float(it["proj"]["ux"]))  # type: ignore[index]
+        paired: set[int] = set()
+        raw_slots: List[Dict[str, object]] = []
+        for i in range(len(chained)):
+            if i in paired:
+                continue
+            pi = chained[i]["proj"]  # type: ignore[assignment]
+            best_j: Optional[int] = None
+            best_dx = 0.11
+            for j in range(i + 1, len(chained)):
+                if j in paired:
+                    continue
+                pj = chained[j]["proj"]  # type: ignore[assignment]
+                dx = abs(float(pi["ux"]) - float(pj["ux"]))  # type: ignore[index]
+                dy = abs(float(pi["uy"]) - float(pj["uy"]))  # type: ignore[index]
+                if dx <= best_dx and 0.10 <= dy <= 0.36:
+                    best_dx = dx
+                    best_j = j
+            if best_j is not None:
+                paired.add(i)
+                paired.add(best_j)
+                # uy 较大者为底座鸣牌，uy 较小者为上方加杠牌
+                a, b = chained[i], chained[best_j]
+                if float(a["proj"]["uy"]) >= float(b["proj"]["uy"]):  # type: ignore[index]
+                    lo_it, up_it = a, b
+                else:
+                    lo_it, up_it = b, a
+                raw_slots.append({"kind": "stacked", "items": [lo_it, up_it]})
+
+        unpaired_items = [chained[i] for i in range(len(chained)) if i not in paired]
+        if unpaired_items:
+            ars = sorted(float(it["proj"]["aspect"]) for it in unpaired_items)  # type: ignore[index]
+            cws = sorted(float(it["proj"]["cw_s"]) for it in unpaired_items)  # type: ignore[index]
+            chs = sorted(float(it["proj"]["ch_s"]) for it in unpaired_items)  # type: ignore[index]
+            up_ar_ref = float(np.percentile(ars, 35)) if len(ars) >= 2 else 0.73
+            up_w_ref = float(np.percentile(cws, 35)) if len(cws) >= 2 else cfg["tw_up"]
+            up_h_ref = float(np.percentile(chs, 75)) if len(chs) >= 2 else 0.245
+            for it in unpaired_items:
+                ar = float(it["proj"]["aspect"])  # type: ignore[index]
+                cw_s = float(it["proj"]["cw_s"])  # type: ignore[index]
+                ch_s = float(it["proj"]["ch_s"])  # type: ignore[index]
+                shorter_than_upright = (ch_s <= 0.92 * up_h_ref)
+                is_sideways = (
+                    (ar >= 1.15)
+                    or (
+                        shorter_than_upright
+                        and ar >= 0.95
+                        and (ar >= up_ar_ref * 1.28 or cw_s >= up_w_ref * 1.14)
+                    )
+                )
+                raw_slots.append({"kind": ("sideways" if is_sideways else "upright"), "items": [it]})
+
+        # 按规范 x 从左到右排序（与 _group_meld_slots 约定一致）
+        raw_slots.sort(
+            key=lambda sl: float(np.mean([it["proj"]["ux"] for it in sl["items"]]))  # type: ignore[index,attr-defined]
+        )
+
+        for slot_idx, sl in enumerate(raw_slots):
+            kind = str(sl["kind"])
+            sl_items: List[Dict[str, object]] = sl["items"]  # type: ignore[assignment]
+            is_stacked = (kind == "stacked")
+            is_sideways = (kind == "sideways")
+            tile_entries: List[Dict[str, object]] = []
+            for t_idx, it in enumerate(sl_items):
+                raw_crop, clean_crop, _, quad_stage = _extract_locator_warped_tile_crop(
+                    stage_bgr,
+                    warp_ctx,
+                    it["bbox_stage"],  # type: ignore[arg-type]
+                    it["proj"],  # type: ignore[arg-type]
+                    rot_code,
+                    south_edge,
+                    rotate_90cw=(is_stacked or is_sideways),
+                )
+                tile_entries.append(
+                    {
+                        "bbox_stage": it["bbox_stage"],
+                        "quad_stage": quad_stage,
+                        "raw_crop": raw_crop,
+                        "clean_crop": clean_crop,
+                        "is_called": bool(is_stacked or is_sideways),
+                        "is_kakan_added": bool(is_stacked and t_idx == 1),
+                    }
+                )
+                all_crop_tasks.append(
+                    (seat, slot_idx, t_idx, raw_crop, clean_crop, is_stacked, is_sideways)
+                )
+
+            ux_mean = float(np.mean([it["proj"]["ux"] for it in sl_items]))  # type: ignore[index]
+            uy_mean = float(np.mean([it["proj"]["uy"] for it in sl_items]))  # type: ignore[index]
+            cw_mean = float(np.mean([it["proj"]["cw_s"] for it in sl_items]))  # type: ignore[index]
+            ch_mean = float(np.mean([it["proj"]["ch_s"] for it in sl_items]))  # type: ignore[index]
+            seat_slot_specs[seat].append(
+                {
+                    "kind": kind,
+                    "x_center": center + ux_mean * sq,
+                    "ux": ux_mean,
+                    "uy": uy_mean,
+                    "cw_s": cw_mean,
+                    "ch_s": ch_mean,
+                    "entries": tile_entries,
+                }
+            )
+
+    clean_crops = [task[4] for task in all_crop_tasks]
+    preds = _classify_crops_with_backend(
+        classifier, clean_crops, bad_reject_thresh=bad_reject_thresh, is_low_res=True
+    )
+
+    pred_map: Dict[Tuple[str, int, int], Tuple[str, float, float, bool]] = {}
+    for task, pred in zip(all_crop_tasks, preds):
+        pred_map[(task[0], task[1], task[2])] = pred
+
+    for seat in RIVER_SEAT_ORDER:
+        cfg = _LOCATOR_MELD_ZONE_CFGS[seat]
+        rot_code, _ = seat_meta[seat]
+        final_slots: List[Dict[str, object]] = []
+        for slot_idx, spec in enumerate(seat_slot_specs[seat]):
+            kind = str(spec["kind"])
+            entries: List[Dict[str, object]] = spec["entries"]  # type: ignore[assignment]
+            classified_tiles: List[MeldTile] = []
+            slot_kind = kind
+            drop_slot = False
+
+            for t_idx, ent in enumerate(entries):
+                code, conf, _bad_p, is_bad = pred_map[(seat, slot_idx, t_idx)]
+                raw_crop: np.ndarray = ent["raw_crop"]  # type: ignore[assignment]
+                clean_crop: np.ndarray = ent["clean_crop"]  # type: ignore[assignment]
+                back_frac = float((_build_tile_back_mask(raw_crop) > 0).mean()) if raw_crop.size > 0 else 0.0
+                face_frac = float((_build_river_tile_face_mask(raw_crop) > 0).mean()) if raw_crop.size > 0 else 0.0
+
+                is_face_down = False
+                if kind == "upright":
+                    if (is_bad or conf < 0.45) and back_frac >= 0.26 and face_frac < 0.38:
+                        is_face_down = True
+                    elif back_frac >= 0.40 and face_frac < 0.25:
+                        is_face_down = True
+                elif kind == "sideways":
+                    if (is_bad or conf < 0.45) and back_frac >= 0.32 and face_frac < 0.35:
+                        is_face_down = True
+
+                if is_face_down:
+                    slot_kind = "back"
+                    classified_tiles.append(
+                        MeldTile(
+                            code="5z",
+                            confidence=0.0,
+                            bbox_stage=ent["bbox_stage"],  # type: ignore[arg-type]
+                            quad_stage=ent["quad_stage"],  # type: ignore[arg-type]
+                            is_called=False,
+                            is_kakan_added=False,
+                            is_face_down=True,
+                            crop_bgr=None,
+                        )
+                    )
+                    continue
+
+                if is_bad or code not in TILE_CN_NAMES:
+                    if kind == "stacked":
+                        continue
+                    drop_slot = True
+                    break
+
+                classified_tiles.append(
+                    MeldTile(
+                        code=code,
+                        confidence=conf,
+                        bbox_stage=ent["bbox_stage"],  # type: ignore[arg-type]
+                        quad_stage=ent["quad_stage"],  # type: ignore[arg-type]
+                        is_called=bool(ent["is_called"]),
+                        is_kakan_added=bool(ent["is_kakan_added"]),
+                        is_face_down=False,
+                        crop_bgr=(clean_crop.copy() if collect_tile_crops else None),
+                    )
+                )
+
+            if drop_slot or not classified_tiles:
+                continue
+            if slot_kind == "stacked" and len(classified_tiles) == 1:
+                slot_kind = "sideways"
+                classified_tiles[0].is_kakan_added = False
+            final_slots.append(
+                {
+                    "kind": slot_kind,
+                    "x_center": spec["x_center"],
+                    "ux": spec["ux"],
+                    "uy": spec["uy"],
+                    "cw_s": spec["cw_s"],
+                    "ch_s": spec["ch_s"],
+                    "tiles_classified": classified_tiles,
+                }
+            )
+
+        final_slots = _synthesize_missing_ankan_backs(
+            final_slots, warp_ctx, rot_code, cfg["tw_up"], sw, sh
+        )
+        seat_groups = _group_meld_slots(final_slots)
+        melds[seat] = PlayerMeldsResult(
+            seat=seat,
+            seat_cn=RIVER_SEAT_CN[seat],
+            melds=seat_groups,
+            mpsz_list=[g.mpsz for g in seat_groups],
+        )
+    return melds
+
+
+def _analyze_stage_with_locator(
+    stage_bgr: np.ndarray,
+    stage_rect: Tuple[int, int, int, int],
+    compass_quad: Optional[np.ndarray],
+    *,
+    locator: object,
+    classifier: object,
+    recognize_hand: bool,
+    recognize_rivers: bool,
+    recognize_melds: bool,
+    compute_advice: bool,
+    collect_tile_crops: bool,
+    locator_score_thresh: float,
+    locator_nms_iou: float,
+    locator_bad_thresh: float,
+    recognition_start: float,
+) -> HandRecognitionResult:
+    """两阶段 CNN 识别：记分盘定位 -> 牌位定位器获取全桌牌框 -> 规范映射与单牌分类 -> 手牌/四家牌河/四家副露结构化汇总。"""
+    # 严格约定：未检测到记分盘时绝不回退比例 ROI，直接返回未检测到对局
+    if compass_quad is None:
+        return HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=stage_rect,
+            rivers={},
+            compass_quad_stage=None,
+            drawn_tile=None,
+            mahjong_detected=False,
+            melds={},
+            recognition_time_ms=max(0.0, (time.perf_counter() - recognition_start) * 1000.0),
+            discard_advice=None,
+        )
+
+    warp_ctx = _build_table_warp_context(
+        stage_bgr,
+        compass_quad,
+        tile_face_mask=None,
+        canvas_size=(2400 if recognize_melds else 1800),
+    )
+    if warp_ctx is None:
+        return HandRecognitionResult(
+            tiles=[],
+            mpsz_compact="",
+            mpsz_plain="",
+            mpsz_split_drawn=None,
+            stage_rect=stage_rect,
+            rivers={},
+            compass_quad_stage=None,
+            drawn_tile=None,
+            mahjong_detected=False,
+            melds={},
+            recognition_time_ms=max(0.0, (time.perf_counter() - recognition_start) * 1000.0),
+            discard_advice=None,
+        )
+
+    compass_quad_stage: Tuple[Tuple[float, float], ...] = tuple(
+        (float(pt[0]), float(pt[1])) for pt in compass_quad
+    )
+    raw_boxes = locator.locate(  # type: ignore[attr-defined]
+        stage_bgr,
+        score_thresh=locator_score_thresh,
+        nms_iou=locator_nms_iou,
+    )
+
+    sh, sw = stage_bgr.shape[:2]
+    sanitized_boxes: List[Tuple[int, int, int, int, float]] = []
+    for b in raw_boxes:
+        ix1 = max(0, min(sw - 1, int(math.floor(float(b.x1)))))
+        iy1 = max(0, min(sh - 1, int(math.floor(float(b.y1)))))
+        ix2 = max(ix1 + 1, min(sw, int(math.ceil(float(b.x2)))))
+        iy2 = max(iy1 + 1, min(sh, int(math.ceil(float(b.y2)))))
+        if (ix2 - ix1) < 4 or (iy2 - iy1) < 4:
+            continue
+        sanitized_boxes.append((ix1, iy1, ix2, iy2, float(b.score)))
+
+    # 始终先标记底部手牌带候选框，避免手牌渗入自家/上家副露区
+    hand_indices, ref_h, y_top_med, _ = _select_locator_hand_candidates(stage_bgr, sanitized_boxes)
+    used_indices: set[int] = set(hand_indices)
+
+    detected_tiles: List[DetectedTile] = []
+    if recognize_hand and hand_indices:
+        detected_tiles = _build_locator_hand_tiles(
+            stage_bgr,
+            sanitized_boxes,
+            hand_indices,
+            ref_h,
+            y_top_med,
+            classifier=classifier,
+            bad_reject_thresh=locator_bad_thresh,
+            collect_tile_crops=collect_tile_crops,
+        )
+
+    rivers: Dict[str, PlayerRiverResult] = {}
+    if recognize_rivers:
+        rivers = _build_locator_rivers(
+            stage_bgr,
+            warp_ctx,
+            sanitized_boxes,
+            used_indices,
+            classifier=classifier,
+            bad_reject_thresh=locator_bad_thresh,
+            collect_tile_crops=collect_tile_crops,
+        )
+
+    melds: Dict[str, PlayerMeldsResult] = {}
+    if recognize_melds:
+        melds = _build_locator_melds(
+            stage_bgr,
+            warp_ctx,
+            sanitized_boxes,
+            used_indices,
+            classifier=classifier,
+            bad_reject_thresh=locator_bad_thresh,
+            collect_tile_crops=collect_tile_crops,
+        )
+
+    all_codes = [t.code for t in detected_tiles]
+    mpsz_compact = format_mpsz(all_codes, use_zero_for_aka=True, sort_tiles=True)
+    mpsz_plain = format_mpsz(all_codes, use_zero_for_aka=False, sort_tiles=True)
+
+    drawn_tile = detected_tiles[-1] if (detected_tiles and detected_tiles[-1].is_drawn_tile) else None
+    mpsz_split: Optional[str] = None
+    if drawn_tile is not None and len(detected_tiles) >= 2:
+        closed_codes = [t.code for t in detected_tiles[:-1]]
+        mpsz_split = f"{format_mpsz(closed_codes, use_zero_for_aka=True, sort_tiles=True)} + {drawn_tile.code}"
+
+    recognition_time_ms = max(0.0, (time.perf_counter() - recognition_start) * 1000.0)
+    res = HandRecognitionResult(
+        tiles=detected_tiles,
+        mpsz_compact=mpsz_compact,
+        mpsz_plain=mpsz_plain,
+        mpsz_split_drawn=mpsz_split,
+        stage_rect=stage_rect,
+        rivers=rivers,
+        compass_quad_stage=compass_quad_stage,
+        drawn_tile=drawn_tile,
+        mahjong_detected=True,
+        melds=melds,
+        recognition_time_ms=recognition_time_ms,
+    )
+    if compute_advice and recognize_hand and res.tiles:
+        res.discard_advice = compute_discard_advice_from_recognition(res)
+    return res
+
+
 def analyze_mahjong_image(
     client_bgr: np.ndarray,
-    classifier: Optional[RiichiTileClassifier] = None,
+    classifier: Optional[object] = None,
     recognize_hand: bool = True,
     recognize_rivers: bool = True,
     recognize_melds: bool = True,
@@ -5647,10 +7958,15 @@ def analyze_mahjong_image(
     prelocated_compass_checked: bool = False,
     compute_advice: bool = True,
     collect_tile_crops: bool = False,
+    locator: Optional[object] = None,
+    locator_score_thresh: float = 0.35,
+    locator_nms_iou: float = 0.45,
+    locator_bad_thresh: float = 0.55,
 ) -> HandRecognitionResult:
     """输入窗口或屏幕缓冲区图像 (BGR)，输出下部手牌、四家牌河与四家副露完整识别结果"""
     if classifier is None:
-        classifier = RiichiTileClassifier()
+        attached_clf = getattr(locator, "tile_classifier", None) if locator is not None else None
+        classifier = attached_clf if attached_clf is not None else RiichiTileClassifier()
 
     recognition_start = time.perf_counter()
     ch, cw = client_bgr.shape[:2]
@@ -5684,6 +8000,24 @@ def analyze_mahjong_image(
             compass_quad = capture_slot["compass"]  # type: ignore[assignment]
         else:
             compass_quad = detect_table_compass(stage_bgr)
+
+    if locator is not None:
+        return _analyze_stage_with_locator(
+            stage_bgr,
+            stage_rect,
+            compass_quad,
+            locator=locator,
+            classifier=classifier,
+            recognize_hand=recognize_hand,
+            recognize_rivers=recognize_rivers,
+            recognize_melds=recognize_melds,
+            compute_advice=compute_advice,
+            collect_tile_crops=collect_tile_crops,
+            locator_score_thresh=locator_score_thresh,
+            locator_nms_iou=locator_nms_iou,
+            locator_bad_thresh=locator_bad_thresh,
+            recognition_start=recognition_start,
+        )
 
     has_compass = compass_quad is not None
     compass_quad_stage: Optional[Tuple[Tuple[float, float], ...]] = (
@@ -5865,7 +8199,7 @@ def analyze_mahjong_image(
 def capture_and_analyze_screen(
     monitor_index: Optional[int] = None,
     bbox: Optional[Tuple[int, int, int, int]] = None,
-    classifier: Optional[RiichiTileClassifier] = None,
+    classifier: Optional[object] = None,
     recognize_hand: bool = True,
     recognize_rivers: bool = True,
     recognize_melds: bool = True,
@@ -5875,6 +8209,10 @@ def capture_and_analyze_screen(
     glare_retry_delay: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
     compute_advice: bool = True,
     collect_tile_crops: bool = False,
+    locator: Optional[object] = None,
+    locator_score_thresh: float = 0.35,
+    locator_nms_iou: float = 0.45,
+    locator_bad_thresh: float = 0.55,
 ) -> Tuple[np.ndarray, HandRecognitionResult]:
     """
     直接从系统屏幕缓冲区截屏并识别画面中的雀魂麻将对局（若屏幕无雀魂窗口则返回 mahjong_detected=False）。
@@ -5902,6 +8240,10 @@ def capture_and_analyze_screen(
         prelocated_compass_checked=preloc.compass_checked,
         compute_advice=compute_advice,
         collect_tile_crops=collect_tile_crops,
+        locator=locator,
+        locator_score_thresh=locator_score_thresh,
+        locator_nms_iou=locator_nms_iou,
+        locator_bad_thresh=locator_bad_thresh,
     )
     return screen_bgr, result
 
@@ -6662,7 +9004,11 @@ def run_watch_loop(
     debug_dir: Path = Path("debug_output"),
     save_tiles: bool = False,
     tile_dataset_dir: Path = DEFAULT_TILE_DATASET_DIR,
-    classifier: Optional[RiichiTileClassifier] = None,
+    classifier: Optional[object] = None,
+    locator: Optional[object] = None,
+    locator_score_thresh: float = 0.35,
+    locator_nms_iou: float = 0.45,
+    locator_bad_thresh: float = 0.55,
     renderer: Optional[InPlaceTerminalRenderer] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
     max_iterations: Optional[int] = None,
@@ -6729,6 +9075,10 @@ def run_watch_loop(
                     prelocated_compass_checked=preloc.compass_checked,
                     compute_advice=show_advice,
                     collect_tile_crops=save_tiles,
+                    locator=locator,
+                    locator_score_thresh=locator_score_thresh,
+                    locator_nms_iou=locator_nms_iou,
+                    locator_bad_thresh=locator_bad_thresh,
                 )
                 # [计划删除] 仅在显式启用 --watch-meld-debounce 时执行 3 帧多数投票防抖
                 if meld_stabilizer is not None:
@@ -6889,6 +9239,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="可选：使用训练好的 CNN 单牌分类模型路径（.onnx 或 .pt）替代传统规则分类器",
     )
+    parser.add_argument(
+        "--locator-model",
+        default=None,
+        help="可选：使用训练好的 CNN 牌位定位模型路径（.onnx 或 .pt），须配合 --cnn-model 联合启用两阶段识别",
+    )
+    parser.add_argument(
+        "--locator-score-thresh",
+        type=float,
+        default=0.35,
+        help="配合 --locator-model 使用：定位热力图峰值阈值（默认：0.35）",
+    )
+    parser.add_argument(
+        "--locator-nms-iou",
+        type=float,
+        default=0.45,
+        help="配合 --locator-model 使用：定位候选框 NMS IoU 阈值（默认：0.45）",
+    )
+    parser.add_argument(
+        "--locator-bad-thresh",
+        type=float,
+        default=0.55,
+        help="配合 --locator-model 使用：单牌分类器拒绝 bad 误检的概率阈值（默认：0.55）",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -6902,19 +9275,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--glare-delay 必须为非负有限数值")
     if args.top_k < 1:
         parser.error("--top-k 必须大于等于 1")
+    if not math.isfinite(args.locator_score_thresh) or not (0.0 <= args.locator_score_thresh <= 1.0):
+        parser.error("--locator-score-thresh 必须在 [0.0, 1.0] 范围内")
+    if not math.isfinite(args.locator_nms_iou) or not (0.0 <= args.locator_nms_iou <= 1.0):
+        parser.error("--locator-nms-iou 必须在 [0.0, 1.0] 范围内")
+    if not math.isfinite(args.locator_bad_thresh) or not (0.0 <= args.locator_bad_thresh <= 1.0):
+        parser.error("--locator-bad-thresh 必须在 [0.0, 1.0] 范围内")
 
     if args.watch and args.image:
         parser.error("--watch 仅支持监视窗口或屏幕（--screen），不能与 --image 同时使用")
 
-    cnn_classifier = None
-    if args.cnn_model:
-        cnn_model_path = Path(args.cnn_model)
-        if not cnn_model_path.exists():
-            print(f"错误：找不到 CNN 模型文件 {cnn_model_path}", file=sys.stderr)
-            return 1
-        from vision_training.infer_screenshot import TileCnnBackend
+    if args.locator_model and not args.cnn_model:
+        print("错误：使用 --locator-model 启用两阶段 CNN 识别时，必须同时指定 --cnn-model 单牌分类模型路径。", file=sys.stderr)
+        return 1
 
-        cnn_classifier = TileCnnBackend(cnn_model_path)
+    cnn_model_path: Optional[Path] = Path(args.cnn_model) if args.cnn_model else None
+    locator_model_path: Optional[Path] = Path(args.locator_model) if args.locator_model else None
+    if cnn_model_path is not None and not cnn_model_path.exists():
+        print(f"错误：找不到 CNN 模型文件 {cnn_model_path}", file=sys.stderr)
+        return 1
+    if locator_model_path is not None and not locator_model_path.exists():
+        print(f"错误：找不到定位模型文件 {locator_model_path}", file=sys.stderr)
+        return 1
+
+    cnn_classifier = TileCnnBackend(cnn_model_path) if cnn_model_path is not None else None
+    locator_backend = (
+        TileLocatorBackend(
+            locator_model_path,
+            tile_classifier=cnn_classifier,
+            bad_reject_thresh=args.locator_bad_thresh,
+            score_thresh=args.locator_score_thresh,
+            nms_iou=args.locator_nms_iou,
+        )
+        if locator_model_path is not None
+        else None
+    )
 
     avoid_glare = not args.no_glare_debounce
     debug_dir = Path(args.debug_dir)
@@ -6934,6 +9329,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             save_tiles=args.save_tiles,
             tile_dataset_dir=tile_dataset_dir,
             classifier=cnn_classifier,
+            locator=locator_backend,
+            locator_score_thresh=args.locator_score_thresh,
+            locator_nms_iou=args.locator_nms_iou,
+            locator_bad_thresh=args.locator_bad_thresh,
             avoid_glare=avoid_glare,
             glare_max_retries=args.glare_retries,
             glare_retry_delay=args.glare_delay,
@@ -6986,6 +9385,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prelocated_compass_checked=preloc.compass_checked,
         compute_advice=not args.no_advice,
         collect_tile_crops=args.save_tiles,
+        locator=locator_backend,
+        locator_score_thresh=args.locator_score_thresh,
+        locator_nms_iou=args.locator_nms_iou,
+        locator_bad_thresh=args.locator_bad_thresh,
     )
     print_recognition_report(
         result,
