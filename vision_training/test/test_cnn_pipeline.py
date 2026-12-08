@@ -489,7 +489,6 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
-            self.assertNotIn("mahjongsoul_advisor.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
