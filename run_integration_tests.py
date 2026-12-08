@@ -5,7 +5,8 @@
 
 遍历 test_data 目录下的全部测试图片，逐张以 `--image` 命令行方式调用
 mahjongsoul_advisor.py 进行端到端识别，并将原始截图（*_<ts>_raw.png）、
-调试标注图（*_<ts>_debug.png）与单张识别报告（*_result.txt）输出到 debug_output 目录。
+调试标注图（*_<ts>_debug.png）、检测框坐标数据（*_<ts>_boxes.txt）与
+单张识别报告（*_result.txt）输出到 debug_output 目录。
 
 用法：
     python run_integration_tests.py
@@ -22,7 +23,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -45,6 +46,7 @@ class ImageIntegrationOutcome:
     stderr: str
     error_reason: str = ""
     raw_image_path: Optional[Path] = None
+    boxes_text_path: Optional[Path] = None
 
 
 def collect_test_images(test_dir: Path) -> List[Path]:
@@ -152,6 +154,7 @@ def run_single_image_cli(
 
     raw_img = _extract_saved_path(proc.stdout, "原始截图已保存至")
     debug_img = _extract_saved_path(proc.stdout, "调试标注图已保存至")
+    boxes_txt = _extract_saved_path(proc.stdout, "检测框数据已保存至")
     expected_prefix = f"{img_path.stem}_"
     raw_valid = _is_valid_new_saved_image(
         raw_img,
@@ -167,6 +170,13 @@ def run_single_image_cli(
         expected_prefix=expected_prefix,
         expected_suffix="_debug.png",
     )
+    boxes_valid = _is_valid_new_saved_image(
+        boxes_txt,
+        debug_dir_norm=debug_dir_norm,
+        preexisting_files=preexisting_files,
+        expected_prefix=expected_prefix,
+        expected_suffix="_boxes.txt",
+    )
 
     reasons: List[str] = []
     if proc.returncode != 0:
@@ -175,12 +185,20 @@ def run_single_image_cli(
         reasons.append(f"missing_raw_image={img_path.stem}")
     if not debug_valid:
         reasons.append(f"missing_debug_image={img_path.stem}")
-    if raw_valid and debug_valid:
-        assert raw_img is not None and debug_img is not None
-        raw_stem = raw_img.name[:-len("_raw.png")]
-        debug_stem = debug_img.name[:-len("_debug.png")]
-        if raw_stem != debug_stem:
-            reasons.append(f"mismatched_save_pair={raw_img.name}!={debug_img.name}")
+    if not boxes_valid:
+        reasons.append(f"missing_boxes_txt={img_path.stem}")
+    valid_stems: List[Tuple[str, str]] = []
+    if raw_valid:
+        assert raw_img is not None
+        valid_stems.append((raw_img.name, raw_img.name[:-len("_raw.png")]))
+    if debug_valid:
+        assert debug_img is not None
+        valid_stems.append((debug_img.name, debug_img.name[:-len("_debug.png")]))
+    if boxes_valid:
+        assert boxes_txt is not None
+        valid_stems.append((boxes_txt.name, boxes_txt.name[:-len("_boxes.txt")]))
+    if len({stem for _, stem in valid_stems}) > 1:
+        reasons.append("mismatched_save_pair=" + "!=".join(name for name, _ in valid_stems))
     if "画面来源:" not in proc.stdout:
         reasons.append("missing_report_header")
     if "未在画面中检测到雀魂麻将对局窗口" in proc.stdout:
@@ -202,6 +220,7 @@ def run_single_image_cli(
         stderr=proc.stderr,
         error_reason="; ".join(reasons),
         raw_image_path=raw_img if raw_valid else None,
+        boxes_text_path=boxes_txt if boxes_valid else None,
     )
 
 

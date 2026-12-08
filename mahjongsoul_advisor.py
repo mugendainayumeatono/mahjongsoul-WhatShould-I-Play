@@ -6045,6 +6045,71 @@ def save_debug_visualization(
     out_path.write_bytes(encoded.tobytes())
 
 
+def format_debug_boxes_txt(
+    client_bgr: np.ndarray,
+    result: HandRecognitionResult,
+) -> str:
+    """将截图分辨率及每张检测到的麻将牌编码与四角像素坐标格式化为文本。"""
+    height, width = int(client_bgr.shape[0]), int(client_bgr.shape[1])
+    sx1, sy1, _, _ = result.stage_rect
+    lines: List[str] = [f"{width}x{height}"]
+
+    def _bbox_to_corners(
+        bbox_stage: Tuple[int, int, int, int],
+    ) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+        x1, y1, x2, y2 = bbox_stage
+        gx1 = int(round(sx1 + x1))
+        gy1 = int(round(sy1 + y1))
+        gx2 = int(round(sx1 + x2))
+        gy2 = int(round(sy1 + y2))
+        return ((gx1, gy1), (gx2, gy1), (gx2, gy2), (gx1, gy2))
+
+    def _quad_to_corners(
+        quad_stage: Sequence[Tuple[int, int]],
+        bbox_stage: Tuple[int, int, int, int],
+    ) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+        if len(quad_stage) == 4:
+            return tuple((int(round(sx1 + x)), int(round(sy1 + y))) for x, y in quad_stage)  # type: ignore[return-value]
+        return _bbox_to_corners(bbox_stage)
+
+    def _format_line(
+        code: str,
+        corners: Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]],
+    ) -> str:
+        return f"{code} " + " ".join(f"{x},{y}" for x, y in corners)
+
+    for t in result.tiles:
+        lines.append(_format_line(t.code, _bbox_to_corners(t.bbox_stage)))
+
+    for seat in RIVER_SEAT_ORDER:
+        river = result.rivers.get(seat)
+        if river is None:
+            continue
+        for t in river.tiles:
+            lines.append(_format_line(t.code, _quad_to_corners(t.quad_stage, t.bbox_stage)))
+
+    for seat in RIVER_SEAT_ORDER:
+        mres = result.melds.get(seat)
+        if mres is None:
+            continue
+        for grp in mres.melds:
+            for t in grp.tiles:
+                lines.append(_format_line(t.code, _quad_to_corners(t.quad_stage, t.bbox_stage)))
+
+    return "\n".join(lines) + "\n"
+
+
+def save_debug_boxes_txt(
+    client_bgr: np.ndarray,
+    result: HandRecognitionResult,
+    out_path: Path,
+) -> None:
+    """将图片分辨率与每张检测到牌的牌面编码及四角像素坐标保存为 UTF-8 文本文件。"""
+    content = format_debug_boxes_txt(client_bgr, result)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(content, encoding="utf-8", newline="\n")
+
+
 def format_recognition_time(elapsed_ms: float) -> str:
     """格式化纯图像识别耗时（毫秒，保留 1 位小数）"""
     return f"{max(0.0, float(elapsed_ms)):.1f} ms"
@@ -6334,8 +6399,8 @@ def _capture_live_source(
 def _save_debug_artifacts(
     client_bgr: np.ndarray, result: HandRecognitionResult, debug_dir: Path,
     *, from_screen: bool, img_path: Optional[Path] = None,
-) -> Tuple[Path, Path]:
-    """按时间戳与防重名序号成对保存原始截图（*_raw.png）与调试标注图（*_debug.png），返回 (raw_out, vis_out)。"""
+) -> Tuple[Path, Path, Path]:
+    """按时间戳与防重名序号成组保存原始截图（*_raw.png）、调试标注图（*_debug.png）与检测框坐标文本（*_boxes.txt），返回 (raw_out, vis_out, txt_out)。"""
     debug_dir.mkdir(parents=True, exist_ok=True)
     ok, enc = cv2.imencode(".png", client_bgr)
     if not ok:
@@ -6362,7 +6427,8 @@ def _save_debug_artifacts(
         stem = base if dup_idx == 0 else f"{base}_{dup_idx:02d}"
         raw_out = debug_dir / f"{stem}_raw.png"
         vis_out = debug_dir / f"{stem}_debug.png"
-        if raw_out.exists() or vis_out.exists():
+        txt_out = debug_dir / f"{stem}_boxes.txt"
+        if raw_out.exists() or vis_out.exists() or txt_out.exists():
             dup_idx += 1
             continue
         try:
@@ -6374,10 +6440,13 @@ def _save_debug_artifacts(
 
     try:
         save_debug_visualization(client_bgr, result, vis_out)
+        save_debug_boxes_txt(client_bgr, result, txt_out)
     except Exception:
         raw_out.unlink(missing_ok=True)
+        vis_out.unlink(missing_ok=True)
+        txt_out.unlink(missing_ok=True)
         raise
-    return raw_out, vis_out
+    return raw_out, vis_out, txt_out
 
 
 def _sanitize_tile_source_tag(source_tag: str) -> str:
@@ -6681,11 +6750,12 @@ def run_watch_loop(
                     advice_top_k=advice_top_k,
                 )
                 if save:
-                    raw_out, vis_out = _save_debug_artifacts(
+                    raw_out, vis_out, txt_out = _save_debug_artifacts(
                         client_bgr, result, debug_path, from_screen=from_screen
                     )
                     frame_text += f"\n原始截图已保存至: {raw_out.resolve()}"
                     frame_text += f"\n调试标注图已保存至: {vis_out.resolve()}"
+                    frame_text += f"\n检测框数据已保存至: {txt_out.resolve()}"
                 if save_tiles:
                     if not result.mahjong_detected:
                         last_saved_tile_sig = None
@@ -6743,11 +6813,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--image", default=None, help="可选：直接分析指定的本地截图路径，跳过实时窗口截取")
     parser.add_argument("--screen", action="store_true", help="直接从系统屏幕缓冲区截屏并分析（无需按标题查找窗口句柄）")
     parser.add_argument("--monitor", type=int, default=None, help="配合 --screen 使用：显示器编号（默认为主屏；0=全虚拟桌面；1,2,...=指定显示器）")
-    parser.add_argument("--debug-dir", default="debug_output", help="保存截图与识别标注图的目录（默认：debug_output）")
+    parser.add_argument("--debug-dir", default="debug_output", help="保存截图、识别标注图与检测框数据文本的目录（默认：debug_output）")
     parser.add_argument(
         "--save",
         action="store_true",
-        help="同时保存原始截图与调试标注图，并自动附加时间戳与序号防止重名覆盖（默认仅在内存中处理，不保存图像）",
+        help="同时保存原始截图（*_raw.png）、调试标注图（*_debug.png）与检测框坐标数据（*_boxes.txt），并自动附加时间戳与序号防止重名覆盖（默认仅在内存中处理，不保存文件）",
     )
     parser.add_argument(
         "--save-tiles",
@@ -6927,11 +6997,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.save:
-        raw_out, vis_out = _save_debug_artifacts(
+        raw_out, vis_out, txt_out = _save_debug_artifacts(
             client_bgr, result, debug_dir, from_screen=from_screen, img_path=img_path
         )
         print(f"原始截图已保存至: {raw_out.resolve()}")
         print(f"调试标注图已保存至: {vis_out.resolve()}")
+        print(f"检测框数据已保存至: {txt_out.resolve()}")
 
     if args.save_tiles:
         source_tag = img_path.stem if img_path is not None else ("screen" if from_screen else "window")
