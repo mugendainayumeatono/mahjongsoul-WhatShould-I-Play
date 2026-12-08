@@ -262,7 +262,7 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 - **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--epochs-detector`、`--epochs-locator`、`--locator-batch-size`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 与 `train_cnn.py` 复用 `vision_training/cnn/constants.py` 的同一套纯 Python 校验逻辑，先在本地校验配置文件完整性再透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
 
 打包及下载产物路径（代码与数据集分离打包，均已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`mahjongsoul_advisor.py`、`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test/test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
+- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test/test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
 - `vision_training/build/data_set.zip`：**独立数据集压缩包**，按 `<class>/<img.png>` 存放 `data_dir` 下的类别切片图像（若本地 `data_dir` 含 0 张图像，仍会生成合法的空 `data_set.zip` 并输出提示日志，确保 `--package-only` 始终产出完整的 3 个文件）。远端与 Notebook 解压器均具备 Zip-Slip 路径穿越校验，且同时兼容 `<class>/<img.png>`、`data_set/<class>/<img.png>` 与 `vision_training/data_set/<class>/<img.png>` 三种目录布局。
 - `vision_training/build/colab_train_cnn.ipynb`：按 `--config` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
 - `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json`、`training_summary.json`、`training_curves.png` 等）。

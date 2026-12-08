@@ -264,12 +264,6 @@ def build_training_bundle(
         code_files.append((test_init, "vision_training/test/__init__.py"))
         seen_arcnames.add("vision_training/test/__init__.py")
 
-    advisor_src = repo_root / "mahjongsoul_advisor.py"
-    if not advisor_src.is_file():
-        raise FileNotFoundError(f"Missing required advisor module: {advisor_src}")
-    code_files.append((advisor_src, "mahjongsoul_advisor.py"))
-    seen_arcnames.add("mahjongsoul_advisor.py")
-
     configs_dir = vision_dir / "configs"
     if configs_dir.is_dir():
         for cfg_file in sorted(configs_dir.glob("*.json")):

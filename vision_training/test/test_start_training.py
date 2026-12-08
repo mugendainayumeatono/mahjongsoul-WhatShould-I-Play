@@ -631,7 +631,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
-            self.assertIn("mahjongsoul_advisor.py", names)
+            self.assertNotIn("mahjongsoul_advisor.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
@@ -2088,7 +2088,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(rc_ext, 0)
             with zipfile.ZipFile(build_dir / "mahjong_cnn_bundle.zip", "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("mahjongsoul_advisor.py", names)
+                self.assertNotIn("mahjongsoul_advisor.py", names)
                 self.assertIn(start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME, names)
                 packed_custom = json.loads(zf.read(start_training.EXTERNAL_BUNDLE_CONFIG_ARCNAME).decode("utf-8"))
                 self.assertEqual(packed_custom["epochs_tile"], 12)
