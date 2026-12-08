@@ -239,6 +239,7 @@ class _MockColabState:
         self.refreshed_token = "proxy-tok-2"
         self.calls: list[tuple[str, str, dict[str, str]]] = []
         self.created_runtimes: list[str] = []
+        self.created_runtime_bodies: list[dict] = []
         self.deleted_runtimes: list[str] = []
         self.deleted_sessions: list[str] = []
         self.upload_chunks: dict[str, list[tuple[int | None, bytes]]] = {}
@@ -455,6 +456,8 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
 
             if parsed.path == "/v1beta/runtimes":
                 state.created_runtimes.append("runtimes/rt-created")
+                if body:
+                    state.created_runtime_bodies.append(json.loads(body.decode("utf-8")))
                 self._send_json(200, {"name": "operations/op-123", "done": False})
                 return
 
@@ -2030,6 +2033,184 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn("--config", called_cmd)
             self.assertEqual(called_cmd[called_cmd.index("--config") + 1], str(custom_cfg))
             self.assertNotIn("--mode", called_cmd)
+
+    def test_tpu_accelerator_normalization_variant_inference_and_specs(self) -> None:
+        self.assertEqual(start_training.normalize_accelerator_name("v5e-1"), "V5E1")
+        self.assertEqual(start_training.normalize_accelerator_name("V5E_1"), "V5E1")
+        self.assertEqual(start_training.normalize_accelerator_name("TPU_V5E1"), "V5E1")
+        self.assertEqual(start_training.normalize_accelerator_name("v6e-1"), "V6E1")
+        self.assertEqual(start_training.normalize_accelerator_name("v2-8"), "V28")
+
+        for tpu_name in ("v5e-1", "V5E_1", "v5e1", "TPU_V5E1", "v6e-1", "v2-8", "v5e", "TPU"):
+            self.assertTrue(start_training.is_tpu_accelerator_name(tpu_name), f"Expected TPU: {tpu_name}")
+        for non_tpu in ("T4", "L4", "A100", "H100", "V100", "NONE", "AUTO", ""):
+            self.assertFalse(start_training.is_tpu_accelerator_name(non_tpu), f"Expected non-TPU: {non_tpu}")
+
+        self.assertEqual(start_training.resolve_variant_and_accelerator(None, None), ("GPU", "T4"))
+        self.assertEqual(start_training.resolve_variant_and_accelerator("TPU", None), ("TPU", "AUTO"))
+        self.assertEqual(start_training.resolve_variant_and_accelerator("CPU", None), ("CPU", "NONE"))
+        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "v5e-1"), ("TPU", "v5e-1"))
+        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "v6e-1"), ("TPU", "v6e-1"))
+        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "NONE"), ("CPU", "NONE"))
+        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "L4"), ("GPU", "L4"))
+
+        parsed_default = start_training.parse_args([])
+        self.assertEqual((parsed_default.variant, parsed_default.accelerator), ("GPU", "T4"))
+        parsed_tpu_only = start_training.parse_args(["--variant", "TPU"])
+        self.assertEqual((parsed_tpu_only.variant, parsed_tpu_only.accelerator), ("TPU", "AUTO"))
+        parsed_tpu_accel = start_training.parse_args(["--accelerator", "v6e-1"])
+        self.assertEqual((parsed_tpu_accel.variant, parsed_tpu_accel.accelerator), ("TPU", "v6e-1"))
+
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        state.specs_payload.extend(
+            [
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V2_8", "shape": "SHAPE_STANDARD"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+            ]
+        )
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            client = start_training.ColabRestClient(
+                access_token="oauth-abc",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+            )
+            self.assertEqual(
+                client.select_runtime_spec(variant="TPU", accelerator="T4"),
+                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"},
+            )
+            self.assertEqual(
+                client.select_runtime_spec(variant="TPU", accelerator="AUTO"),
+                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"},
+            )
+            for alias in ("v6e-1", "V6E_1", "v6e1", "TPU_V6E1"):
+                self.assertEqual(
+                    client.select_runtime_spec(variant="TPU", accelerator=alias),
+                    {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"},
+                )
+            self.assertEqual(
+                client.select_runtime_spec(variant="TPU", accelerator="v5e"),
+                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"},
+            )
+            self.assertEqual(
+                client.select_runtime_spec(variant="TPU", accelerator="v2-8"),
+                {"variant": "VARIANT_TPU", "accelerator": "V2_8", "shape": "SHAPE_STANDARD"},
+            )
+
+            # Future TPU fallback when priority list doesn't match
+            state.specs_payload = [
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V7X1", "shape": "SHAPE_STANDARD"}, "eligible": True}
+            ]
+            self.assertEqual(
+                client.select_runtime_spec(variant="TPU", accelerator="AUTO"),
+                {"variant": "VARIANT_TPU", "accelerator": "V7X1", "shape": "SHAPE_STANDARD"},
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_tpu_notebook_patching_remote_script_and_end_to_end_rest(self) -> None:
+        template = Path(__file__).resolve().parent / "colab_train_cnn.ipynb"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            tpu_nb = tmp / "tpu.ipynb"
+            start_training.patch_colab_notebook(
+                template,
+                tpu_nb,
+                config_path="vision_training/configs/smoke.json",
+                stage="all",
+                variant="TPU",
+                accelerator="v6e-1",
+            )
+            tpu_meta = json.loads(tpu_nb.read_text(encoding="utf-8"))["metadata"]
+            self.assertEqual(tpu_meta.get("accelerator"), "TPU")
+            self.assertNotIn("gpuType", tpu_meta.get("colab", {}))
+
+            cpu_nb = tmp / "cpu.ipynb"
+            start_training.patch_colab_notebook(
+                template,
+                cpu_nb,
+                config_path="vision_training/configs/smoke.json",
+                stage="all",
+                variant="CPU",
+                accelerator="NONE",
+            )
+            cpu_meta = json.loads(cpu_nb.read_text(encoding="utf-8"))["metadata"]
+            self.assertNotIn("accelerator", cpu_meta)
+            self.assertNotIn("gpuType", cpu_meta.get("colab", {}))
+
+        tpu_script = start_training.build_remote_training_script(
+            config_path="vision_training/configs/smoke.json",
+            stage="all",
+            runtime_variant="TPU",
+        )
+        ast.parse(tpu_script, filename="remote_tpu.py")
+        self.assertIn("RUNTIME_VARIANT = 'TPU'", tpu_script)
+        self.assertIn("torch_tpu", tpu_script)
+        self.assertIn("torch_xla", tpu_script)
+        self.assertIn("Aborting instead of silently training on CPU", tpu_script)
+        self.assertIn('"--device", "tpu"', tpu_script)
+
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="TPU done\n")
+        state = _MockColabState(ws.port)
+        state.specs_payload.extend(
+            [
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+            ]
+        )
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                build_dir = tmp / "build"
+                out_dir = tmp / "out"
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    rc = start_training.main(
+                        [
+                            "--config",
+                            "vision_training/configs/smoke.json",
+                            "--stage",
+                            "all",
+                            "--accelerator",
+                            "v6e-1",
+                            "--data-dir",
+                            str(data_dir),
+                            "--build-dir",
+                            str(build_dir),
+                            "--output-dir",
+                            str(out_dir),
+                            "--access-token",
+                            "tok-ok",
+                            "--api-base-url",
+                            f"http://127.0.0.1:{srv.server_port}",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    state.created_runtime_bodies[-1]["runtimeSpec"],
+                    {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"},
+                )
+                self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
+                self.assertIn("runtimes/rt-created", state.deleted_runtimes)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
 
 
 if __name__ == "__main__":

@@ -721,10 +721,10 @@ class SyntheticBoardDataset:
         stride: int = DETECTOR_STRIDE,
         seed: int = 42,
     ) -> None:
-        import torch
+        import torch  # noqa: F401 - fail-fast check without storing unpicklable module ref
 
-        self._torch = torch
-        self.tile_samples_by_class, self.bad_samples = group_samples_by_class(samples)
+        self._raw_samples: List[TileSample] = list(samples)
+        self.tile_samples_by_class, self.bad_samples = group_samples_by_class(self._raw_samples)
         self.num_samples = int(num_samples)
         self.img_size = int(img_size)
         self.stride = int(stride)
@@ -749,6 +749,8 @@ class SyntheticBoardDataset:
         return self.num_samples
 
     def __getitem__(self, idx: int):
+        import torch
+
         rng = np.random.default_rng(self.seed + self._epoch * 100003 + idx)
         img_bgr, boxes_xyxy, class_ids = generate_synthetic_board(
             self.tile_samples_by_class,
@@ -767,9 +769,28 @@ class SyntheticBoardDataset:
             num_classes=len(TILE_CLASSES),
         )
         targets_torch = {
-            key: self._torch.from_numpy(val) for key, val in targets_np.items()
+            key: torch.from_numpy(val) for key, val in targets_np.items()
         }
-        return self._torch.from_numpy(img_chw), targets_torch
+        return torch.from_numpy(img_chw), targets_torch
+
+
+def _rebuild_synthetic_board_torch_dataset(
+    samples: Sequence[TileSample],
+    num_samples: int,
+    img_size: int,
+    stride: int,
+    seed: int,
+    epoch: int,
+):
+    ds = build_synthetic_board_torch_dataset(
+        samples=samples,
+        num_samples=num_samples,
+        img_size=img_size,
+        stride=stride,
+        seed=seed,
+    )
+    ds.set_epoch(epoch)
+    return ds
 
 
 def build_synthetic_board_torch_dataset(
@@ -783,7 +804,18 @@ def build_synthetic_board_torch_dataset(
     from torch.utils.data import Dataset
 
     class _TorchSyntheticBoardDataset(SyntheticBoardDataset, Dataset):
-        pass
+        def __reduce__(self):
+            return (
+                _rebuild_synthetic_board_torch_dataset,
+                (
+                    self._raw_samples,
+                    self.num_samples,
+                    self.img_size,
+                    self.stride,
+                    self.seed,
+                    self._epoch,
+                ),
+            )
 
     return _TorchSyntheticBoardDataset(
         samples=samples,

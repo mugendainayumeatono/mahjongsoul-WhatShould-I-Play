@@ -13,9 +13,13 @@ import ast
 import importlib.util
 import inspect
 import json
+import os
+import pickle
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
@@ -567,6 +571,141 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertIn("Unknown training parameter", str(bad_ctx.exception))
 
 
+class TestTpuBackendResolution(unittest.TestCase):
+    @staticmethod
+    def _make_fake_torch(cuda_available: bool = False):
+        class _FakeDevice:
+            def __init__(self, spec: str) -> None:
+                self.spec = str(spec)
+                self.type = self.spec.split(":", 1)[0]
+
+            def __str__(self) -> str:
+                return self.spec
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(
+            is_available=lambda: cuda_available,
+            manual_seed_all=lambda _s: None,
+        )
+        fake_torch.device = lambda spec: _FakeDevice(spec)
+        fake_torch.zeros = lambda *args, **kwargs: types.SimpleNamespace(
+            device=kwargs.get("device"),
+            detach=lambda: None,
+        )
+        fake_torch.manual_seed = lambda _s: None
+        return fake_torch
+
+    def test_resolve_device_with_backend_precedence_and_explicit_errors(self) -> None:
+        from vision_training import train_cnn
+
+        # 1) auto prefers CUDA over TPU/CPU
+        fake_torch_cuda = self._make_fake_torch(cuda_available=True)
+        with mock.patch.dict(sys.modules, {"torch": fake_torch_cuda}):
+            dev, backend = train_cnn._resolve_device_with_backend("auto")
+            self.assertEqual(dev.type, "cuda")
+            self.assertEqual(backend, "cuda")
+
+        # 2) auto picks torch_tpu when CUDA unavailable and torch_tpu works
+        fake_torch = self._make_fake_torch(cuda_available=False)
+        fake_torch.tpu = types.SimpleNamespace(is_available=lambda: True)
+        fake_torch_tpu = types.ModuleType("torch_tpu")
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "torch_tpu": fake_torch_tpu}):
+            dev, backend = train_cnn._resolve_device_with_backend("auto")
+            self.assertEqual(dev.type, "tpu")
+            self.assertEqual(backend, "torch_tpu")
+            self.assertTrue(train_cnn._is_tpu_device(dev))
+            self.assertFalse(train_cnn._is_xla_device(dev))
+
+        # 3) auto falls back to torch_xla only when XLA hardware type is TPU
+        fake_torch_no_tpu = self._make_fake_torch(cuda_available=False)
+        fake_xla_dev = types.SimpleNamespace(type="xla")
+        fake_xla = types.ModuleType("torch_xla")
+        fake_xla.device = lambda *args: fake_xla_dev
+        fake_xla_rt = types.ModuleType("torch_xla.runtime")
+        fake_xla_rt.device_type = lambda: "TPU"
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch_no_tpu,
+                "torch_tpu": None,
+                "torch_xla": fake_xla,
+                "torch_xla.runtime": fake_xla_rt,
+            },
+        ), mock.patch.object(train_cnn, "_has_tpu_hardware_env", return_value=True):
+            dev, backend = train_cnn._resolve_device_with_backend("auto")
+            self.assertEqual(dev.type, "xla")
+            self.assertEqual(backend, "torch_xla")
+            self.assertTrue(train_cnn._is_tpu_device(dev))
+            self.assertTrue(train_cnn._is_xla_device(dev))
+
+        # 4) auto does NOT pick XLA-CPU when torch_xla reports CPU
+        fake_xla_rt.device_type = lambda: "CPU"
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch_no_tpu,
+                "torch_tpu": None,
+                "torch_xla": fake_xla,
+                "torch_xla.runtime": fake_xla_rt,
+            },
+        ), mock.patch.object(train_cnn, "_has_tpu_hardware_env", return_value=False):
+            dev, backend = train_cnn._resolve_device_with_backend("auto")
+            self.assertEqual(dev.type, "cpu")
+            self.assertEqual(backend, "cpu")
+
+        # 5) Explicit "tpu" and "xla" fail clearly when backends are unavailable
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch_no_tpu,
+                "torch_tpu": None,
+                "torch_xla": None,
+            },
+        ):
+            with self.assertRaises(RuntimeError) as tpu_err:
+                train_cnn._resolve_device_with_backend("tpu")
+            self.assertIn("torch_tpu", str(tpu_err.exception))
+            with self.assertRaises(RuntimeError) as xla_err:
+                train_cnn._resolve_device_with_backend("xla")
+            self.assertIn("torch_xla", str(xla_err.exception))
+
+        # 6) Explicit "xla:0" succeeds when torch_xla is available
+        with mock.patch.dict(
+            sys.modules,
+            {"torch": fake_torch_no_tpu, "torch_xla": fake_xla, "torch_xla.runtime": fake_xla_rt},
+        ):
+            dev, backend = train_cnn._resolve_device_with_backend("xla:0")
+            self.assertEqual(dev.type, "xla")
+            self.assertEqual(backend, "torch_xla")
+
+    def test_grad_scaler_and_cpu_state_dict_helpers(self) -> None:
+        from vision_training import train_cnn
+
+        self.assertIsNone(train_cnn._make_grad_scaler(False))
+
+        class _FakeTensor:
+            def __init__(self, dev_type: str) -> None:
+                self.device = types.SimpleNamespace(type=dev_type)
+                self.moved_to_cpu = False
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                self.moved_to_cpu = True
+                return self
+
+            def clone(self):
+                return self
+
+        t = _FakeTensor("xla")
+        fake_model = types.SimpleNamespace(state_dict=lambda: {"w": t})
+        with mock.patch.object(train_cnn, "_xla_sync") as mock_sync:
+            sd = train_cnn._cpu_state_dict(fake_model)
+        mock_sync.assert_called_once()
+        self.assertTrue(sd["w"].moved_to_cpu)
+
+
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
 class TestPyTorchAndOnnxPipeline(unittest.TestCase):
     def test_mahjong_tile_cnn_forward_backward_and_pooling(self) -> None:
@@ -777,6 +916,84 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             )
             dets = detector_backend.detect(board_bgr)
             self.assertIsInstance(dets, list)
+
+    def test_detector_loss_static_masked_parity_zero_boxes_and_bfloat16(self) -> None:
+        import torch
+        import torch.nn.functional as F
+        from vision_training.cnn.models import MahjongDetectorLoss
+
+        criterion = MahjongDetectorLoss(label_smoothing=0.05)
+        fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE
+        boxes = np.array([[20.0, 30.0, 52.0, 78.0], [100.0, 120.0, 140.0, 180.0]], dtype=np.float32)
+        cls_ids = np.array([3, 19], dtype=np.int64)
+        np_t = encode_centernet_targets(boxes, cls_ids)
+        targets = {k: torch.from_numpy(v).unsqueeze(0) for k, v in np_t.items()}
+
+        torch.manual_seed(7)
+        hm_logits = torch.randn((1, 1, fm, fm), dtype=torch.bfloat16, requires_grad=True)
+        box_pred = torch.randn((1, 4, fm, fm), dtype=torch.bfloat16, requires_grad=True)
+        cls_logits = torch.randn((1, len(TILE_CLASSES), fm, fm), dtype=torch.bfloat16, requires_grad=True)
+
+        total, parts = criterion.compute_loss_components((hm_logits, box_pred, cls_logits), targets)
+        self.assertEqual(total.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(total).item())
+
+        valid_mask = targets["cls_target"].ne(-100)
+        ref_cls_loss = F.cross_entropy(
+            cls_logits.float().permute(0, 2, 3, 1)[valid_mask],
+            targets["cls_target"][valid_mask],
+            label_smoothing=0.05,
+        )
+        self.assertAlmostEqual(float(parts["cls_loss"].item()), float(ref_cls_loss.item()), places=5)
+        total.backward()
+        self.assertTrue(torch.isfinite(cls_logits.grad).all().item())
+
+        # Zero positive boxes must yield finite 0.0 box/cls loss and finite gradients
+        empty_t = encode_centernet_targets(np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64))
+        empty_targets = {k: torch.from_numpy(v).unsqueeze(0) for k, v in empty_t.items()}
+        hm2 = torch.zeros((1, 1, fm, fm), dtype=torch.float32, requires_grad=True)
+        box2 = torch.ones((1, 4, fm, fm), dtype=torch.float32, requires_grad=True)
+        cls2 = torch.ones((1, len(TILE_CLASSES), fm, fm), dtype=torch.float32, requires_grad=True)
+        total_empty, parts_empty = criterion.compute_loss_components((hm2, box2, cls2), empty_targets)
+        self.assertAlmostEqual(float(parts_empty["box_loss"].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(parts_empty["cls_loss"].item()), 0.0, places=6)
+        total_empty.backward()
+        self.assertTrue(torch.isfinite(total_empty).item())
+        self.assertTrue(torch.isfinite(box2.grad).all().item())
+        self.assertTrue(torch.isfinite(cls2.grad).all().item())
+
+    def test_torch_datasets_pickle_roundtrip_for_spawn_dataloader(self) -> None:
+        from vision_training.cnn.dataset import build_tile_torch_dataset
+        from vision_training.cnn.synthetic_board import build_synthetic_board_torch_dataset
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            p1 = tmp / "1m.png"
+            p2 = tmp / "bad.png"
+            write_image_png(p1, _make_synthetic_tile_bgr(52, 36, (40, 120, 220), seed=1))
+            write_image_png(p2, _make_synthetic_tile_bgr(44, 44, (80, 80, 80), seed=2))
+            samples = [
+                TileSample(path=p1, label="1m", class_idx=1, base_group="g1", is_rot90l=False),
+                TileSample(path=p2, label=BAD_CLASS, class_idx=37, base_group="g2", is_rot90l=False),
+            ]
+
+            tile_ds = build_tile_torch_dataset(samples, augment=True, size=TILE_INPUT_SIZE, seed=99)
+            tile_ds.set_epoch(7)
+            tile_ds_restored = pickle.loads(pickle.dumps(tile_ds))
+            self.assertEqual(tile_ds_restored._epoch, 7)
+            self.assertEqual(len(tile_ds_restored), 2)
+            x, y = tile_ds_restored[0]
+            self.assertEqual(tuple(x.shape), (3, TILE_INPUT_SIZE, TILE_INPUT_SIZE))
+            self.assertEqual(y, 1)
+
+            board_ds = build_synthetic_board_torch_dataset(samples, num_samples=4, seed=11)
+            board_ds.set_epoch(5)
+            board_ds_restored = pickle.loads(pickle.dumps(board_ds))
+            self.assertEqual(board_ds_restored._epoch, 5)
+            self.assertEqual(len(board_ds_restored), 4)
+            bx, bt = board_ds_restored[0]
+            self.assertEqual(tuple(bx.shape), (3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE))
+            self.assertIn("heatmap", bt)
 
 
 if __name__ == "__main__":

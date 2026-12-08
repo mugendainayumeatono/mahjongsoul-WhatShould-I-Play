@@ -252,6 +252,26 @@ def create_detector_cnn(
     return _MahjongDetectorCNN()
 
 
+def _disable_autocast_ctx(torch_mod, device_type: str):
+    """Return a context manager disabling autocast when supported by device_type."""
+    amp_mod = getattr(torch_mod, "amp", None)
+    autocast_fn = getattr(amp_mod, "autocast", None) if amp_mod is not None else None
+    if autocast_fn is None:
+        return contextlib.nullcontext()
+    autocast_mode = getattr(amp_mod, "autocast_mode", None)
+    is_avail = getattr(autocast_mode, "is_autocast_available", None)
+    if callable(is_avail):
+        try:
+            if not is_avail(device_type):
+                return contextlib.nullcontext()
+        except Exception:
+            return contextlib.nullcontext()
+    try:
+        return autocast_fn(device_type=device_type, enabled=False)
+    except (RuntimeError, ValueError, TypeError):
+        return contextlib.nullcontext()
+
+
 def create_detector_loss(
     alpha: float = 2.0,
     beta: float = 4.0,
@@ -272,7 +292,11 @@ def create_detector_loss(
             self.box_weight = float(box_weight)
             self.cls_weight = float(cls_weight)
             self.label_smoothing = float(label_smoothing)
-            self.last_components: Dict[str, float] = {}
+            self._last_part_tensors: Dict[str, torch.Tensor] = {}
+
+        @property
+        def last_components(self) -> Dict[str, float]:
+            return {k: float(v.item()) for k, v in self._last_part_tensors.items()}
 
         def compute_loss_components(
             self,
@@ -280,11 +304,7 @@ def create_detector_loss(
             targets: Dict[str, torch.Tensor],
         ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
             hm_logits, box_pred, cls_logits = preds
-            amp_ctx = (
-                torch.amp.autocast(device_type=hm_logits.device.type, enabled=False)
-                if (hasattr(torch, "amp") and hasattr(torch.amp, "autocast"))
-                else contextlib.nullcontext()
-            )
+            amp_ctx = _disable_autocast_ctx(torch, hm_logits.device.type)
             with amp_ctx:
                 hm_f32 = hm_logits.float()
                 box_f32 = box_pred.float()
@@ -312,30 +332,29 @@ def create_detector_loss(
                 num_pos = pos_inds.sum().clamp(min=1.0)
                 hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
 
-                # 2. Masked Smooth-L1 on box_f32
+                # 2. Static-shape Masked Smooth-L1 on box_f32 (avoids XLA host sync & recompiles)
                 pos_count = pos_mask.sum()
-                if float(pos_count.detach().item()) > 0.0:
-                    mask_4 = pos_mask.expand_as(box_f32)
-                    box_loss = F.smooth_l1_loss(
-                        box_f32 * mask_4,
-                        target_box * mask_4,
-                        reduction="sum",
-                    ) / (pos_count.clamp(min=1.0) * 4.0)
-                else:
-                    box_loss = box_f32.sum() * 0.0
+                mask_4 = pos_mask.expand_as(box_f32)
+                box_loss = F.smooth_l1_loss(
+                    box_f32 * mask_4,
+                    target_box * mask_4,
+                    reduction="sum",
+                ) / (pos_count.clamp(min=1.0) * 4.0)
 
-                # 3. Masked CrossEntropy on cls_f32
-                valid_cls = cls_target.ne(-100)
-                if bool(valid_cls.any().detach().item()):
-                    cls_logits_flat = cls_f32.permute(0, 2, 3, 1)[valid_cls]
-                    cls_targets_flat = cls_target[valid_cls]
-                    cls_loss = F.cross_entropy(
-                        cls_logits_flat,
-                        cls_targets_flat,
-                        label_smoothing=self.label_smoothing,
+                # 3. Static-shape Masked CrossEntropy on cls_f32
+                valid_cls_mask = cls_target.ne(-100).to(dtype=torch.float32)
+                safe_targets = cls_target.clamp(min=0)
+                log_probs = F.log_softmax(cls_f32, dim=1)
+                nll = -log_probs.gather(1, safe_targets.unsqueeze(1)).squeeze(1)
+                if self.label_smoothing > 0.0:
+                    smooth_loss = -log_probs.mean(dim=1)
+                    per_pixel_cls = (
+                        (1.0 - self.label_smoothing) * nll
+                        + self.label_smoothing * smooth_loss
                     )
                 else:
-                    cls_loss = cls_f32.sum() * 0.0
+                    per_pixel_cls = nll
+                cls_loss = (per_pixel_cls * valid_cls_mask).sum() / valid_cls_mask.sum().clamp(min=1.0)
 
                 total = hm_loss + self.box_weight * box_loss + self.cls_weight * cls_loss
             parts = {
@@ -343,9 +362,7 @@ def create_detector_loss(
                 "box_loss": box_loss,
                 "cls_loss": cls_loss,
             }
-            self.last_components = {
-                k: float(v.detach().item()) for k, v in parts.items()
-            }
+            self._last_part_tensors = {k: v.detach() for k, v in parts.items()}
             return total, parts
 
         def forward(self, *args) -> torch.Tensor:

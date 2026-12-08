@@ -364,9 +364,8 @@ class TileClassificationDataset:
         size: int = TILE_INPUT_SIZE,
         seed: int = 42,
     ) -> None:
-        import torch
+        import torch  # noqa: F401 - fail-fast check without storing unpicklable module ref
 
-        self._torch = torch
         self.samples: List[TileSample] = list(samples)
         self.augment = bool(augment)
         self.size = int(size)
@@ -381,6 +380,8 @@ class TileClassificationDataset:
         return len(self.samples)
 
     def __getitem__(self, idx: int):
+        import torch
+
         sample = self.samples[idx]
         bgr = read_image_bgr(sample.path)
         if self.augment:
@@ -388,7 +389,19 @@ class TileClassificationDataset:
             bgr = augment_tile_bgr(bgr, rng)
         rgb_sq = letterbox_square_rgb(bgr, size=self.size)
         chw = normalize_rgb_chw(rgb_sq)
-        return self._torch.from_numpy(chw), int(sample.class_idx)
+        return torch.from_numpy(chw), int(sample.class_idx)
+
+
+def _rebuild_tile_torch_dataset(
+    samples: Sequence[TileSample],
+    augment: bool,
+    size: int,
+    seed: int,
+    epoch: int,
+):
+    ds = build_tile_torch_dataset(samples=samples, augment=augment, size=size, seed=seed)
+    ds.set_epoch(epoch)
+    return ds
 
 
 def build_tile_torch_dataset(
@@ -401,6 +414,10 @@ def build_tile_torch_dataset(
     from torch.utils.data import Dataset
 
     class _TorchTileDataset(TileClassificationDataset, Dataset):
-        pass
+        def __reduce__(self):
+            return (
+                _rebuild_tile_torch_dataset,
+                (self.samples, self.augment, self.size, self.seed, self._epoch),
+            )
 
     return _TorchTileDataset(samples=samples, augment=augment, size=size, seed=seed)

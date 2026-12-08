@@ -47,6 +47,60 @@ _VARIANT_MAP = {
     "TPU": "VARIANT_TPU",
 }
 _AUTO_ACCELERATOR_PRIORITY = ("L4", "T4", "A100", "H100")
+_AUTO_GPU_ACCELERATOR_PRIORITY = _AUTO_ACCELERATOR_PRIORITY
+_AUTO_TPU_ACCELERATOR_PRIORITY = ("V5E1", "V6E1", "V28")
+_TPU_ACCEL_RE = re.compile(r"^V[2-9](?:[A-Z]+\d*|[1-9]\d*)?$")
+
+
+def normalize_accelerator_name(name: str) -> str:
+    """Normalize accelerator names (e.g. 'v5e-1', 'V5E_1', 'TPU_V5E1' -> 'V5E1')."""
+    cleaned = re.sub(r"[\s_-]+", "", str(name or "").strip().upper())
+    if cleaned.startswith("TPU") and len(cleaned) > 3:
+        cleaned = cleaned[3:]
+    return cleaned
+
+
+def is_tpu_accelerator_name(name: str) -> bool:
+    """Return True if an accelerator string identifies a TPU model (not GPU like V100)."""
+    raw = str(name or "").strip().upper()
+    if not raw:
+        return False
+    if raw.startswith("TPU"):
+        return True
+    norm = normalize_accelerator_name(raw)
+    return bool(_TPU_ACCEL_RE.match(norm))
+
+
+def resolve_variant_and_accelerator(
+    variant: Optional[str],
+    accelerator: Optional[str],
+) -> Tuple[str, str]:
+    """Infer or normalize (variant, accelerator) from optional CLI inputs."""
+    norm_variant = variant.strip().upper() if variant is not None and str(variant).strip() else None
+    accel_clean = (
+        str(accelerator).strip() if accelerator is not None and str(accelerator).strip() else None
+    )
+
+    if norm_variant is None:
+        if accel_clean is not None:
+            if normalize_accelerator_name(accel_clean) == "NONE":
+                norm_variant = "CPU"
+            elif is_tpu_accelerator_name(accel_clean):
+                norm_variant = "TPU"
+            else:
+                norm_variant = "GPU"
+        else:
+            norm_variant = "GPU"
+
+    if accel_clean is None:
+        if norm_variant == "TPU":
+            accel_clean = "AUTO"
+        elif norm_variant == "CPU":
+            accel_clean = "NONE"
+        else:
+            accel_clean = "T4"
+
+    return norm_variant, accel_clean
 
 
 class ColabApiError(RuntimeError):
@@ -450,12 +504,33 @@ def patch_colab_notebook(
     rclone_remote: Optional[str] = None,
     drive_data_dir: Optional[str] = None,
     drive_project_dir: Optional[str] = None,
+    variant: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> Path:
     """Write a copy of colab_train_cnn.ipynb with configuration variables patched."""
     if not template_path.is_file():
         raise FileNotFoundError(f"Notebook template not found: {template_path}")
 
     nb = json.loads(template_path.read_text(encoding="utf-8"))
+    if variant is not None:
+        norm_variant = variant.strip().upper()
+        metadata = nb.setdefault("metadata", {})
+        colab_meta = metadata.get("colab")
+        if not isinstance(colab_meta, dict):
+            colab_meta = {}
+            metadata["colab"] = colab_meta
+        if norm_variant == "TPU":
+            metadata["accelerator"] = "TPU"
+            colab_meta.pop("gpuType", None)
+        elif norm_variant == "CPU":
+            metadata.pop("accelerator", None)
+            colab_meta.pop("gpuType", None)
+        elif norm_variant == "GPU":
+            metadata["accelerator"] = "GPU"
+            if accelerator is not None:
+                acc_up = str(accelerator).strip().upper()
+                if acc_up and acc_up not in ("AUTO", "ANY", "NONE"):
+                    colab_meta["gpuType"] = acc_up
     replacements: List[Tuple[re.Pattern[str], str]] = [
         (re.compile(r'^(STAGE\s*=\s*)"[^"]*"(.*)$'), stage),
     ]
@@ -954,16 +1029,26 @@ class ColabRestClient:
         accel_target = accelerator.strip().upper()
         if variant_key == "VARIANT_CPU" and accel_target in ("", "T4", "AUTO", "ANY"):
             accel_target = "NONE"
+        elif variant_key == "VARIANT_TPU" and accel_target in ("", "T4", "AUTO", "ANY"):
+            accel_target = "AUTO"
 
         specs = self.list_runtime_specs()
         eligible = [s for s in specs if s.get("eligible", True) and isinstance(s.get("key"), dict)]
         by_variant = [s for s in eligible if str(s["key"].get("variant", "")).upper() == variant_key]
 
         if accel_target in ("AUTO", "ANY"):
+            priority = (
+                _AUTO_TPU_ACCELERATOR_PRIORITY
+                if variant_key == "VARIANT_TPU"
+                else _AUTO_GPU_ACCELERATOR_PRIORITY
+            )
             candidates: List[Dict[str, Any]] = []
-            for preferred in _AUTO_ACCELERATOR_PRIORITY:
+            for preferred in priority:
+                pref_norm = normalize_accelerator_name(preferred)
                 matched = [
-                    s for s in by_variant if str(s["key"].get("accelerator", "")).upper() == preferred
+                    s
+                    for s in by_variant
+                    if normalize_accelerator_name(str(s["key"].get("accelerator", ""))) == pref_norm
                 ]
                 if matched:
                     candidates = matched
@@ -974,6 +1059,25 @@ class ColabRestClient:
             candidates = [
                 s for s in by_variant if str(s["key"].get("accelerator", "")).upper() == accel_target
             ]
+            if not candidates:
+                target_norm = normalize_accelerator_name(accel_target)
+                candidates = [
+                    s
+                    for s in by_variant
+                    if normalize_accelerator_name(str(s["key"].get("accelerator", ""))) == target_norm
+                ]
+            if not candidates and variant_key == "VARIANT_TPU":
+                target_norm = normalize_accelerator_name(accel_target)
+                prefix_matches = [
+                    s
+                    for s in by_variant
+                    if normalize_accelerator_name(str(s["key"].get("accelerator", ""))).startswith(target_norm)
+                ]
+                distinct_accels = {
+                    str(s["key"].get("accelerator", "")).upper() for s in prefix_matches
+                }
+                if len(distinct_accels) == 1:
+                    candidates = prefix_matches
 
         if not candidates:
             available = [
@@ -1774,6 +1878,7 @@ def build_remote_training_script(
     rclone_remote: str = DEFAULT_RCLONE_REMOTE,
     drive_data_dir: str = DEFAULT_DRIVE_DATA_DIR,
     drive_project_dir: str = DEFAULT_DRIVE_PROJECT_DIR,
+    runtime_variant: str = "GPU",
 ) -> str:
     """Generate the self-contained Python script executed inside the Colab kernel."""
     if not run_remote_tests and not (config_path and str(config_path).strip()):
@@ -1781,6 +1886,9 @@ def build_remote_training_script(
     norm_mount = normalize_drive_mount_method(drive_mount_method)
     norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
     norm_config = str(config_path).strip() if config_path else ""
+    norm_variant = str(runtime_variant or "GPU").strip().upper()
+    if norm_variant.startswith("VARIANT_"):
+        norm_variant = norm_variant[len("VARIANT_") :]
     return f'''
 import configparser
 import json
@@ -1796,6 +1904,7 @@ from pathlib import Path, PurePosixPath
 
 TRAIN_CONFIG = {norm_config!r}
 STAGE = {stage!r}
+RUNTIME_VARIANT = {norm_variant!r}
 RUN_REMOTE_TESTS = {bool(run_remote_tests)!r}
 DRIVE_MOUNT_METHOD = {norm_mount!r}
 RCLONE_REMOTE = {norm_remote!r}
@@ -2217,6 +2326,59 @@ def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
     )
 
 
+def _detect_tpu_hardware() -> bool:
+    if str(os.environ.get("PJRT_DEVICE", "")).strip().upper() == "TPU":
+        return True
+    for _k in ("COLAB_TPU_ADDR", "TPU_NAME", "XRT_TPU_CONFIG", "TPU_ACCELERATOR_TYPE"):
+        if str(os.environ.get(_k, "")).strip():
+            return True
+    if Path("/dev/accel0").exists():
+        return True
+    _pci_dir = Path("/sys/bus/pci/devices")
+    if _pci_dir.is_dir():
+        for _vf in _pci_dir.glob("*/vendor"):
+            try:
+                if _vf.read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x1ae0":
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _probe_tpu_backend(torch_mod):
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        pass
+    _tpu_mod = getattr(torch_mod, "tpu", None)
+    if _tpu_mod is not None:
+        _is_avail = getattr(_tpu_mod, "is_available", None)
+        if (not callable(_is_avail)) or _is_avail():
+            try:
+                _dev = torch_mod.device("tpu")
+                torch_mod.zeros(1, device=_dev)
+                return "torch_tpu", str(_dev)
+            except Exception:
+                pass
+    try:
+        import torch_xla
+        _dev = torch_xla.device() if hasattr(torch_xla, "device") else None
+        if _dev is None:
+            import torch_xla.core.xla_model as _xm
+            _dev = _xm.xla_device()
+        _hw_type = ""
+        try:
+            import torch_xla.runtime as _xr
+            _hw_type = str(_xr.device_type() or "")
+        except Exception:
+            pass
+        if (not _hw_type) or ("TPU" in _hw_type.upper()):
+            return "torch_xla", str(_dev)
+    except Exception:
+        pass
+    return None, None
+
+
 try:
     if WORK_DIR.exists():
         shutil.rmtree(WORK_DIR)
@@ -2229,18 +2391,48 @@ try:
             log_fh.write(msg + "\\n")
             log_fh.flush()
 
-        _log(f"Configuration: TRAIN_CONFIG={{TRAIN_CONFIG}}, STAGE={{STAGE}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}, RUN_REMOTE_TESTS={{RUN_REMOTE_TESTS}}")
-        if shutil.which("nvidia-smi"):
+        _log(f"Configuration: TRAIN_CONFIG={{TRAIN_CONFIG}}, STAGE={{STAGE}}, RUNTIME_VARIANT={{RUNTIME_VARIANT}}, DRIVE_MOUNT_METHOD={{DRIVE_MOUNT_METHOD}}, RUN_REMOTE_TESTS={{RUN_REMOTE_TESTS}}")
+        has_gpu = bool(shutil.which("nvidia-smi"))
+        has_tpu_hw = _detect_tpu_hardware()
+        is_tpu_runtime = (RUNTIME_VARIANT == "TPU") or (has_tpu_hw and not has_gpu)
+        if has_gpu:
             smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=False)
             if smi.stdout:
                 _log(smi.stdout.rstrip())
+        elif is_tpu_runtime:
+            os.environ.setdefault("PJRT_DEVICE", "TPU")
+            _log(f"TPU runtime detected (RUNTIME_VARIANT={{RUNTIME_VARIANT}}, PJRT_DEVICE={{os.environ.get('PJRT_DEVICE')}}).")
         else:
-            _log("nvidia-smi not found (CPU runtime).")
+            _log("No GPU or TPU detected (CPU runtime).")
 
         import torch
         _log(f"PyTorch: {{torch.__version__}}, CUDA available: {{torch.cuda.is_available()}}")
         if torch.cuda.is_available():
             _log(f"Device: {{torch.cuda.get_device_name(0)}}")
+        elif is_tpu_runtime:
+            _tpu_backend, _tpu_dev = _probe_tpu_backend(torch)
+            if _tpu_backend is None:
+                _log("No PyTorch TPU backend preinstalled; attempting 'pip install -q torch_tpu'...")
+                rc_tpu = _run_and_log(
+                    [sys.executable, "-m", "pip", "install", "-q", "torch_tpu"],
+                    log_fh,
+                )
+                if rc_tpu == 0:
+                    _tpu_backend, _tpu_dev = _probe_tpu_backend(torch)
+            if _tpu_backend is None:
+                _log("torch_tpu unavailable; attempting 'pip install -q torch_xla[tpu]'...")
+                rc_xla = _run_and_log(
+                    [sys.executable, "-m", "pip", "install", "-q", "torch_xla[tpu]"],
+                    log_fh,
+                )
+                if rc_xla == 0:
+                    _tpu_backend, _tpu_dev = _probe_tpu_backend(torch)
+            if _tpu_backend is None:
+                raise RuntimeError(
+                    "TPU runtime provisioned, but neither 'torch_tpu' nor 'torch_xla' could initialize a TPU device. "
+                    "Aborting instead of silently training on CPU."
+                )
+            _log(f"TPU backend ready: {{_tpu_backend}} (device={{_tpu_dev}})")
 
         rc_onnx = _run_and_log([sys.executable, "-m", "pip", "install", "-q", "onnx"], log_fh)
         if rc_onnx != 0:
@@ -2284,6 +2476,8 @@ try:
                 "--output-dir",
                 "vision_training/outputs",
             ]
+            if is_tpu_runtime:
+                cmd.extend(["--device", "tpu"])
             sample_screenshot = Path("sample_screenshots/sample_game.png")
             if sample_screenshot.exists():
                 cmd.extend(["--sample-screenshot", str(sample_screenshot)])
@@ -2464,15 +2658,22 @@ def run_colab_rest_training(
     session_id = ""
     jupyter: Optional[ColabJupyterClient] = None
 
+    effective_variant = variant
     if runtime_name and runtime_name.strip():
         print(f"Connecting to existing Colab runtime: {runtime_name.strip()}")
         runtime = rest_client.get_runtime(runtime_name.strip())
+        rt_var = str((runtime.get("runtimeSpec") or {}).get("variant") or "").strip().upper()
+        if rt_var.startswith("VARIANT_"):
+            effective_variant = rt_var[len("VARIANT_") :]
     else:
         spec_key = rest_client.select_runtime_spec(
             variant=variant,
             accelerator=accelerator,
             high_mem=high_mem,
         )
+        rt_var = str(spec_key.get("variant") or "").strip().upper()
+        if rt_var.startswith("VARIANT_"):
+            effective_variant = rt_var[len("VARIANT_") :]
         print(
             f"Provisioning Colab runtime ({spec_key.get('variant')} / "
             f"{spec_key.get('accelerator')} / {spec_key.get('shape')})..."
@@ -2522,6 +2723,7 @@ def run_colab_rest_training(
             rclone_remote=norm_remote,
             drive_data_dir=drive_data_dir,
             drive_project_dir=drive_project_dir,
+            runtime_variant=effective_variant,
         )
         try:
             jupyter.execute_code(kernel_id, session_id, remote_script, timeout=timeout)
@@ -2657,13 +2859,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--variant",
         choices=("GPU", "CPU", "TPU"),
-        default="GPU",
-        help="Colab runtime hardware variant (default: GPU).",
+        default=None,
+        help="Colab runtime hardware variant: GPU, TPU, or CPU (inferred from --accelerator if omitted; default GPU).",
     )
     parser.add_argument(
         "--accelerator",
-        default="T4",
-        help="Colab accelerator model e.g. T4, L4, A100, H100, AUTO, or NONE (default: T4).",
+        default=None,
+        help=(
+            "Colab accelerator model e.g. T4, L4, A100, H100 (GPU), "
+            "V5E1/v5e-1, V6E1/v6e-1, V2_8/v2-8 (TPU), AUTO, or NONE (default: T4 for GPU, AUTO for TPU)."
+        ),
     )
     parser.add_argument(
         "--high-mem",
@@ -2754,7 +2959,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=DEFAULT_DRIVE_PROJECT_DIR,
         help=f"Project directory on mounted Google Drive (default: {DEFAULT_DRIVE_PROJECT_DIR}).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.variant, args.accelerator = resolve_variant_and_accelerator(
+        args.variant, args.accelerator
+    )
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2860,6 +3069,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         rclone_remote=args.rclone_remote,
         drive_data_dir=args.drive_data_dir,
         drive_project_dir=args.drive_project_dir,
+        variant=args.variant,
+        accelerator=args.accelerator,
     )
 
     bundle_size_mb = bundle_path.stat().st_size / (1024 * 1024)

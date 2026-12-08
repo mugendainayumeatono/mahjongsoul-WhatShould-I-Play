@@ -53,9 +53,12 @@ description: >-
 2. **数据集是否需要重新打包上传 Drive**：
    - 无新切片：直接复用 Drive 现有的 `gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip`（跳过步骤 3）。
    - 本地 `vision_training/data_set/` 有新增或清洗：需先执行步骤 3 生成并更新 Drive 上的 `data_set.zip`。
-3. **目标 GPU 规格（`--accelerator`）与缺货回退策略**：
-   - 事先与用户确认首选 GPU（如 `T4` / `L4` / `A100`），**同时事先确认当 Colab 报 `CreateAssignment: generic::resource_exhausted` 时的回退策略**（例如：按用户同意的顺位如 `A100 -> L4 -> T4` 自动回退、暂停询问用户再换卡，或直接中止）。
-   - **禁止**在未事先取得用户确认的情况下擅自切换 GPU 规格。
+3. **目标加速器规格（`--variant` / `--accelerator`）与缺货回退策略**：
+   - 事先与用户确认首选加速器：
+     - **GPU**：`T4` / `L4` / `A100`（`--variant GPU --accelerator <T4|L4|A100>`）
+     - **TPU**：`v5e-1`（`V5E1`，16 GB HBM，标准推荐）/ `v6e-1`（`V6E1` Trillium，32 GB HBM）（`--variant TPU --accelerator <v5e-1|v6e-1|AUTO>`；传入 `--accelerator v5e-1` 等 TPU 型号时也会自动推断 `--variant TPU`）
+   - **同时事先确认当 Colab 报 `CreateAssignment: generic::resource_exhausted` 时的回退策略**（例如：按用户同意的顺位如 `v6e-1 -> v5e-1 -> L4 -> T4` 或 `A100 -> L4 -> T4` 自动回退、暂停询问用户再换卡，或直接中止）。
+   - **禁止**在未事先取得用户确认的情况下擅自切换 GPU/TPU 规格。
 
 ---
 
@@ -114,11 +117,12 @@ description: >-
      --config vision_training/configs/<config_name>.json \
      --stage <all|tile|detector> \
      --drive-mount-method rclone \
-     --accelerator <A100|L4|T4> \
+     --variant <GPU|TPU> \
+     --accelerator <A100|L4|T4|v5e-1|v6e-1|AUTO> \
      2>&1 | tee <scratch_dir>/colab_train.log
    ```
 2. 后台执行时按配置合理设置 `NotificationTimeoutSeconds`（如 `smoke.json` 设 `180`、`full.json` 设 `600`），**禁止轮询**，等待系统唤醒。
-3. **GPU 缺货处理**：若报 `CreateAssignment: generic::resource_exhausted`，先核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
+3. **资源缺货处理**：若报 `CreateAssignment: generic::resource_exhausted`，先核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
 
 ---
 
@@ -130,11 +134,11 @@ description: >-
    - 本地仅上传 `mahjong_cnn_bundle.zip` 与 `rclone.conf`，且明确跳过本地 `data_set.zip` 上传。
    - 远端成功安装并挂载 `[rclone] Mounted gdrive: at /content/drive/MyDrive`。
    - 远端通过 `rclone copyto` 拉取 Drive 上的 `data_set.zip` 并解压出预期数量的类别与切片。
-   - PyTorch CUDA 可用，各阶段训练无 `NaN`/异常中断，ONNX vs PyTorch 数值一致性最大误差均 `< 1e-3`。
+   - PyTorch CUDA 或 TPU（`torch_tpu` / `torch_xla`）可用，各阶段训练无 `NaN`/异常中断，ONNX vs PyTorch 数值一致性最大误差均 `< 1e-3`。
    - 成功下载并解压 `mahjong_cnn_outputs.zip` 至 `vision_training/outputs/`，且日志末尾出现 `Releasing Colab runtime: ...`。
 2. **产物与指标汇报**：
    - 检查 `vision_training/outputs/` 包含：`tile_cnn.onnx`、`board_detector.onnx`（按 `--stage`）、`labels.json`、`training_summary.json`、`training_curves.png`、`sample_annotated_detector.png` 及 `.pt` 权重。
-   - 读取 `vision_training/outputs/training_summary.json`，向用户汇报：总样本数与 train/val 划分、单牌分类器最佳 `val_acc` / `val_loss`、检测器最佳 `val_loss`（`hm`/`box`/`cls`）、ONNX 数值误差、总耗时与实际使用的 GPU 型号。
+   - 读取 `vision_training/outputs/training_summary.json`，向用户汇报：总样本数与 train/val 划分、单牌分类器最佳 `val_acc` / `val_loss`、检测器最佳 `val_loss`（`hm`/`box`/`cls`）、ONNX 数值误差、总耗时与实际使用的加速设备/后端（`device` / `device_backend`）。
 3. **本地 OpenCV DNN 冒烟推理验证**（无需 PyTorch）：
    ```bash
    .venv/bin/python vision_training/infer_screenshot.py \

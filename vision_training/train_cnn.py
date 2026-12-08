@@ -11,6 +11,8 @@ numerical parity against PyTorch logits (< 1e-3 max abs diff).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
 import inspect
 import json
 import os
@@ -53,7 +55,179 @@ from vision_training.cnn.models import (
 from vision_training.cnn.synthetic_board import build_synthetic_board_torch_dataset
 
 
-def _seed_everything(seed: int) -> None:
+def _has_tpu_hardware_env() -> bool:
+    """Return True if environment variables or device nodes indicate a TPU runtime."""
+    if str(os.environ.get("PJRT_DEVICE", "")).strip().upper() == "TPU":
+        return True
+    for env_key in ("COLAB_TPU_ADDR", "TPU_NAME", "XRT_TPU_CONFIG", "TPU_ACCELERATOR_TYPE"):
+        if str(os.environ.get(env_key, "")).strip():
+            return True
+    if Path("/dev/accel0").exists():
+        return True
+    pci_dir = Path("/sys/bus/pci/devices")
+    if pci_dir.is_dir():
+        try:
+            for vendor_file in pci_dir.glob("*/vendor"):
+                try:
+                    if vendor_file.read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x1ae0":
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    return False
+
+
+def _try_init_torch_tpu(index: Optional[int] = None):
+    """Try initializing native TorchTPU (`torch_tpu`) device, returning device or None."""
+    import torch
+
+    imported_torch_tpu = False
+    try:
+        importlib.import_module("torch_tpu")
+        imported_torch_tpu = True
+    except ImportError:
+        pass
+
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None and not imported_torch_tpu:
+        return None
+
+    if tpu_mod is not None:
+        is_avail = getattr(tpu_mod, "is_available", None)
+        if callable(is_avail):
+            try:
+                if not is_avail():
+                    return None
+            except Exception:
+                return None
+
+    dev_str = "tpu" if index is None else f"tpu:{index}"
+    try:
+        dev = torch.device(dev_str)
+        torch.zeros(1, device=dev)
+        return dev
+    except Exception:
+        return None
+
+
+def _try_init_torch_xla(index: Optional[int] = None, require_tpu_hw: bool = True):
+    """Try initializing PyTorch/XLA (`torch_xla`) device, returning device or None."""
+    if _has_tpu_hardware_env():
+        os.environ.setdefault("PJRT_DEVICE", "TPU")
+
+    try:
+        torch_xla = importlib.import_module("torch_xla")
+    except ImportError:
+        return None
+
+    try:
+        xm = importlib.import_module("torch_xla.core.xla_model")
+    except ImportError:
+        xm = None
+
+    try:
+        dev_fn = getattr(torch_xla, "device", None)
+        if callable(dev_fn):
+            dev = dev_fn() if index is None else dev_fn(index)
+        elif xm is not None and callable(getattr(xm, "xla_device", None)):
+            dev = xm.xla_device() if index is None else xm.xla_device(index)
+        else:
+            return None
+    except Exception:
+        return None
+
+    if require_tpu_hw:
+        hw_type = ""
+        try:
+            xr = importlib.import_module("torch_xla.runtime")
+            dt_fn = getattr(xr, "device_type", None)
+            if callable(dt_fn):
+                hw_type = str(dt_fn() or "")
+        except Exception:
+            pass
+        if not hw_type and xm is not None:
+            hw_fn = getattr(xm, "xla_device_hw", None)
+            if callable(hw_fn):
+                try:
+                    hw_type = str(hw_fn(dev) or "")
+                except Exception:
+                    pass
+        if hw_type:
+            if "TPU" not in hw_type.upper():
+                return None
+        elif not _has_tpu_hardware_env():
+            return None
+
+    return dev
+
+
+def _is_tpu_device(device) -> bool:
+    return getattr(device, "type", "") in ("xla", "tpu")
+
+
+def _is_xla_device(device) -> bool:
+    return getattr(device, "type", "") == "xla"
+
+
+def _xla_sync() -> None:
+    try:
+        torch_xla = importlib.import_module("torch_xla")
+        sync_fn = getattr(torch_xla, "sync", None)
+        if callable(sync_fn):
+            sync_fn()
+            return
+    except ImportError:
+        pass
+    try:
+        xm = importlib.import_module("torch_xla.core.xla_model")
+        mark_fn = getattr(xm, "mark_step", None)
+        if callable(mark_fn):
+            mark_fn()
+    except ImportError:
+        pass
+
+
+def _step_optimizer(optimizer, device) -> None:
+    if _is_xla_device(device):
+        xm = None
+        torch_xla = None
+        try:
+            xm = importlib.import_module("torch_xla.core.xla_model")
+        except ImportError:
+            pass
+        try:
+            torch_xla = importlib.import_module("torch_xla")
+        except ImportError:
+            pass
+
+        opt_step = getattr(xm, "optimizer_step", None) if xm is not None else None
+        sync_fn = getattr(torch_xla, "sync", None) if torch_xla is not None else None
+        if callable(opt_step):
+            if callable(sync_fn):
+                opt_step(optimizer, barrier=False)
+                sync_fn()
+            else:
+                opt_step(optimizer, barrier=True)
+            return
+        optimizer.step()
+        _xla_sync()
+        return
+
+    optimizer.step()
+
+
+def _cpu_state_dict(model) -> Dict[str, Any]:
+    state = model.state_dict()
+    if any(getattr(getattr(v, "device", None), "type", "") == "xla" for v in state.values()):
+        _xla_sync()
+    return {
+        k: v.detach().cpu().clone() if hasattr(v, "detach") else v
+        for k, v in state.items()
+    }
+
+
+def _seed_everything(seed: int, device=None) -> None:
     random.seed(seed)
     np.random.seed(seed)
     import torch
@@ -61,30 +235,119 @@ def _seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    if device is not None and _is_xla_device(device):
+        try:
+            xm = importlib.import_module("torch_xla.core.xla_model")
+            set_rng = getattr(xm, "set_rng_state", None)
+            if callable(set_rng):
+                set_rng(seed, device=device)
+        except Exception:
+            pass
+    elif device is not None and getattr(device, "type", "") == "tpu":
+        try:
+            tpu_mod = getattr(torch, "tpu", None)
+            ms_fn = getattr(tpu_mod, "manual_seed_all", None) if tpu_mod is not None else None
+            if callable(ms_fn):
+                ms_fn(seed)
+        except Exception:
+            pass
+
+
+def _parse_indexed_device(device_spec: str) -> Optional[int]:
+    if ":" not in device_spec:
+        return None
+    _, idx_str = device_spec.split(":", 1)
+    try:
+        return int(idx_str)
+    except ValueError as exc:
+        raise ValueError(f"Invalid device index in {device_spec!r}") from exc
+
+
+def _resolve_device_with_backend(device_arg: str) -> Tuple[Any, str]:
+    import torch
+
+    cleaned = str(device_arg or "auto").strip()
+    lowered = cleaned.lower()
+
+    if lowered == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda"), "cuda"
+        tpu_dev = _try_init_torch_tpu()
+        if tpu_dev is not None:
+            return tpu_dev, "torch_tpu"
+        xla_dev = _try_init_torch_xla(require_tpu_hw=True)
+        if xla_dev is not None:
+            return xla_dev, "torch_xla"
+        return torch.device("cpu"), "cpu"
+
+    if lowered == "tpu" or lowered.startswith("tpu:"):
+        idx = _parse_indexed_device(lowered)
+        tpu_dev = _try_init_torch_tpu(index=idx)
+        if tpu_dev is not None:
+            return tpu_dev, "torch_tpu"
+        xla_dev = _try_init_torch_xla(index=idx, require_tpu_hw=False)
+        if xla_dev is not None:
+            return xla_dev, "torch_xla"
+        raise RuntimeError(
+            f"Requested TPU device {device_arg!r}, but neither 'torch_tpu' nor 'torch_xla' TPU backend is available."
+        )
+
+    if lowered == "xla" or lowered.startswith("xla:"):
+        idx = _parse_indexed_device(lowered)
+        xla_dev = _try_init_torch_xla(index=idx, require_tpu_hw=False)
+        if xla_dev is not None:
+            return xla_dev, "torch_xla"
+        raise RuntimeError(
+            f"Requested XLA device {device_arg!r}, but 'torch_xla' backend is not available."
+        )
+
+    dev = torch.device(cleaned)
+    return dev, str(getattr(dev, "type", cleaned))
 
 
 def _resolve_device(device_arg: str):
-    import torch
-
-    if device_arg == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device_arg)
+    dev, _ = _resolve_device_with_backend(device_arg)
+    return dev
 
 
-def _make_grad_scaler(use_amp: bool):
+def _make_grad_scaler(use_scaler: bool):
+    if not use_scaler:
+        return None
     import torch
 
     if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
-        return torch.amp.GradScaler("cuda", enabled=use_amp)
-    return torch.cuda.amp.GradScaler(enabled=use_amp)
+        return torch.amp.GradScaler("cuda", enabled=True)
+    return torch.cuda.amp.GradScaler(enabled=True)
 
 
 def _autocast_ctx(device, use_amp: bool):
+    if not use_amp:
+        return contextlib.nullcontext()
     import torch
 
-    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
-        return torch.amp.autocast(device_type=device.type, enabled=use_amp)
-    return torch.cuda.amp.autocast(enabled=use_amp)
+    dev_type = getattr(device, "type", "cpu")
+    if dev_type == "cuda":
+        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+            return torch.amp.autocast(device_type="cuda", enabled=True)
+        return torch.cuda.amp.autocast(enabled=True)
+
+    if _is_tpu_device(device):
+        amp_mod = getattr(torch, "amp", None)
+        autocast_fn = getattr(amp_mod, "autocast", None) if amp_mod is not None else None
+        if autocast_fn is not None:
+            is_avail = getattr(getattr(amp_mod, "autocast_mode", None), "is_autocast_available", None)
+            if callable(is_avail):
+                try:
+                    if not is_avail(dev_type):
+                        return contextlib.nullcontext()
+                except Exception:
+                    return contextlib.nullcontext()
+            try:
+                return autocast_fn(device_type=dev_type, dtype=torch.bfloat16, enabled=True)
+            except (RuntimeError, ValueError, TypeError):
+                return contextlib.nullcontext()
+
+    return contextlib.nullcontext()
 
 
 def _save_labels_json(output_dir: Path) -> Path:
@@ -232,6 +495,7 @@ def _train_tile_stage(
     )
 
     pin_mem = device.type == "cuda"
+    dl_kwargs = {"multiprocessing_context": "spawn"} if (num_workers > 0 and _is_tpu_device(device)) else {}
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -239,6 +503,7 @@ def _train_tile_stage(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=False,
+        **dl_kwargs,
     )
     val_loader = DataLoader(
         val_ds,
@@ -247,6 +512,7 @@ def _train_tile_stage(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=False,
+        **dl_kwargs,
     )
 
     class_weights_np = compute_class_weights(
@@ -262,8 +528,9 @@ def _train_tile_stage(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
     )
-    use_amp = device.type == "cuda"
-    scaler = _make_grad_scaler(use_amp)
+    use_scaler = device.type == "cuda"
+    use_amp = (device.type == "cuda") or _is_tpu_device(device)
+    scaler = _make_grad_scaler(use_scaler)
 
     best_val_acc = -1.0
     best_val_loss = float("inf")
@@ -276,8 +543,8 @@ def _train_tile_stage(
         if hasattr(train_ds, "set_epoch"):
             train_ds.set_epoch(epoch)
         model.train()
-        tr_loss_sum = 0.0
-        tr_correct = 0
+        tr_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_correct = torch.zeros((), dtype=torch.float32, device=device)
         tr_total = 0
         optimizer_stepped = False
 
@@ -290,26 +557,32 @@ def _train_tile_stage(
                 logits = model(x_batch)
             loss = criterion(logits.float(), y_batch)
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            scale_before = scaler.get_scale() if use_amp else 1.0
-            scaler.step(optimizer)
-            scaler.update()
-            if (not use_amp) or (scaler.get_scale() >= scale_before):
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= scale_before:
+                    optimizer_stepped = True
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                _step_optimizer(optimizer, device)
                 optimizer_stepped = True
 
             bs = int(y_batch.size(0))
-            tr_loss_sum += float(loss.item()) * bs
-            tr_correct += int((logits.argmax(dim=1) == y_batch).sum().item())
+            tr_loss_sum = tr_loss_sum + loss.detach().float() * float(bs)
+            tr_correct = tr_correct + (logits.detach().argmax(dim=1) == y_batch).sum().float()
             tr_total += bs
 
         if optimizer_stepped:
             scheduler.step()
 
         model.eval()
-        val_loss_sum = 0.0
-        val_correct = 0
+        val_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_correct = torch.zeros((), dtype=torch.float32, device=device)
         val_total = 0
         with torch.no_grad():
             for x_batch, y_batch in val_loader:
@@ -319,14 +592,19 @@ def _train_tile_stage(
                     logits = model(x_batch)
                 loss = criterion(logits.float(), y_batch)
                 bs = int(y_batch.size(0))
-                val_loss_sum += float(loss.item()) * bs
-                val_correct += int((logits.argmax(dim=1) == y_batch).sum().item())
+                val_loss_sum = val_loss_sum + loss.detach().float() * float(bs)
+                val_correct = val_correct + (logits.detach().argmax(dim=1) == y_batch).sum().float()
                 val_total += bs
+                if _is_xla_device(device):
+                    _xla_sync()
 
-        tr_loss = tr_loss_sum / max(1, tr_total)
-        tr_acc = tr_correct / max(1, tr_total)
-        val_loss = val_loss_sum / max(1, val_total)
-        val_acc = val_correct / max(1, val_total)
+        if _is_xla_device(device):
+            _xla_sync()
+
+        tr_loss = float(tr_loss_sum.item()) / max(1, tr_total)
+        tr_acc = float(tr_correct.item()) / max(1, tr_total)
+        val_loss = float(val_loss_sum.item()) / max(1, val_total)
+        val_acc = float(val_correct.item()) / max(1, val_total)
         elapsed = time.perf_counter() - t0
 
         history.append(
@@ -354,7 +632,7 @@ def _train_tile_stage(
             best_epoch = epoch
             torch.save(
                 {
-                    "model_state_dict": model.state_dict(),
+                    "model_state_dict": _cpu_state_dict(model),
                     "classes": list(CLASSIFIER_CLASSES),
                     "num_classes": len(CLASSIFIER_CLASSES),
                     "input_size": TILE_INPUT_SIZE,
@@ -418,6 +696,7 @@ def _train_detector_stage(
     )
 
     pin_mem = device.type == "cuda"
+    dl_kwargs = {"multiprocessing_context": "spawn"} if (num_workers > 0 and _is_tpu_device(device)) else {}
     train_ds = build_synthetic_board_torch_dataset(
         train_samples,
         num_samples=boards_per_epoch,
@@ -432,6 +711,7 @@ def _train_detector_stage(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=False,
+        **dl_kwargs,
     )
     val_ds = build_synthetic_board_torch_dataset(
         val_samples,
@@ -447,6 +727,7 @@ def _train_detector_stage(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=False,
+        **dl_kwargs,
     )
 
     model = create_detector_cnn(num_classes=len(TILE_CLASSES), base_channels=32).to(device)
@@ -455,8 +736,9 @@ def _train_detector_stage(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
     )
-    use_amp = device.type == "cuda"
-    scaler = _make_grad_scaler(use_amp)
+    use_scaler = device.type == "cuda"
+    use_amp = (device.type == "cuda") or _is_tpu_device(device)
+    scaler = _make_grad_scaler(use_scaler)
 
     best_val_loss = float("inf")
     best_epoch = 0
@@ -469,10 +751,10 @@ def _train_detector_stage(
             train_ds.set_epoch(epoch)
 
         model.train()
-        tr_loss_sum = 0.0
-        tr_hm_sum = 0.0
-        tr_box_sum = 0.0
-        tr_cls_sum = 0.0
+        tr_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_hm_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_box_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tr_cls_sum = torch.zeros((), dtype=torch.float32, device=device)
         tr_total = 0
         optimizer_stepped = False
 
@@ -485,30 +767,36 @@ def _train_detector_stage(
                 preds = model(x_batch)
             loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            scale_before = scaler.get_scale() if use_amp else 1.0
-            scaler.step(optimizer)
-            scaler.update()
-            if (not use_amp) or (scaler.get_scale() >= scale_before):
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= scale_before:
+                    optimizer_stepped = True
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                _step_optimizer(optimizer, device)
                 optimizer_stepped = True
 
             bs = int(x_batch.size(0))
-            tr_loss_sum += float(loss.item()) * bs
-            tr_hm_sum += float(loss_parts["hm_loss"].item()) * bs
-            tr_box_sum += float(loss_parts["box_loss"].item()) * bs
-            tr_cls_sum += float(loss_parts["cls_loss"].item()) * bs
+            tr_loss_sum = tr_loss_sum + loss.detach().float() * float(bs)
+            tr_hm_sum = tr_hm_sum + loss_parts["hm_loss"].detach().float() * float(bs)
+            tr_box_sum = tr_box_sum + loss_parts["box_loss"].detach().float() * float(bs)
+            tr_cls_sum = tr_cls_sum + loss_parts["cls_loss"].detach().float() * float(bs)
             tr_total += bs
 
         if optimizer_stepped:
             scheduler.step()
 
         model.eval()
-        val_loss_sum = 0.0
-        val_hm_sum = 0.0
-        val_box_sum = 0.0
-        val_cls_sum = 0.0
+        val_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_hm_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_box_sum = torch.zeros((), dtype=torch.float32, device=device)
+        val_cls_sum = torch.zeros((), dtype=torch.float32, device=device)
         val_total = 0
         with torch.no_grad():
             for x_batch, targets in val_loader:
@@ -518,36 +806,44 @@ def _train_detector_stage(
                     preds = model(x_batch)
                 loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
                 bs = int(x_batch.size(0))
-                val_loss_sum += float(loss.item()) * bs
-                val_hm_sum += float(loss_parts["hm_loss"].item()) * bs
-                val_box_sum += float(loss_parts["box_loss"].item()) * bs
-                val_cls_sum += float(loss_parts["cls_loss"].item()) * bs
+                val_loss_sum = val_loss_sum + loss.detach().float() * float(bs)
+                val_hm_sum = val_hm_sum + loss_parts["hm_loss"].detach().float() * float(bs)
+                val_box_sum = val_box_sum + loss_parts["box_loss"].detach().float() * float(bs)
+                val_cls_sum = val_cls_sum + loss_parts["cls_loss"].detach().float() * float(bs)
                 val_total += bs
+                if _is_xla_device(device):
+                    _xla_sync()
 
-        tr_loss = tr_loss_sum / max(1, tr_total)
-        val_loss = val_loss_sum / max(1, val_total)
+        if _is_xla_device(device):
+            _xla_sync()
+
+        tr_loss = float(tr_loss_sum.item()) / max(1, tr_total)
+        val_loss = float(val_loss_sum.item()) / max(1, val_total)
+        val_hm = float(val_hm_sum.item()) / max(1, val_total)
+        val_box = float(val_box_sum.item()) / max(1, val_total)
+        val_cls = float(val_cls_sum.item()) / max(1, val_total)
         elapsed = time.perf_counter() - t0
 
         history.append(
             {
                 "epoch": float(epoch),
                 "train_loss": tr_loss,
-                "train_hm_loss": tr_hm_sum / max(1, tr_total),
-                "train_box_loss": tr_box_sum / max(1, tr_total),
-                "train_cls_loss": tr_cls_sum / max(1, tr_total),
+                "train_hm_loss": float(tr_hm_sum.item()) / max(1, tr_total),
+                "train_box_loss": float(tr_box_sum.item()) / max(1, tr_total),
+                "train_cls_loss": float(tr_cls_sum.item()) / max(1, tr_total),
                 "val_loss": val_loss,
-                "val_hm_loss": val_hm_sum / max(1, val_total),
-                "val_box_loss": val_box_sum / max(1, val_total),
-                "val_cls_loss": val_cls_sum / max(1, val_total),
+                "val_hm_loss": val_hm,
+                "val_box_loss": val_box,
+                "val_cls_loss": val_cls,
                 "lr": float(optimizer.param_groups[0]["lr"]),
             }
         )
         print(
             f"[Detector Epoch {epoch:02d}/{epochs:02d}] "
             f"train_loss={tr_loss:.4f} | val_loss={val_loss:.4f} "
-            f"(hm={val_hm_sum / max(1, val_total):.3f}, "
-            f"box={val_box_sum / max(1, val_total):.3f}, "
-            f"cls={val_cls_sum / max(1, val_total):.3f}) ({elapsed:.1f}s)"
+            f"(hm={val_hm:.3f}, "
+            f"box={val_box:.3f}, "
+            f"cls={val_cls:.3f}) ({elapsed:.1f}s)"
         )
 
         if val_loss < best_val_loss:
@@ -555,7 +851,7 @@ def _train_detector_stage(
             best_epoch = epoch
             torch.save(
                 {
-                    "model_state_dict": model.state_dict(),
+                    "model_state_dict": _cpu_state_dict(model),
                     "tile_classes": list(TILE_CLASSES),
                     "num_classes": len(TILE_CLASSES),
                     "base_channels": 32,
@@ -919,7 +1215,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lr", type=float, default=None, help="Initial AdamW learning rate (overrides config).")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config).")
-    parser.add_argument("--device", default=None, help="Compute device ('auto', 'cuda', 'cpu'; overrides config).")
+    parser.add_argument("--device", default=None, help="Compute device ('auto', 'cuda', 'tpu', 'xla', 'cpu'; overrides config).")
     parser.add_argument(
         "--num-workers",
         type=int,
@@ -971,8 +1267,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    _seed_everything(seed)
-    device = _resolve_device(device_name)
+    device, device_backend = _resolve_device_with_backend(device_name)
+    _seed_everything(seed, device=device)
+    print(f"Using device={device} (backend={device_backend})")
 
     samples = scan_tile_dataset(data_dir)
     if not samples:
@@ -1041,6 +1338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "config": str(resolved_config_path) if resolved_config_path else None,
         "training_params": training_params,
         "device": str(device),
+        "device_backend": device_backend,
         "seed": seed,
         "data_dir": str(data_dir),
         "output_dir": str(output_dir),
