@@ -1,393 +1,337 @@
-# 视觉识别训练工作区 (`vision_training`)
+# 雀魂视觉训练模块 (`vision_training`)
 
-本目录用于收集与管理雀魂麻将单张牌面图像切片数据集，服务于后续轻量级 **CNN 牌面分类器（Lightweight CNN Tile Classifier）** 的训练、验证与迭代。
+本模块负责雀魂牌面图像的数据整理、从零初始化训练（`tile` 牌面分类、`detector` 整桌端到端检测、`locator` 几何定位）以及导出的 ONNX 模型本地推理与测试。按当前工程设计：**Colab 云端仅负责模型训练**（`mahjong_cnn_bundle.zip` 仅打包训练代码与配置，不含根目录推理脚本），训练产物下载回本地 `outputs/` 后，由本地 `infer_screenshot.py` 与 `mahjongsoul_advisor.py` 加载推理。
 
 ---
 
-## 目录结构
+## 1. 目录结构
 
 ```text
 vision_training/
-├── README.md                     # 本说明文档
-├── deduplicate_dataset.py        # 训练切片视觉相似度去重与清洗工具
-├── test/                         # vision_training 单元与流水线测试目录
-│   ├── test_cnn_pipeline.py      # CNN 训练与 ONNX 推理流水线测试套件
-│   ├── test_deduplicate_dataset.py # deduplicate_dataset.py 单元与 CLI 测试套件
-│   └── test_start_training.py    # start_training.py 离线单测套件
-└── data_set/                     # 训练数据集根目录（通过 .gitkeep 保留目录结构）
-    └── <mpsz_code>/              # 按标准日麻 MPSZ 单牌标签分目录存放
-        └── *.png                 # 透视校正后的正立 BGR 单牌切片
-```
-
-### 37 种标准日麻 MPSZ 单牌标签
-
-`vision_training/data_set/<mpsz_code>/*.png` 完整覆盖日本麻将全部 **37 种**单牌类别：
-
-| 花色 / 类别 | MPSZ 标签 | 说明 |
-|---|---|---|
-| 万子 (`m`) | `1m`–`9m`, `0m` | 一万至九万；`0m` 为赤五万 |
-| 筒子 (`p`) | `1p`–`9p`, `0p` | 一筒至九筒；`0p` 为赤五筒 |
-| 索子 (`s`) | `1s`–`9s`, `0s` | 一索至九索；`0s` 为赤五索 |
-| 字牌 (`z`) | `1z`–`7z` | 依次对应 东(`1z`)、南(`2z`)、西(`3z`)、北(`4z`)、白(`5z`)、发(`6z`)、中(`7z`) |
-
----
-
-## 切片覆盖范围与命名规范
-
-使用 `--save-tiles` 时，`mahjongsoul_advisor.py` 会将当前帧识别到的可见牌面按类别导出至 `<tile_dataset_dir>/<mpsz_code>/`。所有导出的图像均为**正立方向的 BGR PNG 切片**，且文件命名采用防覆盖机制（若目标文件名已存在，自动追加 `_1`、`_2` 等后缀）。
-
-文件命名格式：
-
-```text
-<safe_tag>_<YYYYMMDD_HHMMSS_mmm>_<seq:04d>_<region_tag>.png
-```
-
-各区域 `region_tag` 规范如下：
-
-- **自家下部手牌（Hand tiles）**
-  - `hand_XX`：手牌区已理牌张（`XX` 为两位序号 `00`、`01`...）
-  - `hand_drawn_XX`：右侧独立摸牌张（如第 14 张摸牌）
-  - 均为下部手牌区的正立 BGR 切片。
-- **四家牌河（River tiles）**
-  - `river_<seat>_r<row>_<idx>[_riichi]`
-  - `<seat>` 为座位标识（`self` / `right` / `opposite` / `left`），`r<row>` 为牌河行号，`<idx>` 为该行内两位序号。
-  - 覆盖全部四家牌河，且均经过透视校正为正立 BGR 切片；横置立直牌（带 `_riichi` 后缀）会自动旋转摆正后保存。
-- **四家副露（Meld tiles）**
-  - `meld_<seat>_g<grp>_<type>_<idx>[_called|_kakan]`
-  - `<seat>` 为座位标识，`g<grp>` 为该家第几组副露（两位序号），`<type>` 为副露类型，`<idx>` 为组内两位序号。
-  - 覆盖全部四家副露，且均经过透视校正为正立 BGR 切片；横置鸣牌（`_called`）与加杠叠加牌（`_kakan`）均会自动旋转摆正后保存。
-  - **暗杠牌背跳过规则**：暗杠中盖下的牌背（`is_face_down=True`）会刻意跳过不导出，仅导出亮出的牌面。
-
----
-
-## 使用示例
-
-### 1. 从本地截图导出训练切片到默认目录
-
-```powershell
-.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --save-tiles
-```
-
-默认输出至 `vision_training/data_set/<mpsz_code>/`。
-
-### 2. 指定自定义输出目录
-
-```powershell
-.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --save-tiles --tile-dataset-dir "vision_training/custom_dataset"
-```
-
-### 3. 实时对局监视并自动去重采集
-
-在 `--watch` 模式下，仅当识别到的手牌、四家牌河或四家副露状态发生变化时才会保存新一轮切片，避免连续相同画面产生重复样本：
-
-```powershell
-.venv\Scripts\python.exe mahjongsoul_advisor.py --watch --interval 0.5 --save-tiles
-```
-
-若使用全屏读屏捕获：
-
-```powershell
-.venv\Scripts\python.exe mahjongsoul_advisor.py --screen --watch --interval 0.5 --save-tiles
-```
-
-### 4. 按区域筛选导出（仅导出指定区域）
-
-可配合 `--no-hand`、`--no-rivers`、`--no-melds` 只采集特定区域切片，例如仅采集四家牌河与副露：
-
-```powershell
-.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/下家&对家副露.png" --no-hand --save-tiles
+├── README.md                        # 本说明文档
+├── MODEL_EVALUATION_REPORT.md       # 70 轮基线评估与 CPU 推理性能剖析报告
+├── start_training.py                # 统一训练启动器（本地 / Colab REST API 自动打包与调度）
+├── train_cnn.py                     # PyTorch 训练与 ONNX (opset 13) 导出主脚本
+├── infer_screenshot.py              # 本地 ONNX 截图推理验证工具（detector / hybrid / locator）
+├── deduplicate_dataset.py           # 数据集相似度去重、子图提取与左旋增强工具
+├── colab_train_cnn.ipynb            # Colab 网页端手动挂载 Drive 训练 Notebook
+├── cnn/                             # 模型、数据集与合成牌桌核心包
+│   ├── __init__.py
+│   ├── constants.py                 # 类别映射（37+bad）、输入尺寸与合法配置项校验
+│   ├── dataset.py                   # 真实切片扫描/划分/增强、合成牌桌与定位器采样
+│   ├── models.py                    # MahjongTileCNN / MahjongDetectorCNN / MahjongLocatorCNN
+│   └── synthetic_board.py           # 合成整桌真值生成器（支持自定义 --sample-screenshot 背景）
+├── configs/                         # 显式训练超参配置（13 项必填键，无内置默认超参）
+│   ├── smoke.json                   # 快速冒烟配置（5 / 3 / 3 轮，num_workers=0）
+│   ├── full.json                    # 标准完整配置（60 / 40 / 40 轮，400 boards/epoch）
+│   ├── custom_tile_70epochs.json    # 70 轮分类增强配置（70 / 40 / 40 轮）
+│   └── custom_both_100epochs.json   # 当前最新配置：三阶段均 100 轮训练
+├── test/                            # 模块单元测试（unittest）
+│   ├── __init__.py
+│   ├── test_cnn_pipeline.py         # 数据集扫描、模型前向/导出、包结构集成测试
+│   ├── test_deduplicate_dataset.py  # 去重相似度计算与旋转增强测试
+│   └── test_start_training.py       # 打包逻辑、参数透传、rclone 与 Colab REST API 模拟测试
+├── data_set/                        # 本地真实切片与整桌背景目录（图片默认 gitignored，保留 .gitkeep）
+│   └── table/                       # 整桌无标注窗口原图（scan_tile_dataset 会忽略此目录）
+├── build/                           # start_training.py 生成的 mahjong_cnn_bundle.zip（gitignored）
+└── outputs/                         # 导出的 .pt / .onnx / labels.json / summary / 曲线图（gitignored）
 ```
 
 ---
 
-## 数据去重与清洗 (`deduplicate_dataset.py`)
+## 2. 当前训练状态与评估结论
 
-对局持续采集（尤其是 `--watch`）会生成大量高度重复的静止牌面样本。`vision_training/deduplicate_dataset.py` 用于在训练前对牌面切片目录进行**高精度、可交互确认**的视觉去重与清洗，完整支持中文路径，按文件名确定性顺序去重（不偏向高分辨率，兼顾清晰与模糊/低分辨率训练样本）。
+### 2.1 数据集现状
 
-### 视觉相似度评分（`0`–`1000`）
+执行 `scan_tile_dataset(Path('vision_training/data_set'))` 的当前统计：
 
-工具将任意两张切片统一归一化至 `24×36`（2:3 麻将牌标准宽高比）后计算 **`0`–`1000`** 连续视觉相似度分数：
+- **有效切片总数**：`2,772` 张，覆盖全部 **`38` 个类别**（37 种标准 MPSZ 牌面 + `bad` 负样本），其中含 `_rot90l` 逆时针 90° 旋转增强样本 `1,386` 张。
+- **稀疏类别**（`scarce_classes`）：`0m`、`5m`、`6m`、`8m`、`0p`、`4p`、`0s`、`4s`、`7s`。
+- **整桌背景素材**：`data_set/table/` 下现有 `33` 张 `window_*_raw.png` 窗口原图，供合成牌桌与检测测试使用。
 
-- **`1000`**：完全相同的图像（像素与结构完全一致）。
-- **`0`**：完全不相似的极端对照图像（例如全黑 vs 全白、棋盘格 vs 反色棋盘格）。
-- **加权公式**：`0.6 × 12-patch 灰度结构相似度 (SSIM) + 0.4 × 归一化 RGB 像素 RMSE 保真度`，再线性映射至 `[0, 1000]`。
-  - **12 分区灰度 SSIM（60%）**：将灰度图划分为 `4×3`（每块 `9×8` 像素）共 12 个局部区域计算结构相似度，对牌面轮廓、数字/花纹细节及局部伪影高度敏感。
-  - **归一化 RGB RMSE 保真度（40%）**：保留光照强度、宝牌暖色/粉红流光以及立直暗化等颜色与亮度差异，避免把具有训练价值的光照变化样本误删。
+### 2.2 最新训练产出与实测指标
 
-### 为什么默认推荐阈值 `960`
+当前 `outputs/` 下已保留 **2026-12-07** 在 Colab `Tesla T4` 上使用 `configs/custom_both_100epochs.json` 完成的双模型 100 轮训练产物（`train=2,360` / `val=412`，`seed=42`，`lr=0.001`，总耗时 `2204.1s`）：
 
-默认相似度阈值为 **`960`**（`-t 960`），这是针对轻量级 CNN 牌面分类器训练集、在 **17,321** 张实机切片样本上标定得到的推荐值：
+| 模型 | 当前产物文件 | 大小 | 训练配置与最佳指标 | 本地实测表现与当前局限 |
+| :--- | :--- | :--- | :--- | :--- |
+| **MahjongTileCNN**<br>(`tile` 分类器) | `tile_cnn.onnx`<br>`tile_cnn_best.pt` | `29.61 MB`<br>`29.7 MB` | `100` 轮，Best Epoch `79`<br>`best_val_acc = 97.09%` (`0.97087`)<br>`best_val_loss = 0.5695`<br>ONNX 最大误差 `2.15e-06 < 1e-3` | **`--mode hybrid` 实测**：9 张真值图 `475/476`（`99.79%`，`8/9` 整张全对，手牌 `113/113`、副露 `61/61`、牌河 `301/302`，仅 `下家立直.png` `self[9]` `1z→3s`，已修复 70 轮基线中的 3 处 `5p` 宝牌反光误判）；全部 11 张 `test_data/` 截图达 **`545/546`（`99.82%`）**、`10/11` 全对。Windows CPU OpenCV DNN 单图耗时 `876.7–1344.3 ms`。 |
+| **MahjongDetectorCNN**<br>(`detector` 检测器) | `board_detector.onnx`<br>`board_detector_best.pt` | `18.07 MB`<br>`18.16 MB` | `100` 轮（`400` 合成局/轮，`60` 验证局），Best Epoch `99`<br>`best_val_loss = 0.4853`（`hm=0.0214`, `box=0.0015`, `cls=0.4608`）<br>ONNX 最大误差 `≤ 5.02e-05 < 1e-3` | **`--mode detector` 实测**：在单游戏窗口裁切图 `window_20261207_191716_609_raw.png` 上，`score_thresh=0.35`（联合 `tile_cnn.onnx`）检出 `38` 张牌（手牌 `12/13` 漏 `0s`，宝牌指示 `6z 0.88`，成功过滤 4 张牌背）；降阈至 `0.20` 可召回 `13/13` 手牌（共 `50` 框）但伴随牌山背面误检与旋转/倒置牌河错判。在 `1920×1080` 全桌面截图（`test_data/`）上因桌面窗口缩放域差异，默认阈值仅检出 `1–3` 张牌。 |
+| **MahjongLocatorCNN**<br>(`locator` 定位器) | 尚未训练（待生成 `tile_locator.onnx`） | — | 已完成模型代码、训练流、打包与推理适配；`custom_both_100epochs.json` 已预置 `epochs_locator=100` | 待在 Colab 上执行 `--stage locator`（或 `--stage all`）训练生成 `tile_locator.onnx` 后接入 `--mode locator` 验证。 |
 
-- **剔除冗余静止帧**：同一局连续帧中同位置、同光照的静止重复样本相似度通常落在 **`980`–`1000`**；阈值 `960` 可过滤约 **91.5%** 的高冗余重复切片，大幅减少过拟合与磁盘/训练开销。
-- **保留样本多样性**：来自不同采集区域（手牌 / 牌河 / 副露）、不同座位透视、不同明暗光照、宝牌流光或立直暗化状态的同牌样本相似度通常落在 **`875`–`940`**，在 `960` 阈值下会完整保留，兼顾分类器泛化能力。
-- 需要更保守去重时可调高阈值（如 `-t 985`，`1000` 表示仅删除字节或缩放后完全一致的图像）；需要更激进压缩时可适当降低阈值。
+> 其余 `outputs/` 文件：`labels.json`、`training_summary.json`、`training_curves.png`、`sample_annotated_detector.png`（详见 70 轮基线及推理耗时分析报告：[MODEL_EVALUATION_REPORT.md](MODEL_EVALUATION_REPORT.md)）。
 
-### 目录作用域：默认非递归 vs `-r` / `--recursive`
+### 2.3 后续优化方向（摘要）
 
-- **默认（非递归模式）**：仅扫描目标目录**直接包含**的图片文件，跳过子目录（若目标目录只有子目录而无直接图片，会提示跳过子目录数量并建议使用 `-r`）。适合直接对单个类别文件夹（如 `vision_training/data_set/1m`）去重。
-- **递归模式（`-r` / `--recursive`）**：递归遍历目标目录及其全部子目录，但**严格在每个子目录内部独立去重**——不同类别目录（如 `5z/` 与其他类别目录，或不同子目录）之间的图片绝不会互相比较或误删。适合一次性清洗整个 `vision_training/data_set/`。
-
-### 安全交互流程
-
-1. **先统计，后确认**：工具始终先扫描并输出每个目录及总计的保留数、拟删除冗余文件数与不可读文件数；若存在损坏或不可读图片，会记录提示但**绝不会标记删除**。
-2. **默认拒绝删除（`[y/N]`）**：发现待删除文件时，会明确提示将删除的文件数量与保留数量，并要求输入 `y` 或 `yes` 才真正执行删除；直接回车、`n`、`Ctrl+C` 或 EOF 均安全取消。
-3. **只读预览与明细查看**：支持 `--dry-run` 仅预览结果而不提示/删除任何文件，支持 `-v` / `--verbose` 列出每张被判定为重复的文件、匹配到的保留锚点及对应相似度分数。
-
-### 常用命令示例
-
-```powershell
-# 1. 预览整个数据集（递归各 MPSZ 子目录独立去重，不执行删除）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py -r --dry-run
-
-# 2. 交互式清洗整个数据集（默认目录 vision_training/data_set，默认阈值 960）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py -r
-
-# 3. 仅清洗单个类别目录（默认非递归）并输出详细匹配明细
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py --dir "vision_training/data_set/5z" -v --dry-run
-
-# 4. 使用位置参数指定目录，并自定义更高阈值（仅剔除极近重复样本）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set" -r -t 985 --dry-run
-```
-
-### 图像左转 90 度并保存为新文件（`--rotate-left`）
-
-若需将横置或方向有误的样本另存为正立方向的新副本，可向 `deduplicate_dataset.py` 传入 `--rotate-left`：
-
-- **无损逆时针旋转 90°（不覆盖原图）**：将目标图片左转 90 度（逆时针 90°）并保存为新文件（默认命名为 `<原文件名>_rot90l.<扩展名>`；若目标已存在则自动追加 `_1`、`_2` 等序号，原图保持不变），完整兼容中文路径、灰度图与带透明通道图像（BGRA）。
-- **只旋转、不去重**：启用 `--rotate-left` 时仅执行旋转扫描与生成新文件，**绝不执行相似度去重或删除任何文件**。
-- **单文件与目录作用域**：支持直接指定单个图片文件或目录；指定目录时**默认非递归**（仅处理当前目录直接包含的图片），配合 `-r` / `--recursive` 可递归处理全部子目录。
-- **预览与交互确认**：支持 `--dry-run` 只读预览待生成新图数量、`-v` / `--verbose` 列出每组 `原文件名 -> 新文件名` 映射明细，且实际生成新文件前会要求 `[y/N]` 明确确认（`y`/`yes` 才执行）。
-
-```powershell
-# 1. 将单张图片左转 90 度并保存为新文件（需交互确认，原图保持不变）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set/1m/sample.png" --rotate-left
-
-# 2. 预览单个目录待生成左转新图及「原文件名 -> 新文件名」明细（默认非递归，不生成或修改文件）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py --dir "vision_training/data_set/1m" --rotate-left -v --dry-run
-
-# 3. 递归将目标目录及全部子目录下的图片左转 90 度并保存为新文件
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py "vision_training/data_set" -r --rotate-left
-```
+1. **分类器推理加速（P0）**：当前 `MahjongTileCNN` 参数量 7.76M（单牌约 1.02 GFLOPs），可评估轻量化深度可分离卷积或批推理降低 `~1s/图` 的 CPU 延迟。
+2. **检测器跨域与小目标增强（P1）**：合成数据时增加整屏桌面/不同窗口缩放比例与真实桌面负样本背景，减少小图（如 `0s` / 全桌面小窗口）漏检及牌山背面的误检。
+3. **完成 `locator` 训练与稀疏类别扩充**：运行 `--stage locator` 产出 `tile_locator.onnx`，并继续补充 `scarce_classes`（`0m/5m/6m/8m/0p/4p/0s/4s/7s`）真实切片。
 
 ---
 
-## 从零训练 CNN 视觉识别与全盘检测流水线
+## 3. 模型架构概览
 
-本项目提供一套**完全从零初始化（Zero Pretrained Weights / 无任何预训练底模）**的轻量级 CNN 训练与推理流水线，支持在 Google Colab GPU 上一键训练，并在本地 Windows 仅依赖 OpenCV (`cv2.dnn.readNetFromONNX`) 完成推理，无需在本地安装 PyTorch。
+所有模型均位于 [cnn/models.py](cnn/models.py)，全部从零随机初始化训练，并导出为 **ONNX opset 13**（兼容 OpenCV `cv2.dnn` CPU 推理）：
 
-### 1. 模型架构（全部从零初始化）
+1. **`MahjongTileCNN`（`tile` 阶段）**
+   - **输入**：`1 × 3 × 64 × 64` 归一化 BGR/RGB 切片（`TILE_INPUT_SIZE=64`，自动兼容正方形手牌与旋转横牌）。
+   - **输出**：`38` 类 logits（37 类 MPSZ + 1 类 `bad` 背景/误切负样本）。
+2. **`MahjongDetectorCNN`（`detector` 阶段）**
+   - **输入**：`1 × 3 × 640 × 640` 整桌图像（`DETECTOR_INPUT_SIZE=640`，`DETECTOR_STRIDE=4`，特征图 `160 × 160`）。
+   - **输出（Anchor-free 多头）**：`hm_logits`（前景中心点热图 `1×160×160`）、`box_pred`（归一化的 `dx, dy, w, h` 边界框 `4×160×160`）、`cls_logits`（牌面类别分布 `37×160×160`）。
+3. **`MahjongLocatorCNN`（`locator` 阶段）**
+   - **输入**：`1 × 3 × 640 × 640` 整桌图像（`LOCATOR_INPUT_SIZE=640`，`LOCATOR_STRIDE=4`，`LOCATOR_BASE_CHANNELS=32`，`LOCATOR_FPN_CHANNELS=96`）。
+   - **定位**：轻量 4-slot 几何回归 + FPN 检测头，专为低资源场景快速回归牌框几何位置（常配合 `MahjongTileCNN` 分类使用）。
 
-- **38 类单牌分类器 (`MahjongTileCNN`, `vision_training/cnn/models.py`)**
-  - 输入：保持宽高比 letterbox 至 `64×64` RGB，归一化 `(x / 255.0 - 0.5) / 0.5`。
-  - 主干：纯卷积残差式下采样特征塔（`3 -> 32 -> 48(s=2) -> 64 -> 128(s=2) -> 256(s=2) -> 384(s=2)`）+ 固定 `AvgPool2d(4)` + `Dropout` + `Linear(384, 38)`，全部采用 Kaiming Normal 从零初始化。
-  - 类别：37 种标准日麻 MPSZ 单牌（`0m–9m`、`0p–9p`、`0s–9s`、`1z–7z`）+ 1 类 **`bad`** 难负样本（非牌面区域/背景/UI 误切干扰）。
-  - 训练策略：按 `base_group`（如 `foo.png` 与 `foo_rot90l.png` 同组）做分层分组切分（`stratified_group_split`），结合逆平方根类别加权、Label Smoothing (`0.05`) 与多角度/宝牌流光/立直暗化/Cutout 数据增强。
-- **37 类 CenterNet FPN 全盘检测器 (`MahjongDetectorCNN`, `vision_training/cnn/models.py`)**
-  - 输入：letterbox 至 `640×640` RGB。
-  - 结构：4 阶段从零初始化残差编码器（`C2..C5`）+ FPN（`96` 通道，最近邻上采样至步长 `stride=4` 的 `160×160` 特征图 `P2`）+ 三个检测头：`hm_head`（1 通道中心点热力图）、`box_head`（4 通道中心偏移与宽高对数回归）、`cls_head`（37 通道 MPSZ 分类）。
-  - 合成训练棋盘（`vision_training/cnn/synthetic_board.py`）：动态拼装多尺度手牌、四家牌河（含横置立直牌与摸切暗化）、副露、宝牌指示带、散落多尺度牌（`20–76px`）及 `bad` 难负样本干扰块（无正框监督）。
-- **无类别全盘麻将牌定位器 (`MahjongLocatorCNN`, `vision_training/cnn/models.py`)**
-  - 输入：letterbox 至 `640×640` RGB。
-  - 结构：与 `MahjongDetectorCNN` 同规格的 4 阶段从零初始化残差骨干（`base_channels=32`）+ FPN（`fpn_channels=96`，步长 `stride=4` 的 `160×160` 特征图 `P2`），但**仅保留两个定位头**：`hm_head`（1 通道牌中心点热力图）与 `box_head`（4 通道中心偏移与宽高对数回归），**不含牌面分类头（`cls_head`）**；损失函数为 FP32 静态形状 CenterNet Focal + 掩码 Smooth-L1（`MahjongLocatorLoss`），专注检测全盘所有麻将牌位置，随后由 `MahjongTileCNN` 识别牌面。
-- **OpenCV DNN 兼容 ONNX 导出**：训练脚本导出 `opset_version=13` 的 `tile_cnn.onnx`、`board_detector.onnx` 与 `tile_locator.onnx`（避免 `AdaptiveAvgPool2d` 与动态算子），并自动校验 `cv2.dnn.readNetFromONNX` 与 PyTorch 数值一致性（误差 `< 1e-3`）。
+---
 
-### 2. 一键打包与 Colab REST API 自动化训练 (`start_training.py`)
+## 4. 配置文件与全部参数详解
 
-`vision_training/start_training.py` 默认通过 **Google Colaboratory REST API**（`https://colaboratory.googleapis.com/v1beta`）与运行时代理（Jupyter Contents / WebSocket Channels）实现全自动端到端云端训练：自动申请 Colab GPU 运行时、上传训练压缩包、流式执行训练（默认直接训练；传入 `--run-remote-tests` 时则仅在远端执行 `vision_training/test/test_cnn_pipeline.py` 单元测试后直接退出，不开始训练）、下载并安全解压 `vision_training/outputs/`，并在结束或异常时自动销毁运行时（无需本地安装额外第三方依赖，亦无需打开浏览器）。
+### 4.1 JSON 训练配置（`vision_training/configs/`）
 
-#### 2.1 首次认证准备（`colaboratory` OAuth2 Scope）
+`train_cnn.py` **没有内置默认超参数**，运行训练时必须通过 `--config` 指定 JSON 配置文件（可通过 CLI 参数单项覆盖）。配置文件必须包含且仅允许以下 **13 个键**（定义于 [cnn/constants.py](cnn/constants.py) `ALLOWED_CONFIG_KEYS`）：
 
-推荐通过 `gcloud` 配置带 `https://www.googleapis.com/auth/colaboratory` 权限的 Application Default Credentials（ADC）：
+| 键名 | 类型/范围 | 说明 |
+| :--- | :--- | :--- |
+| `epochs_tile` | `int >= 1` | `tile` 分类器训练轮数 |
+| `epochs_detector` | `int >= 1` | `detector` 检测器训练轮数 |
+| `epochs_locator` | `int >= 1` | `locator` 定位器训练轮数 |
+| `boards_per_epoch` | `int >= 1` | 每个 epoch 动态生成的合成训练牌桌数（用于 `detector` / `locator`） |
+| `val_boards` | `int >= 1` | 合成验证集牌桌数（`detector` / `locator`） |
+| `batch_size` | `int >= 1` | `tile` 分类训练 batch size |
+| `detector_batch_size` | `int >= 1` | `detector` 训练 batch size |
+| `locator_batch_size` | `int >= 1` | `locator` 训练 batch size |
+| `lr` | `float > 0` | AdamW 初始学习率 |
+| `seed` | `int >= 0` | 随机种子（保证数据集划分、增强与合成局可复现） |
+| `device` | `"auto"` / `"cuda"` / `"tpu"` / `"xla"` / `"cpu"` | 训练设备（支持 NVIDIA GPU 与 Google Cloud TPU XLA） |
+| `num_workers` | `int >= 0` | PyTorch `DataLoader` 工作进程数（Windows 本地调试建议设 `0`） |
+| `export_onnx` | `bool` | 训练结束后是否导出 `.onnx` 并做数值一致性校验 |
 
-```bash
-gcloud services enable colaboratory.googleapis.com
-gcloud auth application-default login \
-  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
-```
+现有 4 个预设配置文件对比：
 
-也可直接通过 `--access-token`、`--token-file <json>` 或环境变量 `COLAB_ACCESS_TOKEN` 传入 OAuth2 Token；若已配置本地 ADC 或系统 Colab MCP（如 `~/.gemini/config/mcp_config.json` 中的 `x-goog-user-project` 与 ADC `quota_project_id`），`start_training.py` 会自动读取并附带 `X-Goog-User-Project` 配额项目头（亦可用 `--quota-project` 或 `COLAB_QUOTA_PROJECT` 显式覆盖）。
+| 配置文件 | `epochs_tile` | `epochs_detector` | `epochs_locator` | `boards_per_epoch` | `val_boards` | `batch_size` | `det/loc_bs` | `lr` | `num_workers` | 适用场景 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `configs/smoke.json` | 5 | 3 | 3 | 64 | 16 | 64 | 8 / 8 | 0.001 | 0 | 端到端冒烟与链路回归验证 |
+| `configs/full.json` | 60 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 标准全量训练基线 |
+| `configs/custom_tile_70epochs.json` | 70 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 70 轮分类增强版本 |
+| `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | **当前最新配置**（三阶段 100 轮） |
 
-#### 2.2 常用启动命令
+---
 
-```bash
-# 1. 查询当前账号可用的 Colab 硬件规格（/v1beta/runtimespecs）
-python vision_training/start_training.py --list-specs
+### 4.2 `train_cnn.py` — 核心训练脚本
 
-# 2. 通过 Colab REST API 一键训练（必须通过 --config 指定训练参数配置文件，无默认值）
-python vision_training/start_training.py --config vision_training/configs/full.json
-python vision_training/start_training.py --config vision_training/configs/smoke.json
-
-# 3. 指定加速器型号 / 大内存规格（直接对应 --list-specs 中的 accelerator 名称：GPU 为 L4 / T4 / G4 / A100，TPU 为 V5E1 / V6E1，CPU 为 NONE，自动选择为 AUTO）
-python vision_training/start_training.py --config vision_training/configs/full.json --accelerator L4 --high-mem
-python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V5E1 --drive-mount-method rclone
-python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V6E1 --drive-mount-method rclone
-python vision_training/start_training.py --config vision_training/configs/full.json --accelerator AUTO --drive-mount-method rclone
-
-# 3.1 加速卡不可用或分配超时时自动等待重试（默认每 30 秒重试 1 次、最多重试 50 次；--wait-retries 0 可关闭重试）
-python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V6E1 --drive-mount-method rclone --wait-interval 30 --wait-retries 50
-
-# 4. 指定训练单个或多个模型阶段（支持 tile / detector / locator / all 或逗号子集如 tile,locator），或仅在远端执行单测后退出
-python vision_training/start_training.py --config vision_training/configs/full.json --stage tile
-python vision_training/start_training.py --config vision_training/configs/full.json --stage detector
-python vision_training/start_training.py --config vision_training/configs/full.json --stage locator
-python vision_training/start_training.py --config vision_training/configs/full.json --stage tile,locator
-python vision_training/start_training.py --run-remote-tests
-
-# 5. 复用已有运行时或训练后保留运行时（--runtime-name / --keep-runtime）
-python vision_training/start_training.py --config vision_training/configs/full.json --keep-runtime
-python vision_training/start_training.py --config vision_training/configs/full.json --runtime-name runtimes/<id>
-
-# 6. 仅构建分离后的代码包、数据集包与配置后的 Notebook（共 3 个产物，不调用远程 API）
-python vision_training/start_training.py --config vision_training/configs/smoke.json --package-only
-
-# 7. 通过 rclone 挂载 Google Drive 读取远端 data_set.zip（或 AI/data_set 目录）训练（无头 REST API 推荐；仅上传代码包与 rclone.conf，不上传本地 data_set.zip）
-python vision_training/start_training.py --config vision_training/configs/full.json --drive-mount-method rclone --rclone-remote gdrive --drive-data-dir /content/drive/MyDrive/AI/data_set
-
-# 8. 本地或直接脚本训练（需当前 Python 环境已安装 PyTorch；支持 --device auto / cuda / tpu / xla / cpu）
-python vision_training/start_training.py --target local --config vision_training/configs/smoke.json --output-dir vision_training/outputs
-python vision_training/train_cnn.py --config vision_training/configs/full.json --epochs-tile 80 --lr 0.0005
-python vision_training/train_cnn.py --config vision_training/configs/full.json --device tpu
-```
-
-> **TPU 支持说明**：
-> - Colab 当前经 `--list-specs` 实测返回的 TPU 规格名（均统一通过 `--accelerator` 指定）为 **`V5E1`**（`SHAPE_STANDARD`，单芯片 16 GB HBM）与 **`V6E1`**（`SHAPE_STANDARD`，单芯片 32 GB HBM）。
-> - 训练脚本与远端启动器同时兼容 **TorchTPU（`torch_tpu`，原生 `torch.device("tpu")`）** 与 **PyTorch/XLA（`torch_xla`，`xla` 设备）** 双后端，自动启用 **`bfloat16`** 混合精度（不使用 FP16 `GradScaler`），且 TPU 上 `DataLoader` 多进程自动使用 `spawn` 上下文与静态形状损失函数以避免图重编译和 `fork` 死锁。
-
-#### 2.2.1 训练参数配置文件（`vision_training/configs/`）
-
-`train_cnn.py` 已移除全部训练超参数内置默认值，改为通过 JSON 配置文件 + 命令行覆盖的方式提供参数，**缺少任意必需训练参数将直接报错退出**；`--stage` 支持 `tile`、`detector`、`locator`、`all`（依次训练全部 3 个模型：`tile -> detector -> locator`）以及逗号分隔子集（如 `tile,locator`，自动去重并按规范顺序执行）：
-
-- `vision_training/configs/smoke.json`：冒烟验证配置（单牌 5 epoch、检测器 3 epoch、定位器 3 epoch × 64 合成图/轮、验证 16 图、`batch_size=64`、`detector_batch_size=8`、`locator_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=0`、`export_onnx=true`）。
-- `vision_training/configs/full.json`：完整训练配置（单牌 60 epoch、检测器 40 epoch、定位器 40 epoch × 400 合成图/轮、验证 60 图、`batch_size=64`、`detector_batch_size=8`、`locator_batch_size=8`、`lr=0.001`、`seed=42`、`device="auto"`、`num_workers=2`、`export_onnx=true`）。
-- **优先级**：`train_cnn.py` 的命令行参数（如 `--epochs-tile`、`--epochs-detector`、`--epochs-locator`、`--locator-batch-size`、`--lr`、`--no-onnx` / `--export-onnx` 等）会覆盖 `--config` JSON 中的同名配置项；`start_training.py` 与 `train_cnn.py` 复用 `vision_training/cnn/constants.py` 的同一套纯 Python 校验逻辑，先在本地校验配置文件完整性再透传给远端或本地 `train_cnn.py`（支持传入自定义外部 JSON 路径）。
-
-打包及下载产物路径（代码与数据集分离打包，均已加入 `.gitignore`）：
-- `vision_training/build/mahjong_cnn_bundle.zip`：**仅包含代码、配置与示例截图**（`vision_training/cnn/*.py`、`vision_training/configs/*.json` 及外部选中配置、`train_cnn.py`、`infer_screenshot.py`、`test/test_cnn_pipeline.py`、`sample_screenshots/sample_game.png`），**不含任何 `data_set/` 图像**（约 ~1 MB）。
-- `vision_training/build/data_set.zip`：**独立数据集压缩包**，按 `<class>/<img.png>` 存放 `data_dir` 下的类别切片图像（若本地 `data_dir` 含 0 张图像，仍会生成合法的空 `data_set.zip` 并输出提示日志，确保 `--package-only` 始终产出完整的 3 个文件）。远端与 Notebook 解压器均具备 Zip-Slip 路径穿越校验，且同时兼容 `<class>/<img.png>`、`data_set/<class>/<img.png>` 与 `vision_training/data_set/<class>/<img.png>` 三种目录布局。
-- `vision_training/build/colab_train_cnn.ipynb`：按 `--config` / `--stage` / `--drive-mount-method` 写入配置的备用手动 Notebook。
-- `vision_training/build/mahjong_cnn_outputs.zip` 与解压后的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json`、`training_summary.json`、`training_curves.png` 等）。
-
-#### 2.3 Google Drive 挂载方式选择（`drive.mount()` vs `rclone`）与 `rclone` 配置说明
-
-`start_training.py` 与 `colab_train_cnn.ipynb` 均支持通过参数切换 Google Drive 的挂载方式，并将代码上传与数据集来源解耦，以便适配**网页端 Colab** 与**无头 REST API / CLI 自动化训练**两种环境：
-
-| 挂载参数值 | 实现方式与上传行为 | 适用场景 | 前置要求 |
-|---|---|---|---|
-| `none` | 不挂载 Drive（`start_training.py` 默认）；本地 `data_set/` 非空时分别上传 `mahjong_cnn_bundle.zip` 与 `data_set.zip` 至 `/content/` | 本地 `vision_training/data_set/` 已有切片，无需挂载 Drive | 本地 `data_set/` 非空 |
-| `drive_mount` | 调用 `google.colab.drive.mount("/content/drive")`（`colab_train_cnn.ipynb` 默认）；REST 上传时**仅上传 `mahjong_cnn_bundle.zip`**，跳过本地 `data_set.zip` | **浏览器打开 Colab 网页端** 手动运行 Notebook | 需在浏览器前端弹出窗口中点选同意授权；无头 REST API 下会报 `ValueError: mount failed` |
-| `rclone` | Colab 内安装并通过 `rclone mount` 挂载到 `/content/drive/MyDrive`；REST 启动器**仅上传 `mahjong_cnn_bundle.zip` 与 `rclone.conf`**，**不上传本地 `data_set.zip`**（即使本地 `data_set/` 非空） | **无头 REST API (`start_training.py`)** 与 **网页端 Colab** 通用 | 本地提前准备包含 Google Drive remote 的 `rclone.conf`，且 Drive 上存有 `data_set.zip` 或解压目录 |
-
-##### A. 切换参数说明
-
-1. **命令行启动器 (`start_training.py`)**：
-   - `--drive-mount-method {none,drive_mount,rclone}`：显式指定挂载方式（传入 `drive_mount` 或 `rclone` 即可切换对应挂载代码；不传时 REST API 默认 `none`，`--package-only` 导出的 Notebook 保留 `drive_mount`）。
-   - `--rclone-remote <name>`：`rclone.conf` 中的 Google Drive remote 名称（默认 `gdrive`）。
-   - `--rclone-config <path>`：本地 `rclone.conf` 路径（默认依次查找 `$RCLONE_CONFIG`、`~/.config/rclone/rclone.conf`、`%APPDATA%\rclone\rclone.conf`、`~/.rclone.conf`）。
-   - `--drive-data-dir <path>`：挂载后 Drive 中数据集目录或 `.zip` 路径（默认 `/content/drive/MyDrive/AI/data_set`，也支持传相对路径如 `AI/data_set`）。远端脚本按以下优先级准备 `WORK_DIR/vision_training/data_set`：
-     1. 复用已存在的 `WORK_DIR/vision_training/data_set`；
-     2. 解压本地 `/content/data_set.zip`（`none` 模式上传）；
-     3. 优先检测 Drive 上的 `data_set.zip` 候选路径（`<DRIVE_PROJECT_DIR>/data_set.zip` → `<DRIVE_DATA_DIR>`（若为 `.zip` 文件）→ `<DRIVE_DATA_DIR>.zip` → `<DRIVE_DATA_DIR>/data_set.zip`），在 `rclone` 模式下通过 `rclone copyto` 高速拉取至 `/content/data_set.zip` 后安全解压；
-     4. 回退同步未打包的 Drive 目录（`<DRIVE_DATA_DIR>`、`<DRIVE_PROJECT_DIR>/data_set`，`rclone` 模式用 `rclone copy`，否则 `shutil.copytree`）。
-   - `--drive-project-dir <path>`：挂载后 Drive 中项目目录（默认 `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`）。
-
-2. **Notebook 模板 (`colab_train_cnn.ipynb` Cell 2)**：
-   - `DRIVE_MOUNT_METHOD = "drive_mount"`：可改为 `"drive_mount"`、`"rclone"` 或 `"none"`。
-   - `RCLONE_REMOTE = "gdrive"`：`rclone` remote 名称。
-   - `RCLONE_CONFIG_PATH = "/content/rclone.conf"`：Colab 中的 `rclone.conf` 路径（若不存在，网页端会弹出上传框）。
-   - `DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"`：Drive 数据集路径（支持目录或 `.zip`）。
-   - `BUNDLE_NAME = "mahjong_cnn_bundle.zip"` / `DATASET_ZIP_NAME = "data_set.zip"`：分离后的代码包与数据集压缩包文件名。
-
-##### B. 使用 `rclone` 挂载需要配置什么（完整步骤）
-
-1. **安装 `rclone`（仅本地生成配置时需要；Colab 远端由脚本自动安装）**：
-   - Linux：`curl -fsSL https://rclone.org/install.sh | sudo bash`（或 `sudo apt-get install -y rclone`）
-   - Windows：`winget install Rclone.Rclone`
-   - macOS：`brew install rclone`
-
-2. **创建 Google Drive Remote（生成 `rclone.conf`）**：
-   - 运行 `rclone config`，按提示依次选择：
-     - `n` (New remote) → `name> gdrive`（须与 `--rclone-remote` / `RCLONE_REMOTE` 一致）
-     - `Storage>` 选择 **`drive`**（Google Drive）
-     - `client_id>` / `client_secret>`：建议填入自己在 Google Cloud Console 创建的桌面端 OAuth 凭据以提高 API 限额与稳定性（留空则使用 rclone 默认公共凭据）
-     - `scope>`：选择 **`1` (`drive`)**（仅需读取数据集时选 `2` `drive.readonly` 即可；若还需 `colab_train_cnn.ipynb` 写回输出到 Drive 则选 `1`）
-     - `service_account_file>`：留空（使用个人 Google 账号 OAuth 即可访问 `MyDrive`）
-   - **如果当前操作的是无头 Linux 服务器（无本地浏览器）**：
-     - 在 `Edit advanced config?` 选 `n`，在 `Use web browser to automatically authenticate rclone with remote?` 选 **`n`**。
-     - 在**有浏览器的个人电脑**安装 `rclone` 后执行 `rclone authorize "drive"`（若配置了自定义 `client_id` 则加上对应参数），浏览器登录 Google 账号同意授权后，将终端输出的 `{"access_token":...}` JSON 完整粘贴回服务器上的 `config_token>` 提示。
-   - 完成后可执行以下命令验证配置是否生效：
-     ```bash
-     rclone lsd gdrive:AI
-     ```
-
-3. **确认配置文件内容与位置**：
-   - 配置文件默认位于 `~/.config/rclone/rclone.conf`（Windows 为 `%APPDATA%\rclone\rclone.conf`），其中应包含类似如下段落：
-     ```ini
-     [gdrive]
-     type = drive
-     scope = drive
-     token = {"access_token":"...","token_type":"Bearer","refresh_token":"...","expiry":"..."}
-     team_drive =
-     ```
-   - **安全提示**：`rclone.conf` 含 Google Drive 长期 `refresh_token`，**切勿提交到 Git**（仓库 `.gitignore` 已忽略 `rclone.conf` 与 `*.rclone.conf`）。通过 `start_training.py --drive-mount-method rclone` 运行时，脚本仅会将配置上传至本次临时 Colab 运行时并在训练结束后自动清理。
-
-4. **准备 Google Drive 数据集并启动训练**：
-   - 推荐直接上传由 `--package-only` 生成的 `data_set.zip` 至 Google Drive 的 `AI/mahjongsoul-WhatShould-I-Play/data_set.zip`（单文件高速 `rclone copyto` 拉取并解压，比散文件同步快得多）；亦兼容未打包目录 `AI/data_set/`（含 37 类 MPSZ 子目录及 `bad/`）。
-   - 执行一键云端训练（每次仅上传约 ~1 MB 的 `mahjong_cnn_bundle.zip` 与 `rclone.conf`，无需重复上传数据集）：
-     ```bash
-     python vision_training/start_training.py \
-       --config vision_training/configs/full.json \
-       --drive-mount-method rclone \
-       --rclone-remote gdrive \
-       --rclone-config ~/.config/rclone/rclone.conf \
-       --drive-data-dir /content/drive/MyDrive/AI/data_set
-     ```
-
-### 3. 可选：手动网页端 Google Colab 训练流程 (`colab_train_cnn.ipynb`)
-
-1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `G4` / `A100`）** 或 **TPU（`V5E1` / `V6E1`）**。
-2. 按顺序运行 Cell 2 – Cell 6：
-   - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE`（`"all"`、`"tile"`、`"detector"`、`"locator"` 或逗号子集如 `"tile,locator"`） / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU (`torch.cuda.is_available()`) 或 TPU（自动探测/按需安装 `torch_tpu` / `torch_xla[tpu]`）、安装 `onnx`。
-   - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载纯代码包 `mahjong_cnn_bundle.zip`（`/content/` → `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip` → `files.upload()`）并安全解压至 `/content/mahjong_cnn_work/`；随后按优先级加载数据集至 `vision_training/data_set/`：本地 `/content/data_set.zip` → Drive `data_set.zip`（`{DRIVE_PROJECT_DIR}/data_set.zip`、`{DRIVE_DATA_DIR}` 若为 `.zip`、`{DRIVE_DATA_DIR}.zip`、`{DRIVE_DATA_DIR}/data_set.zip`，`rclone` 模式自动使用 `rclone copyto` 高速拉取并校验 Zip-Slip 解压）→ 未打包 Drive 目录回退 → 网页端手动上传 `data_set.zip`。
-   - **Cell 4**：运行 `vision_training/test/test_cnn_pipeline.py` 全量单元与 ONNX 一致性测试，并可视化 1 张合成训练棋盘预览。
-   - **Cell 5**：实时流式执行 `vision_training/train_cnn.py` 完成训练与 ONNX 导出。
-   - **Cell 6**：内联展示 `training_curves.png` 与示例截图检测图（含 `sample_annotated_detector.png`、`sample_annotated_locator.png`、`sample_annotated_hybrid.png`），打包 `mahjong_cnn_outputs.zip` 同步到 Google Drive 并触发浏览器下载。
-3. 将下载或同步得到的 `vision_training/outputs/`（含 `tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`、`labels.json` 等，目录已加入 `.gitignore`）解压至本地 `vision_training/outputs/`。
-
-### 4. 本地 ONNX 推理与接入主程序 (`infer_screenshot.py` / `mahjongsoul_advisor.py`)
-
-本地 `.venv` 无需安装 PyTorch，直接使用 OpenCV DNN 运行推理：
+直接运行本地或云端已解压工作目录的训练流水线：
 
 ```powershell
-# 1. 使用全盘检测器 + 单牌精修分类器识别截图并输出标注图
+# 查看帮助
+.venv\Scripts\python.exe vision_training\train_cnn.py --help
+
+# 示例：仅训练 tile 与 detector（100 轮配置）
+python vision_training/train_cnn.py --config vision_training/configs/custom_both_100epochs.json --stage tile,detector
+
+# 示例：仅训练 locator，并临时覆盖轮数与学习率
+python vision_training/train_cnn.py --config vision_training/configs/custom_both_100epochs.json --stage locator --epochs-locator 60 --lr 0.0008
+```
+
+完整 CLI 参数列表（共 19 个选项）：
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--config <path>` | **必填** | JSON 超参配置文件路径（如 `vision_training/configs/custom_both_100epochs.json`） |
+| `--stage <stages>` | `all` | 要运行的训练阶段：`all`（依次执行 `tile,detector,locator`）、单阶段（`tile` / `detector` / `locator`）或逗号分隔子集（如 `tile,detector`） |
+| `--data-dir <dir>` | `vision_training/data_set` | 真实切片数据集目录（要求包含分类标签文件夹，忽略 `table/`） |
+| `--output-dir <dir>` | `vision_training/outputs` | 模型权重、ONNX、`labels.json`、`training_summary.json` 与可视化输出目录 |
+| `--sample-screenshot <path>` | `None` | 可选：指定整桌截图用于合成数据背景/生成 `sample_annotated_detector.png`（不传时若存在本地测试图会自动回退选取） |
+| `--epochs-tile <int>` | 取自 JSON | 覆盖 `epochs_tile` |
+| `--epochs-detector <int>` | 取自 JSON | 覆盖 `epochs_detector` |
+| `--epochs-locator <int>` | 取自 JSON | 覆盖 `epochs_locator` |
+| `--boards-per-epoch <int>` | 取自 JSON | 覆盖 `boards_per_epoch` |
+| `--val-boards <int>` | 取自 JSON | 覆盖 `val_boards` |
+| `--batch-size <int>` | 取自 JSON | 覆盖 `batch_size` |
+| `--detector-batch-size <int>` | 取自 JSON | 覆盖 `detector_batch_size` |
+| `--locator-batch-size <int>` | 取自 JSON | 覆盖 `locator_batch_size` |
+| `--lr <float>` | 取自 JSON | 覆盖 `lr` |
+| `--seed <int>` | 取自 JSON | 覆盖 `seed` |
+| `--device <dev>` | 取自 JSON | 覆盖 `device`（`auto` / `cuda` / `tpu` / `xla` / `cpu`） |
+| `--num-workers <int>` | 取自 JSON | 覆盖 `num_workers` |
+| `--export-onnx` / `--no-onnx` | 取自 JSON | 覆盖 `export_onnx`（强制开启或关闭 ONNX 导出与数值校验） |
+
+---
+
+### 4.3 `start_training.py` — 本地 / Colab 统一调度器
+
+`start_training.py` 支持本地直接训练（`--target local`）或通过 **Google Colab REST API** 自动申请 GPU/TPU 运行时、上传轻量训练代码包 `mahjong_cnn_bundle.zip`、在云端通过 `rclone` 或 Google Drive 拉取/同步数据集与训练产物并回收运行时。
+
+> **代码与数据分离设计**：
+> `build_training_bundle()` 生成的 `vision_training/build/mahjong_cnn_bundle.zip` 仅包含训练代码、`configs/`、`test/` 与 `requirements.txt`（**不包含**根目录 `mahjongsoul_advisor.py` 与 `data_set/` 图片，也不含本地敏感凭据）。训练图片建议提前打包上传至 Google Drive 的 `data_set.zip`，通过 `--drive-mount-method rclone` 拉取至云端本地 SSD 训练，结束后将 `outputs/` 回传 Drive 并下载回本地。
+
+#### 完整 CLI 参数列表（共 25 个选项）
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--target {colab,local}` | `colab` | 执行目标：`colab` 走远程 REST API 调度，`local` 在本机直接启动 `train_cnn.py` |
+| `--config <path>` | **必填**（非 `--list-specs` 时） | JSON 训练配置文件路径 |
+| `--stage <stages>` | `all` | 同 `train_cnn.py`：`all` / `tile` / `detector` / `locator` 或逗号组合 |
+| `--data-dir <dir>` | `vision_training/data_set` | 本地数据集目录（主要供 `--target local` 使用） |
+| `--build-dir <dir>` | `vision_training/build` | 打包输出目录（存放 `mahjong_cnn_bundle.zip`） |
+| `--output-dir <dir>` | `vision_training/outputs` | 训练结果本地保存目录 |
+| `--package-only` | `False` | 仅打包生成 `mahjong_cnn_bundle.zip`，不执行实际训练 |
+| `--accelerator <spec>` | `T4` | Colab 加速器规格：GPU（`T4`、`L4`、`G4`、`A100`、`H100`）、TPU（`V5E1`、`V6E1`）、CPU（`NONE`）或自动选型（`AUTO`：按 `T4 > L4 > G4 > A100 > H100 > V6E1 > V5E1` 顺序探测可用配额） |
+| `--high-mem` | `False` | 申请高内存（High-RAM）Colab 运行时 |
+| `--access-token <str>` | `None` | 手动传入 Google OAuth2 Access Token |
+| `--token-file <path>` | `None` | 包含 Access Token 的文本文件（或配合 `GOOGLE_OAUTH_ACCESS_TOKEN` / ADC / `gcloud auth print-access-token`） |
+| `--quota-project <id>` | `None` | GCP Quota Project ID（与 `--token-file` / ADC 配合使用） |
+| `--api-base-url <url>` | Colab 官方 API | 自定义 Colab API Endpoint（调试或代理用） |
+| `--runtime-name <name>` | `None` | 复用或指定已有的 Colab 运行时名称 |
+| `--runtime-id <id>` | `None` | 复用已有运行时 ID（如 `projects/.../locations/.../runtimes/...`） |
+| `--keep-runtime` | `False` | 训练完成后保留 Colab 运行时不主动释放 |
+| `--list-specs` | `False` | 查询当前账号在 Colab 上实际可用的 GPU/TPU 规格并退出（无需 `--config`） |
+| `--run-remote-tests` | `False` | 在云端训练开始前先运行 `vision_training/test` 单元测试 |
+| `--timeout <sec>` | `7200.0` | 单次远程等待超时时间（秒） |
+| `--wait-interval <sec>` | `30.0` | 算力配额不足或待命时的重试间隔（秒） |
+| `--wait-retries <int>` | `50` | 最大等待重试次数（设 `0` 则失败不重试） |
+| `--drive-mount-method <m>` | `none` | 云端数据集获取与结果回传方式：`none`（不挂载，仅靠本地包）、`drive_mount`（尝试官方 Drive 挂载）、`rclone`（推荐：通过本地导出的 `rclone.conf` 直接与 Google Drive 高速同步 `data_set.zip` 与 `outputs/`） |
+| `--rclone-remote <name>` | `gdrive` | `rclone.conf` 中的 Remote 名称 |
+| `--rclone-config <path>` | `None` | 指定 `rclone.conf` 路径（不传时按标准环境变量/默认路径自动查找） |
+| `--drive-data-dir <path>` | `/content/drive/MyDrive/AI/data_set` | Google Drive 端的数据集根目录（同时作为 `rclone` 提取云端子路径的映射基准，对应远端 `AI/data_set`） |
+| `--drive-project-dir <path>` | `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play` | Google Drive 端的项目产物备份目录 |
+
+#### 常用启动命令示例
+
+```powershell
+# 1. 查询当前账号可用的 Colab 加速器规格
+.venv\Scripts\python.exe vision_training\start_training.py --list-specs
+
+# 2. 仅生成训练上传包（不联网触发训练）
+.venv\Scripts\python.exe vision_training\start_training.py --package-only --config vision_training\configs\custom_both_100epochs.json
+
+# 3. 通过 Colab T4 + rclone 自动拉取 Drive 数据集训练（如仅补训 locator）
+.venv\Scripts\python.exe vision_training\start_training.py `
+  --target colab `
+  --config vision_training\configs\custom_both_100epochs.json `
+  --stage locator `
+  --accelerator T4 `
+  --drive-mount-method rclone
+
+# 4. 本机直接训练（需要本地 Python 环境已安装 PyTorch / ONNX）
+python vision_training/start_training.py --target local --config vision_training/configs/smoke.json --stage tile
+```
+
+> **TPU 注意事项**：当 `--accelerator` 为 `V5E1` / `V6E1`（或 `--accelerator AUTO` 回退到 TPU）时，`start_training.py` 会自动注入 `torch_xla` 检查逻辑，并在云端将参数设备自动解析为 `tpu`；若云端未装 `torch_xla` 会即时报错退出。
+
+#### Colab 网页端手动训练 (`colab_train_cnn.ipynb`)
+
+如果不使用 REST API 命令行调度，也可在 Google Colab 网页打开 [colab_train_cnn.ipynb](colab_train_cnn.ipynb)，挂载 Google Drive 后直接依次执行 Cell（挂载 Drive -> 配置依赖与解压数据集 -> 运行 `train_cnn.py` -> 回传 ONNX 与日志）。
+
+---
+
+## 5. 本地推理与集成调用
+
+### 5.1 `infer_screenshot.py` — 截图识别与可视化验证
+
+使用已导出到 `vision_training/outputs/` 的 `.onnx` 模型直接验证任意截图：
+
+```powershell
+# 模式 A: 混合模式（经典棋盘几何切牌 + tile_cnn.onnx 分类 + 可选 MahjongAdvisor 启发式对比）
 .venv\Scripts\python.exe vision_training\infer_screenshot.py `
-  --image "test_data/测试图_12.png" `
+  --image test_data\测试图21.png `
+  --mode hybrid
+
+# 模式 B: 纯端到端检测器模式（board_detector.onnx 框选与初筛 + tile_cnn.onnx 二次分类精修）
+.venv\Scripts\python.exe vision_training\infer_screenshot.py `
+  --image vision_training\data_set\table\window_20261207_191716_609_raw.png `
   --mode detector `
-  --detector-model "vision_training/outputs/board_detector.onnx" `
-  --tile-model "vision_training/outputs/tile_cnn.onnx" `
-  --out "debug_output/cnn_detector_vis.png"
+  --score-thresh 0.35
 
-# 2. 混合模式：沿用主程序几何定位，使用 CNN 替代传统分类器识别牌面
+# 模式 C: 几何定位器模式（需先完成 tile_locator.onnx 训练）
 .venv\Scripts\python.exe vision_training\infer_screenshot.py `
-  --image "test_data/测试图_12.png" `
-  --mode hybrid `
-  --tile-model "vision_training/outputs/tile_cnn.onnx"
-
-# 3. 两阶段定位器 + 单牌分类器推理（通过 infer_screenshot.py 或主程序 advisor）
-.venv\Scripts\python.exe vision_training\infer_screenshot.py `
-  --image "test_data/测试图_12.png" `
-  --mode locator `
-  --locator-model "vision_training/outputs/tile_locator.onnx" `
-  --tile-model "vision_training/outputs/tile_cnn.onnx" `
-  --out "debug_output/cnn_locator_vis.png"
-
-# 4. 在主程序 advisor 中启用 CNN 单牌分类器（支持 --image 与 --watch；叠加 --locator-model 启用两阶段 CNN 定位与牌面识别）
-.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --cnn-model "vision_training/outputs/tile_cnn.onnx"
-.venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --locator-model "vision_training/outputs/tile_locator.onnx" --cnn-model "vision_training/outputs/tile_cnn.onnx"
+  --image test_data\测试图14.png `
+  --mode locator
 ```
 
-### 5. 数据集扩充与精度提升建议
+`infer_screenshot.py` 完整 CLI 参数（共 10 个选项）：
 
-- **优先补齐稀缺牌类**：当前数据集中部分类别样本数较少（如 `8m` 仅 16 张、`6m` 约 22 张、`0m` / `0p` / `5m` 各约 30 张），建议针对这些类别在实战或牌谱截图中多采集不同座位、光照与立直/宝牌状态切片。
-- **持续扩充 `bad` 难负样本**：收集非牌面切块（桌面纹理、角色立绘、分数盘、边框高光、空槽位等）放入 `vision_training/data_set/bad/`，可显著降低全盘检测器误检与分类器假阳性。
-- **去重保留多样性**：采集后使用 `.venv\Scripts\python.exe vision_training\deduplicate_dataset.py -r` 清理静止重复帧，保留不同视角、明暗与宝牌流光变化。
-- **可选真实截图框标注**：若遇到特殊桌布主题、特效遮挡或非标准分辨率导致合成棋盘与实机存在域差，可补充少量真实截图的边界框标注用于微调检测器。
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--image <path>` | **必填** | 待识别 PNG/JPG 截图路径 |
+| `--mode {detector,hybrid,locator}` | `detector` | 推理模式：`detector`（纯检测+分类精修）、`hybrid`（`MahjongAdvisor` 几何切框+CNN 分类）、`locator`（定位器切框+CNN 分类） |
+| `--detector-model <path>` | `vision_training/outputs/board_detector.onnx` | 检测器 ONNX 模型路径 |
+| `--locator-model <path>` | `vision_training/outputs/tile_locator.onnx` | 定位器 ONNX 模型路径 |
+| `--tile-model <path>` | `vision_training/outputs/tile_cnn.onnx` | 单牌分类器 ONNX 模型路径 |
+| `--out <path>` | `vision_training/outputs/infer_<stem>_<mode>.png` | 标注可视化图输出路径 |
+| `--json-out <path>` | `vision_training/outputs/infer_<stem>_<mode>.json` | 结构化识别结果 JSON 输出路径（含耗时、检测框坐标、置信度与分类标签） |
+| `--score-thresh <float>` | `0.35` | `detector` / `locator` 中心点热图置信度阈值 |
+| `--nms-iou <float>` | `0.45` | 非极大值抑制（NMS）IoU 阈值 |
+| `--bad-reject-thresh <float>` | `0.55` | 当 `tile_cnn.onnx` 判定为 `bad` 类且概率 ≥ 该阈值时剔除对应误检框 |
+
+### 5.2 主程序集成 (`mahjongsoul_advisor.py`)
+
+本地验证与实战可直接通过根目录 [mahjongsoul_advisor.py](../mahjongsoul_advisor.py) 加载 `vision_training/outputs/` 下的模型：
+
+```powershell
+# 使用 CNN 识别单张截图（推荐默认 hybrid 管线）
+.venv\Scripts\python.exe mahjongsoul_advisor.py --image test_data\测试图21.png --use-cnn
+
+# 实时窗口捕获并启用 CNN + 何切分析
+.venv\Scripts\python.exe mahjongsoul_advisor.py --live --use-cnn
+
+# 使用独立集成测试跑批对比 9 张真值图
+.venv\Scripts\python.exe test\run_integration_tests.py --use-cnn
+```
+
+---
+
+## 6. 数据集收集与去重工具 (`deduplicate_dataset.py`)
+
+### 6.1 切片采集与 MPSZ 标签命名
+
+运行主程序 `--save-tiles` 时会自动把每局切片写入 `vision_training/data_set/<标签>/`，也可人工放入按标签分目录的图像：
+
+- **标准牌面（37 类）**：`1m`–`9m`（万）、`1p`–`9p`（筒）、`1s`–`9s`（索）、`0m`/`0p`/`0s`（红宝牌 5）、`1z`–`7z`（东南西北白发中）。
+- **负样本类别（1 类）**：`bad`（空牌槽、牌背、遮挡或边界框截断，用于抑制检测器误检）。
+
+> 根目录 `AGENTS.md` / `mahjongsoul_advisor.py` 读写含中文路径图像均统一使用 `np.fromfile` + `cv2.imdecode` 与 `cv2.imencode` + `Path.write_bytes`。
+
+### 6.2 `deduplicate_dataset.py` 完整参数说明
+
+用于计算单牌或大图的视觉相似度（`0–1000` 标度，像素均方根 + 结构比较）、删除重复冗余截图，并可批量生成副露/杠牌所需的横躺旋转增强样本（`*_rot90l.*`）：
+
+```powershell
+# 预览递归去重结果（不实际删除文件）
+.venv\Scripts\python.exe vision_training\deduplicate_dataset.py --recursive --dry-run
+
+# 指定目录执行去重（自定义阈值 970）
+.venv\Scripts\python.exe vision_training\deduplicate_dataset.py vision_training\data_set -r -t 970
+
+# 在去重后自动补全缺失的逆时针 90 度横置牌增强样本 (*_rot90l.png)
+.venv\Scripts\python.exe vision_training\deduplicate_dataset.py --recursive --rotate-left
+```
+
+完整 CLI 参数列表（共 8 个参数）：
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `path`（位置参数） | `vision_training/data_set` | 目标图像目录（与 `--dir` 互斥） |
+| `--dir <path>` | `None` | 目标图像目录（显式参数形式，与位置参数 `path` 互斥） |
+| `-t, --threshold <float>` | `960` | 相似度判重阈值（范围 `0–1000`，默认 `960` 对应 96.0% 相似即判为重复） |
+| `-r, --recursive` | `False` | 递归处理所有子目录（每个子目录独立去重；启用 `--rotate-left` 时跳过 `table/` 目录） |
+| `--dry-run` | `False` | 干跑模式：只统计与打印计划删除/生成的路径，不修改磁盘文件 |
+| `-v, --verbose` | `False` | 打印每组重复图片及相似度明细 |
+| `--workers <int>` | `8` | 并发图像读取与特征预处理线程数 |
+| `--rotate-left` | `False` | 在（非预览）去重后，为每个正立牌样本生成 `_rot90l` 逆时针 90° 横置副本（自动跳过已有 `_rot90l` 样本及 `table/` 目录） |
+
+---
+
+## 7. 单元测试
+
+`vision_training/test/` 下包含全部模块回归测试：
+
+```powershell
+# 运行 start_training（打包逻辑 / 参数传递 / rclone / Colab API Mock）测试
+.venv\Scripts\python.exe -m unittest -v vision_training/test/test_start_training.py
+
+# 运行整个 vision_training/test 测试套件
+.venv\Scripts\python.exe -m unittest discover -s vision_training/test -v
+```
+
+> 说明：若当前本地 `.venv` 未安装 `torch` / `onnx`，`test_cnn_pipeline.py` 中的部分 PyTorch/ONNX 端到端用例会自动 `skip`；全部与打包/调度/去重相关的纯 Python 与 OpenCV 用例均可在本地完整通过。云端训练可通过 `start_training.py --run-remote-tests` 在拥有 PyTorch 的 Colab 环境中执行完整测试。
