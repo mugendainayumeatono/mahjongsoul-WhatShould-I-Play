@@ -53,11 +53,12 @@ description: >-
 2. **数据集是否需要重新打包上传 Drive**：
    - 无新切片：直接复用 Drive 现有的 `gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip`（跳过步骤 3）。
    - 本地 `vision_training/data_set/` 有新增或清洗：需先执行步骤 3 生成并更新 Drive 上的 `data_set.zip`。
-3. **目标加速器规格（`--variant` / `--accelerator`）与缺货回退策略**：
-   - 事先与用户确认首选加速器：
-     - **GPU**：`T4` / `L4` / `A100`（`--variant GPU --accelerator <T4|L4|A100>`）
-     - **TPU**：`v5e-1`（`V5E1`，16 GB HBM，标准推荐）/ `v6e-1`（`V6E1` Trillium，32 GB HBM）（`--variant TPU --accelerator <v5e-1|v6e-1|AUTO>`；传入 `--accelerator v5e-1` 等 TPU 型号时也会自动推断 `--variant TPU`）
-   - **同时事先确认当 Colab 报 `CreateAssignment: generic::resource_exhausted` 时的回退策略**（例如：按用户同意的顺位如 `v6e-1 -> v5e-1 -> L4 -> T4` 或 `A100 -> L4 -> T4` 自动回退、暂停询问用户再换卡，或直接中止）。
+3. **目标加速器规格（`--accelerator`）与缺货回退策略**：
+   - 统一通过 `--accelerator` 参数指定，型号名称与 `start_training.py --list-specs` 返回值完全一致：
+     - **GPU**：`T4` / `L4` / `G4` / `A100`（`--accelerator <T4|L4|G4|A100>`，可选 `--high-mem`）
+     - **TPU**：`V5E1`（`SHAPE_STANDARD`，16 GB HBM）/ `V6E1`（`SHAPE_STANDARD`，32 GB HBM）（`--accelerator <V5E1|V6E1>`）
+     - **CPU / 自动**：`NONE`（CPU）/ `AUTO`（按优先级自动选取可用加速器）
+   - **同时事先确认当 Colab 报 `CreateAssignment: generic::resource_exhausted` 时的回退策略**（例如：按用户同意的顺位如 `V6E1 -> V5E1 -> L4 -> T4` 或 `A100 -> L4 -> T4` 自动回退、暂停询问用户再换卡，或直接中止）。
    - **禁止**在未事先取得用户确认的情况下擅自切换 GPU/TPU 规格。
 
 ---
@@ -117,8 +118,7 @@ description: >-
      --config vision_training/configs/<config_name>.json \
      --stage <all|tile|detector> \
      --drive-mount-method rclone \
-     --variant <GPU|TPU> \
-     --accelerator <A100|L4|T4|v5e-1|v6e-1|AUTO> \
+     --accelerator <A100|L4|G4|T4|V5E1|V6E1|NONE|AUTO> \
      2>&1 | tee <scratch_dir>/colab_train.log
    ```
 2. 后台执行时按配置合理设置 `NotificationTimeoutSeconds`（如 `smoke.json` 设 `180`、`full.json` 设 `600`），**禁止轮询**，等待系统唤醒。

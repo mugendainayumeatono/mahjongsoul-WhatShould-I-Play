@@ -773,23 +773,23 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(sub["subscriptionTier"], "SUBSCRIPTION_TIER_PRO")
 
             self.assertEqual(
-                client.select_runtime_spec(variant="GPU", accelerator="T4", high_mem=False),
+                client.select_runtime_spec(accelerator="T4", high_mem=False),
                 {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
             )
             self.assertEqual(
-                client.select_runtime_spec(variant="GPU", accelerator="T4", high_mem=True),
+                client.select_runtime_spec(accelerator="T4", high_mem=True),
                 {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"},
             )
             self.assertEqual(
-                client.select_runtime_spec(variant="GPU", accelerator="AUTO"),
+                client.select_runtime_spec(accelerator="AUTO"),
                 {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
             )
             self.assertEqual(
-                client.select_runtime_spec(variant="CPU", accelerator="T4"),
+                client.select_runtime_spec(accelerator="NONE"),
                 {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
             )
             with self.assertRaises(start_training.ColabApiError) as ctx:
-                client.select_runtime_spec(variant="GPU", accelerator="A100")
+                client.select_runtime_spec(accelerator="A100")
             self.assertIn("eligible=False", str(ctx.exception))
 
             rt = client.create_runtime(
@@ -2034,40 +2034,23 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(called_cmd[called_cmd.index("--config") + 1], str(custom_cfg))
             self.assertNotIn("--mode", called_cmd)
 
-    def test_tpu_accelerator_normalization_variant_inference_and_specs(self) -> None:
-        self.assertEqual(start_training.normalize_accelerator_name("v5e-1"), "V5E1")
-        self.assertEqual(start_training.normalize_accelerator_name("V5E_1"), "V5E1")
-        self.assertEqual(start_training.normalize_accelerator_name("TPU_V5E1"), "V5E1")
-        self.assertEqual(start_training.normalize_accelerator_name("v6e-1"), "V6E1")
-        self.assertEqual(start_training.normalize_accelerator_name("v2-8"), "V28")
+    def test_unified_accelerator_exact_colab_names_and_tpu_specs(self) -> None:
+        # --variant flag must no longer exist; GPU/TPU/CPU share --accelerator
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                start_training.parse_args(["--variant", "TPU"])
 
-        for tpu_name in ("v5e-1", "V5E_1", "v5e1", "TPU_V5E1", "v6e-1", "v2-8", "v5e", "TPU"):
-            self.assertTrue(start_training.is_tpu_accelerator_name(tpu_name), f"Expected TPU: {tpu_name}")
-        for non_tpu in ("T4", "L4", "A100", "H100", "V100", "NONE", "AUTO", ""):
-            self.assertFalse(start_training.is_tpu_accelerator_name(non_tpu), f"Expected non-TPU: {non_tpu}")
-
-        self.assertEqual(start_training.resolve_variant_and_accelerator(None, None), ("GPU", "T4"))
-        self.assertEqual(start_training.resolve_variant_and_accelerator("TPU", None), ("TPU", "AUTO"))
-        self.assertEqual(start_training.resolve_variant_and_accelerator("CPU", None), ("CPU", "NONE"))
-        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "v5e-1"), ("TPU", "v5e-1"))
-        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "v6e-1"), ("TPU", "v6e-1"))
-        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "NONE"), ("CPU", "NONE"))
-        self.assertEqual(start_training.resolve_variant_and_accelerator(None, "L4"), ("GPU", "L4"))
-
-        parsed_default = start_training.parse_args([])
-        self.assertEqual((parsed_default.variant, parsed_default.accelerator), ("GPU", "T4"))
-        parsed_tpu_only = start_training.parse_args(["--variant", "TPU"])
-        self.assertEqual((parsed_tpu_only.variant, parsed_tpu_only.accelerator), ("TPU", "AUTO"))
-        parsed_tpu_accel = start_training.parse_args(["--accelerator", "v6e-1"])
-        self.assertEqual((parsed_tpu_accel.variant, parsed_tpu_accel.accelerator), ("TPU", "v6e-1"))
+        self.assertEqual(start_training.parse_args([]).accelerator, "T4")
+        self.assertEqual(start_training.parse_args(["--accelerator", "V5E1"]).accelerator, "V5E1")
+        self.assertEqual(start_training.parse_args(["--accelerator", "V6E1"]).accelerator, "V6E1")
 
         ws = _LoopbackKernelWsServer("proxy-tok-1")
         state = _MockColabState(ws.port)
         state.specs_payload.extend(
             [
-                {"key": {"variant": "VARIANT_TPU", "accelerator": "V2_8", "shape": "SHAPE_STANDARD"}, "eligible": True},
-                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
-                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+                {"key": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
             ]
         )
         srv = _make_mock_colab_server(state)
@@ -2079,34 +2062,42 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 base_url=f"http://127.0.0.1:{srv.server_port}",
             )
             self.assertEqual(
-                client.select_runtime_spec(variant="TPU", accelerator="T4"),
-                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"},
+                client.select_runtime_spec(accelerator="V5E1"),
+                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
             )
             self.assertEqual(
-                client.select_runtime_spec(variant="TPU", accelerator="AUTO"),
-                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"},
-            )
-            for alias in ("v6e-1", "V6E_1", "v6e1", "TPU_V6E1"):
-                self.assertEqual(
-                    client.select_runtime_spec(variant="TPU", accelerator=alias),
-                    {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"},
-                )
-            self.assertEqual(
-                client.select_runtime_spec(variant="TPU", accelerator="v5e"),
-                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"},
+                client.select_runtime_spec(accelerator="v5e1"),
+                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
             )
             self.assertEqual(
-                client.select_runtime_spec(variant="TPU", accelerator="v2-8"),
-                {"variant": "VARIANT_TPU", "accelerator": "V2_8", "shape": "SHAPE_STANDARD"},
+                client.select_runtime_spec(accelerator="V6E1"),
+                {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"},
+            )
+            self.assertEqual(
+                client.select_runtime_spec(accelerator="G4"),
+                {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"},
             )
 
-            # Future TPU fallback when priority list doesn't match
+            # Aliases and partial prefixes must be rejected cleanly
+            for bad_alias in ("v5e-1", "V5E_1", "v6e-1", "TPU_V5E1", "v2-8", "V2_8", "v5e"):
+                with self.assertRaises(start_training.ColabApiError):
+                    client.select_runtime_spec(accelerator=bad_alias)
+
+            # AUTO prefers V5E1 when only TPU specs are eligible, and falls back to future TPU names
             state.specs_payload = [
-                {"key": {"variant": "VARIANT_TPU", "accelerator": "V7X1", "shape": "SHAPE_STANDARD"}, "eligible": True}
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
             ]
             self.assertEqual(
-                client.select_runtime_spec(variant="TPU", accelerator="AUTO"),
-                {"variant": "VARIANT_TPU", "accelerator": "V7X1", "shape": "SHAPE_STANDARD"},
+                client.select_runtime_spec(accelerator="AUTO"),
+                {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
+            )
+            state.specs_payload = [
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V7E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
+            ]
+            self.assertEqual(
+                client.select_runtime_spec(accelerator="AUTO"),
+                {"variant": "VARIANT_TPU", "accelerator": "V7E1", "shape": "SHAPE_STANDARD"},
             )
         finally:
             srv.shutdown()
@@ -2123,8 +2114,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 tpu_nb,
                 config_path="vision_training/configs/smoke.json",
                 stage="all",
-                variant="TPU",
-                accelerator="v6e-1",
+                accelerator="V6E1",
             )
             tpu_meta = json.loads(tpu_nb.read_text(encoding="utf-8"))["metadata"]
             self.assertEqual(tpu_meta.get("accelerator"), "TPU")
@@ -2136,12 +2126,23 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 cpu_nb,
                 config_path="vision_training/configs/smoke.json",
                 stage="all",
-                variant="CPU",
                 accelerator="NONE",
             )
             cpu_meta = json.loads(cpu_nb.read_text(encoding="utf-8"))["metadata"]
             self.assertNotIn("accelerator", cpu_meta)
             self.assertNotIn("gpuType", cpu_meta.get("colab", {}))
+
+            gpu_nb = tmp / "gpu.ipynb"
+            start_training.patch_colab_notebook(
+                template,
+                gpu_nb,
+                config_path="vision_training/configs/smoke.json",
+                stage="all",
+                accelerator="L4",
+            )
+            gpu_meta = json.loads(gpu_nb.read_text(encoding="utf-8"))["metadata"]
+            self.assertEqual(gpu_meta.get("accelerator"), "GPU")
+            self.assertEqual(gpu_meta.get("colab", {}).get("gpuType"), "L4")
 
         tpu_script = start_training.build_remote_training_script(
             config_path="vision_training/configs/smoke.json",
@@ -2159,8 +2160,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
         state = _MockColabState(ws.port)
         state.specs_payload.extend(
             [
-                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
-                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
+                {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"}, "eligible": True},
             ]
         )
         srv = _make_mock_colab_server(state)
@@ -2187,7 +2188,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             "--stage",
                             "all",
                             "--accelerator",
-                            "v6e-1",
+                            "V6E1",
                             "--data-dir",
                             str(data_dir),
                             "--build-dir",
@@ -2203,7 +2204,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(
                     state.created_runtime_bodies[-1]["runtimeSpec"],
-                    {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_HIGHMEM"},
+                    {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"},
                 )
                 self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
                 self.assertIn("runtimes/rt-created", state.deleted_runtimes)

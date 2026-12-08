@@ -41,66 +41,8 @@ DEFAULT_DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"
 DEFAULT_DRIVE_PROJECT_DIR = "/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-_VARIANT_MAP = {
-    "CPU": "VARIANT_CPU",
-    "GPU": "VARIANT_GPU",
-    "TPU": "VARIANT_TPU",
-}
-_AUTO_ACCELERATOR_PRIORITY = ("L4", "T4", "A100", "H100")
-_AUTO_GPU_ACCELERATOR_PRIORITY = _AUTO_ACCELERATOR_PRIORITY
-_AUTO_TPU_ACCELERATOR_PRIORITY = ("V5E1", "V6E1", "V28")
-_TPU_ACCEL_RE = re.compile(r"^V[2-9](?:[A-Z]+\d*|[1-9]\d*)?$")
-
-
-def normalize_accelerator_name(name: str) -> str:
-    """Normalize accelerator names (e.g. 'v5e-1', 'V5E_1', 'TPU_V5E1' -> 'V5E1')."""
-    cleaned = re.sub(r"[\s_-]+", "", str(name or "").strip().upper())
-    if cleaned.startswith("TPU") and len(cleaned) > 3:
-        cleaned = cleaned[3:]
-    return cleaned
-
-
-def is_tpu_accelerator_name(name: str) -> bool:
-    """Return True if an accelerator string identifies a TPU model (not GPU like V100)."""
-    raw = str(name or "").strip().upper()
-    if not raw:
-        return False
-    if raw.startswith("TPU"):
-        return True
-    norm = normalize_accelerator_name(raw)
-    return bool(_TPU_ACCEL_RE.match(norm))
-
-
-def resolve_variant_and_accelerator(
-    variant: Optional[str],
-    accelerator: Optional[str],
-) -> Tuple[str, str]:
-    """Infer or normalize (variant, accelerator) from optional CLI inputs."""
-    norm_variant = variant.strip().upper() if variant is not None and str(variant).strip() else None
-    accel_clean = (
-        str(accelerator).strip() if accelerator is not None and str(accelerator).strip() else None
-    )
-
-    if norm_variant is None:
-        if accel_clean is not None:
-            if normalize_accelerator_name(accel_clean) == "NONE":
-                norm_variant = "CPU"
-            elif is_tpu_accelerator_name(accel_clean):
-                norm_variant = "TPU"
-            else:
-                norm_variant = "GPU"
-        else:
-            norm_variant = "GPU"
-
-    if accel_clean is None:
-        if norm_variant == "TPU":
-            accel_clean = "AUTO"
-        elif norm_variant == "CPU":
-            accel_clean = "NONE"
-        else:
-            accel_clean = "T4"
-
-    return norm_variant, accel_clean
+_AUTO_ACCELERATOR_PRIORITY = ("L4", "T4", "G4", "A100", "H100", "V5E1", "V6E1")
+_KNOWN_TPU_ACCELERATORS = ("V5E1", "V6E1")
 
 
 class ColabApiError(RuntimeError):
@@ -504,7 +446,6 @@ def patch_colab_notebook(
     rclone_remote: Optional[str] = None,
     drive_data_dir: Optional[str] = None,
     drive_project_dir: Optional[str] = None,
-    variant: Optional[str] = None,
     accelerator: Optional[str] = None,
 ) -> Path:
     """Write a copy of colab_train_cnn.ipynb with configuration variables patched."""
@@ -512,25 +453,26 @@ def patch_colab_notebook(
         raise FileNotFoundError(f"Notebook template not found: {template_path}")
 
     nb = json.loads(template_path.read_text(encoding="utf-8"))
-    if variant is not None:
-        norm_variant = variant.strip().upper()
-        metadata = nb.setdefault("metadata", {})
-        colab_meta = metadata.get("colab")
-        if not isinstance(colab_meta, dict):
-            colab_meta = {}
-            metadata["colab"] = colab_meta
-        if norm_variant == "TPU":
-            metadata["accelerator"] = "TPU"
-            colab_meta.pop("gpuType", None)
-        elif norm_variant == "CPU":
-            metadata.pop("accelerator", None)
-            colab_meta.pop("gpuType", None)
-        elif norm_variant == "GPU":
-            metadata["accelerator"] = "GPU"
-            if accelerator is not None:
-                acc_up = str(accelerator).strip().upper()
-                if acc_up and acc_up not in ("AUTO", "ANY", "NONE"):
-                    colab_meta["gpuType"] = acc_up
+    if accelerator is not None:
+        acc_up = str(accelerator).strip().upper()
+        if acc_up:
+            metadata = nb.setdefault("metadata", {})
+            colab_meta = metadata.get("colab")
+            if not isinstance(colab_meta, dict):
+                colab_meta = {}
+                metadata["colab"] = colab_meta
+            if acc_up in _KNOWN_TPU_ACCELERATORS:
+                metadata["accelerator"] = "TPU"
+                colab_meta.pop("gpuType", None)
+            elif acc_up == "NONE":
+                metadata.pop("accelerator", None)
+                colab_meta.pop("gpuType", None)
+            elif acc_up in ("AUTO", "ANY"):
+                metadata["accelerator"] = "GPU"
+                colab_meta.pop("gpuType", None)
+            else:
+                metadata["accelerator"] = "GPU"
+                colab_meta["gpuType"] = acc_up
     replacements: List[Tuple[re.Pattern[str], str]] = [
         (re.compile(r'^(STAGE\s*=\s*)"[^"]*"(.*)$'), stage),
     ]
@@ -1020,64 +962,35 @@ class ColabRestClient:
 
     def select_runtime_spec(
         self,
-        variant: str = "GPU",
         accelerator: str = "T4",
         high_mem: bool = False,
     ) -> Dict[str, str]:
-        """Select an eligible RuntimeSpec.Key matching variant, accelerator, and memory shape."""
-        variant_key = _VARIANT_MAP.get(variant.strip().upper(), variant.strip().upper())
+        """Select an eligible RuntimeSpec.Key matching the exact Colab accelerator name and memory shape."""
         accel_target = accelerator.strip().upper()
-        if variant_key == "VARIANT_CPU" and accel_target in ("", "T4", "AUTO", "ANY"):
-            accel_target = "NONE"
-        elif variant_key == "VARIANT_TPU" and accel_target in ("", "T4", "AUTO", "ANY"):
-            accel_target = "AUTO"
 
         specs = self.list_runtime_specs()
         eligible = [s for s in specs if s.get("eligible", True) and isinstance(s.get("key"), dict)]
-        by_variant = [s for s in eligible if str(s["key"].get("variant", "")).upper() == variant_key]
 
         if accel_target in ("AUTO", "ANY"):
-            priority = (
-                _AUTO_TPU_ACCELERATOR_PRIORITY
-                if variant_key == "VARIANT_TPU"
-                else _AUTO_GPU_ACCELERATOR_PRIORITY
-            )
             candidates: List[Dict[str, Any]] = []
-            for preferred in priority:
-                pref_norm = normalize_accelerator_name(preferred)
+            for preferred in _AUTO_ACCELERATOR_PRIORITY:
                 matched = [
                     s
-                    for s in by_variant
-                    if normalize_accelerator_name(str(s["key"].get("accelerator", ""))) == pref_norm
+                    for s in eligible
+                    if str(s["key"].get("accelerator", "")).upper() == preferred
                 ]
                 if matched:
                     candidates = matched
                     break
             if not candidates:
-                candidates = by_variant
+                non_cpu = [
+                    s for s in eligible if str(s["key"].get("variant", "")).upper() != "VARIANT_CPU"
+                ]
+                candidates = non_cpu if non_cpu else eligible
         else:
             candidates = [
-                s for s in by_variant if str(s["key"].get("accelerator", "")).upper() == accel_target
+                s for s in eligible if str(s["key"].get("accelerator", "")).upper() == accel_target
             ]
-            if not candidates:
-                target_norm = normalize_accelerator_name(accel_target)
-                candidates = [
-                    s
-                    for s in by_variant
-                    if normalize_accelerator_name(str(s["key"].get("accelerator", ""))) == target_norm
-                ]
-            if not candidates and variant_key == "VARIANT_TPU":
-                target_norm = normalize_accelerator_name(accel_target)
-                prefix_matches = [
-                    s
-                    for s in by_variant
-                    if normalize_accelerator_name(str(s["key"].get("accelerator", ""))).startswith(target_norm)
-                ]
-                distinct_accels = {
-                    str(s["key"].get("accelerator", "")).upper() for s in prefix_matches
-                }
-                if len(distinct_accels) == 1:
-                    candidates = prefix_matches
 
         if not candidates:
             available = [
@@ -1086,7 +999,7 @@ class ColabRestClient:
                 for s in specs
             ]
             raise ColabApiError(
-                f"No eligible Colab runtime spec found for variant={variant_key}, accelerator={accel_target}. "
+                f"No eligible Colab runtime spec found for accelerator={accel_target}. "
                 f"Available specs: {', '.join(available) if available else 'none'}"
             )
 
@@ -2611,7 +2524,6 @@ def run_colab_rest_training(
     dataset_zip_path: Optional[Path] = None,
     config_path: Optional[str] = None,
     stage: str,
-    variant: str = "GPU",
     accelerator: str = "T4",
     high_mem: bool = False,
     access_token: Optional[str] = None,
@@ -2658,22 +2570,25 @@ def run_colab_rest_training(
     session_id = ""
     jupyter: Optional[ColabJupyterClient] = None
 
-    effective_variant = variant
+    effective_variant = "GPU"
     if runtime_name and runtime_name.strip():
         print(f"Connecting to existing Colab runtime: {runtime_name.strip()}")
         runtime = rest_client.get_runtime(runtime_name.strip())
         rt_var = str((runtime.get("runtimeSpec") or {}).get("variant") or "").strip().upper()
         if rt_var.startswith("VARIANT_"):
             effective_variant = rt_var[len("VARIANT_") :]
+        elif rt_var:
+            effective_variant = rt_var
     else:
         spec_key = rest_client.select_runtime_spec(
-            variant=variant,
             accelerator=accelerator,
             high_mem=high_mem,
         )
         rt_var = str(spec_key.get("variant") or "").strip().upper()
         if rt_var.startswith("VARIANT_"):
             effective_variant = rt_var[len("VARIANT_") :]
+        elif rt_var:
+            effective_variant = rt_var
         print(
             f"Provisioning Colab runtime ({spec_key.get('variant')} / "
             f"{spec_key.get('accelerator')} / {spec_key.get('shape')})..."
@@ -2857,17 +2772,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--variant",
-        choices=("GPU", "CPU", "TPU"),
-        default=None,
-        help="Colab runtime hardware variant: GPU, TPU, or CPU (inferred from --accelerator if omitted; default GPU).",
-    )
-    parser.add_argument(
         "--accelerator",
-        default=None,
+        default="T4",
         help=(
-            "Colab accelerator model e.g. T4, L4, A100, H100 (GPU), "
-            "V5E1/v5e-1, V6E1/v6e-1, V2_8/v2-8 (TPU), AUTO, or NONE (default: T4 for GPU, AUTO for TPU)."
+            "Colab accelerator name matching --list-specs: "
+            "T4, L4, G4, A100, H100 (GPU), V5E1, V6E1 (TPU), NONE (CPU), or AUTO (default: T4)."
         ),
     )
     parser.add_argument(
@@ -2959,11 +2868,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=DEFAULT_DRIVE_PROJECT_DIR,
         help=f"Project directory on mounted Google Drive (default: {DEFAULT_DRIVE_PROJECT_DIR}).",
     )
-    args = parser.parse_args(argv)
-    args.variant, args.accelerator = resolve_variant_and_accelerator(
-        args.variant, args.accelerator
-    )
-    return args
+    return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -3069,7 +2974,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         rclone_remote=args.rclone_remote,
         drive_data_dir=args.drive_data_dir,
         drive_project_dir=args.drive_project_dir,
-        variant=args.variant,
         accelerator=args.accelerator,
     )
 
@@ -3103,7 +3007,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dataset_zip_path=dataset_zip_path,
                 config_path=remote_config_arcname,
                 stage=args.stage,
-                variant=args.variant,
                 accelerator=args.accelerator,
                 high_mem=args.high_mem,
                 access_token=args.access_token,

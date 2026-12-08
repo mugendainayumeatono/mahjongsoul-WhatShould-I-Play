@@ -211,11 +211,11 @@ python vision_training/start_training.py --list-specs
 python vision_training/start_training.py --config vision_training/configs/full.json
 python vision_training/start_training.py --config vision_training/configs/smoke.json
 
-# 3. 指定加速器型号 / 大内存规格（GPU: L4 / A100 / T4 / AUTO + --high-mem；TPU: v5e-1 / v6e-1 / AUTO）
-python vision_training/start_training.py --config vision_training/configs/full.json --variant GPU --accelerator L4 --high-mem
-python vision_training/start_training.py --config vision_training/configs/full.json --variant TPU --accelerator v5e-1 --drive-mount-method rclone
-python vision_training/start_training.py --config vision_training/configs/full.json --accelerator v6e-1 --drive-mount-method rclone
-python vision_training/start_training.py --config vision_training/configs/full.json --variant TPU --accelerator AUTO --drive-mount-method rclone
+# 3. 指定加速器型号 / 大内存规格（直接对应 --list-specs 中的 accelerator 名称：GPU 为 L4 / T4 / G4 / A100，TPU 为 V5E1 / V6E1，CPU 为 NONE，自动选择为 AUTO）
+python vision_training/start_training.py --config vision_training/configs/full.json --accelerator L4 --high-mem
+python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V5E1 --drive-mount-method rclone
+python vision_training/start_training.py --config vision_training/configs/full.json --accelerator V6E1 --drive-mount-method rclone
+python vision_training/start_training.py --config vision_training/configs/full.json --accelerator AUTO --drive-mount-method rclone
 
 # 4. 仅训练单牌分类器或全盘检测器，或仅在远端执行单测后退出（不开始真正训练）
 python vision_training/start_training.py --config vision_training/configs/full.json --stage tile
@@ -239,7 +239,7 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 ```
 
 > **TPU 支持说明**：
-> - Colab 当前主流可用 TPU 规格包括 **`v5e-1`**（`V5E1`，单芯片 16 GB HBM，替代已下线的 `v2-8`）与 **`v6e-1`**（`V6E1` Trillium，单芯片 32 GB HBM）；具体账号配额请先执行 `python vision_training/start_training.py --list-specs` 确认。
+> - Colab 当前经 `--list-specs` 实测返回的 TPU 规格名（均统一通过 `--accelerator` 指定）为 **`V5E1`**（`SHAPE_STANDARD`，单芯片 16 GB HBM）与 **`V6E1`**（`SHAPE_STANDARD`，单芯片 32 GB HBM）。
 > - 训练脚本与远端启动器同时兼容 **TorchTPU（`torch_tpu`，原生 `torch.device("tpu")`）** 与 **PyTorch/XLA（`torch_xla`，`xla` 设备）** 双后端，自动启用 **`bfloat16`** 混合精度（不使用 FP16 `GradScaler`），且 TPU 上 `DataLoader` 多进程自动使用 `spawn` 上下文与静态形状损失函数以避免图重编译和 `fork` 死锁。
 
 #### 2.2.1 训练参数配置文件（`vision_training/configs/`）
@@ -333,7 +333,7 @@ python vision_training/train_cnn.py --config vision_training/configs/full.json -
 
 ### 3. 可选：手动网页端 Google Colab 训练流程 (`colab_train_cnn.ipynb`)
 
-1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `A100`）** 或 **TPU（`v5e-1` / `v6e-1`）**。
+1. 在 Colab 中打开 `colab_train_cnn.ipynb`（通过本地上传或 Google Drive `/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play`），并将运行时切换为 **GPU（`T4` / `L4` / `G4` / `A100`）** 或 **TPU（`V5E1` / `V6E1`）**。
 2. 按顺序运行 Cell 2 – Cell 6：
    - **Cell 2**：配置 `TRAIN_CONFIG`（如 `"vision_training/configs/full.json"` 或 `"vision_training/configs/smoke.json"`） / `STAGE` / `DRIVE_MOUNT_METHOD`（`"drive_mount"` 或 `"rclone"`）等参数、检查 GPU (`torch.cuda.is_available()`) 或 TPU（自动探测/按需安装 `torch_tpu` / `torch_xla[tpu]`）、安装 `onnx`。
    - **Cell 3**：按 `DRIVE_MOUNT_METHOD` 挂载 Google Drive（支持 `drive.mount()` 与 `rclone`），三路自动加载纯代码包 `mahjong_cnn_bundle.zip`（`/content/` → `{DRIVE_PROJECT_DIR}/mahjong_cnn_bundle.zip` → `files.upload()`）并安全解压至 `/content/mahjong_cnn_work/`；随后按优先级加载数据集至 `vision_training/data_set/`：本地 `/content/data_set.zip` → Drive `data_set.zip`（`{DRIVE_PROJECT_DIR}/data_set.zip`、`{DRIVE_DATA_DIR}` 若为 `.zip`、`{DRIVE_DATA_DIR}.zip`、`{DRIVE_DATA_DIR}/data_set.zip`，`rclone` 模式自动使用 `rclone copyto` 高速拉取并校验 Zip-Slip 解压）→ 未打包 Drive 目录回退 → 网页端手动上传 `data_set.zip`。
