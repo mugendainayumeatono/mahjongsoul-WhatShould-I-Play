@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Automated unit and CLI tests for vision_training/deduplicate_dataset.py.
+Automated unit and CLI tests for vision_training/clean_dataset.py.
 
 Safety guarantee: every test writes exclusively inside tempfile.TemporaryDirectory()
 and never modifies or deletes any file in vision_training/data_set/.
@@ -25,7 +25,7 @@ VISION_DIR = TEST_DIR.parent
 if str(VISION_DIR) not in sys.path:
     sys.path.insert(0, str(VISION_DIR))
 
-import deduplicate_dataset as dd  # noqa: E402
+import clean_dataset as dd  # noqa: E402
 
 
 def _write_png(path: Path, img_bgr: np.ndarray) -> Path:
@@ -354,7 +354,7 @@ class TestDatasetDeduplicator(unittest.TestCase):
                     self.assertFalse(p.exists())
 
         # 3) Subprocess CLI validation, cancel, delete, and -v output
-        script = str(VISION_DIR / "deduplicate_dataset.py")
+        script = str(VISION_DIR / "clean_dataset.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             cn_dir, kept_set, del_set = _populate_chinese_dir(Path(tmpdir))
             all_files = kept_set | del_set
@@ -703,7 +703,7 @@ class TestDatasetDeduplicator(unittest.TestCase):
             self.assertTrue(np.array_equal(_read_bgr(c2), tile_2))
 
         # 3) Subprocess CLI tests: cancel, confirm with -v showing '->', and invalid/unsupported file exit 1
-        script = str(VISION_DIR / "deduplicate_dataset.py")
+        script = str(VISION_DIR / "clean_dataset.py")
         with tempfile.TemporaryDirectory() as tmpdir:
             folder = Path(tmpdir) / "旋转目录"
             p1 = _write_png(folder / "牌_01.png", tile_1)

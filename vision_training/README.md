@@ -1,6 +1,6 @@
 # 雀魂视觉训练模块 (`vision_training`)
 
-本模块负责雀魂牌面图像的数据整理、从零初始化训练（`tile` 牌面分类、`detector` 整桌端到端检测、`locator` 几何定位）以及导出的 ONNX 模型本地推理与测试。按当前工程设计：**Colab 云端仅负责模型训练**（`mahjong_cnn_bundle.zip` 仅打包训练代码与配置，不含根目录推理脚本），训练产物下载回本地 `outputs/` 后，由本地 `infer_screenshot.py` 与 `mahjongsoul_advisor.py` 加载推理。
+本模块负责雀魂牌面图像的数据清洗整理、从零初始化训练（`tile` 牌面分类、`detector` 整桌端到端检测、`locator` 几何定位）、导出的 ONNX 模型本地推理、性能剖析以及单元测试。按当前工程设计：**Colab 云端仅负责模型训练**（`mahjong_cnn_bundle.zip` 仅打包训练代码与配置，不含根目录推理脚本），训练产物下载回本地 `outputs/` 后，由本地 `infer_screenshot.py` 与 `mahjongsoul_advisor.py` 加载推理。
 
 ---
 
@@ -8,12 +8,11 @@
 
 ```text
 vision_training/
-├── README.md                        # 本说明文档
-├── MODEL_EVALUATION_REPORT.md       # 70 轮基线评估与 CPU 推理性能剖析报告
+├── README.md                        # 本说明文档（目录结构、性能剖析与优化路线、参数详解及清洗工具）
 ├── start_training.py                # 统一训练启动器（本地 / Colab REST API 自动打包与调度）
 ├── train_cnn.py                     # PyTorch 训练与 ONNX (opset 13) 导出主脚本
 ├── infer_screenshot.py              # 本地 ONNX 截图推理验证工具（detector / hybrid / locator）
-├── deduplicate_dataset.py           # 数据集相似度去重、子图提取与左旋增强工具
+├── clean_dataset.py                 # 数据集清洗工具（视觉相似度去重与逆时针 90° 横置增强）
 ├── colab_train_cnn.ipynb            # Colab 网页端手动挂载 Drive 训练 Notebook
 ├── cnn/                             # 模型、数据集与合成牌桌核心包
 │   ├── __init__.py
@@ -25,11 +24,11 @@ vision_training/
 │   ├── smoke.json                   # 快速冒烟配置（5 / 3 / 3 轮，num_workers=0）
 │   ├── full.json                    # 标准完整配置（60 / 40 / 40 轮，400 boards/epoch）
 │   ├── custom_tile_70epochs.json    # 70 轮分类增强配置（70 / 40 / 40 轮）
-│   └── custom_both_100epochs.json   # 当前最新配置：三阶段均 100 轮训练
+│   └── custom_both_100epochs.json   # 三阶段 100 轮训练配置
 ├── test/                            # 模块单元测试（unittest）
 │   ├── __init__.py
 │   ├── test_cnn_pipeline.py         # 数据集扫描、模型前向/导出、包结构集成测试
-│   ├── test_deduplicate_dataset.py  # 去重相似度计算与旋转增强测试
+│   ├── test_clean_dataset.py        # 数据清洗、相似度计算与左旋增强测试
 │   └── test_start_training.py       # 打包逻辑、参数透传、rclone 与 Colab REST API 模拟测试
 ├── data_set/                        # 本地真实切片与整桌背景目录（图片默认 gitignored，保留 .gitkeep）
 │   └── table/                       # 整桌无标注窗口原图（scan_tile_dataset 会忽略此目录）
@@ -39,42 +38,13 @@ vision_training/
 
 ---
 
-## 2. 当前训练状态与评估结论
-
-### 2.1 数据集现状
-
-执行 `scan_tile_dataset(Path('vision_training/data_set'))` 的当前统计：
-
-- **有效切片总数**：`2,772` 张，覆盖全部 **`38` 个类别**（37 种标准 MPSZ 牌面 + `bad` 负样本），其中含 `_rot90l` 逆时针 90° 旋转增强样本 `1,386` 张。
-- **稀疏类别**（`scarce_classes`）：`0m`、`5m`、`6m`、`8m`、`0p`、`4p`、`0s`、`4s`、`7s`。
-- **整桌背景素材**：`data_set/table/` 下现有 `33` 张 `window_*_raw.png` 窗口原图，供合成牌桌与检测测试使用。
-
-### 2.2 最新训练产出与实测指标
-
-当前 `outputs/` 下已保留 **2026-12-07** 在 Colab `Tesla T4` 上使用 `configs/custom_both_100epochs.json` 完成的双模型 100 轮训练产物（`train=2,360` / `val=412`，`seed=42`，`lr=0.001`，总耗时 `2204.1s`）：
-
-| 模型 | 当前产物文件 | 大小 | 训练配置与最佳指标 | 本地实测表现与当前局限 |
-| :--- | :--- | :--- | :--- | :--- |
-| **MahjongTileCNN**<br>(`tile` 分类器) | `tile_cnn.onnx`<br>`tile_cnn_best.pt` | `29.61 MB`<br>`29.7 MB` | `100` 轮，Best Epoch `79`<br>`best_val_acc = 97.09%` (`0.97087`)<br>`best_val_loss = 0.5695`<br>ONNX 最大误差 `2.15e-06 < 1e-3` | **`--mode hybrid` 实测**：9 张真值图 `475/476`（`99.79%`，`8/9` 整张全对，手牌 `113/113`、副露 `61/61`、牌河 `301/302`，仅 `下家立直.png` `self[9]` `1z→3s`，已修复 70 轮基线中的 3 处 `5p` 宝牌反光误判）；全部 11 张 `test_data/` 截图达 **`545/546`（`99.82%`）**、`10/11` 全对。Windows CPU OpenCV DNN 单图耗时 `876.7–1344.3 ms`。 |
-| **MahjongDetectorCNN**<br>(`detector` 检测器) | `board_detector.onnx`<br>`board_detector_best.pt` | `18.07 MB`<br>`18.16 MB` | `100` 轮（`400` 合成局/轮，`60` 验证局），Best Epoch `99`<br>`best_val_loss = 0.4853`（`hm=0.0214`, `box=0.0015`, `cls=0.4608`）<br>ONNX 最大误差 `≤ 5.02e-05 < 1e-3` | **`--mode detector` 实测**：在单游戏窗口裁切图 `window_20261207_191716_609_raw.png` 上，`score_thresh=0.35`（联合 `tile_cnn.onnx`）检出 `38` 张牌（手牌 `12/13` 漏 `0s`，宝牌指示 `6z 0.88`，成功过滤 4 张牌背）；降阈至 `0.20` 可召回 `13/13` 手牌（共 `50` 框）但伴随牌山背面误检与旋转/倒置牌河错判。在 `1920×1080` 全桌面截图（`test_data/`）上因桌面窗口缩放域差异，默认阈值仅检出 `1–3` 张牌。 |
-| **MahjongLocatorCNN**<br>(`locator` 定位器) | 尚未训练（待生成 `tile_locator.onnx`） | — | 已完成模型代码、训练流、打包与推理适配；`custom_both_100epochs.json` 已预置 `epochs_locator=100` | 待在 Colab 上执行 `--stage locator`（或 `--stage all`）训练生成 `tile_locator.onnx` 后接入 `--mode locator` 验证。 |
-
-> 其余 `outputs/` 文件：`labels.json`、`training_summary.json`、`training_curves.png`、`sample_annotated_detector.png`（详见 70 轮基线及推理耗时分析报告：[MODEL_EVALUATION_REPORT.md](MODEL_EVALUATION_REPORT.md)）。
-
-### 2.3 后续优化方向（摘要）
-
-1. **分类器推理加速（P0）**：当前 `MahjongTileCNN` 参数量 7.76M（单牌约 1.02 GFLOPs），可评估轻量化深度可分离卷积或批推理降低 `~1s/图` 的 CPU 延迟。
-2. **检测器跨域与小目标增强（P1）**：合成数据时增加整屏桌面/不同窗口缩放比例与真实桌面负样本背景，减少小图（如 `0s` / 全桌面小窗口）漏检及牌山背面的误检。
-3. **完成 `locator` 训练与稀疏类别扩充**：运行 `--stage locator` 产出 `tile_locator.onnx`，并继续补充 `scarce_classes`（`0m/5m/6m/8m/0p/4p/0s/4s/7s`）真实切片。
-
----
-
-## 3. 模型架构概览
+## 2. 模型架构概览
 
 所有模型均位于 [cnn/models.py](cnn/models.py)，全部从零随机初始化训练，并导出为 **ONNX opset 13**（兼容 OpenCV `cv2.dnn` CPU 推理）：
 
 1. **`MahjongTileCNN`（`tile` 阶段）**
    - **输入**：`1 × 3 × 64 × 64` 归一化 BGR/RGB 切片（`TILE_INPUT_SIZE=64`，自动兼容正方形手牌与旋转横牌）。
+   - **网络结构**：通道配置为 `3 → 32 → 48 → 64 → 128 → 256 → 384`，4 个 stage 各含 2 个标准 `3×3` 残差块（共 **18 层标准稠密 `3×3` 卷积** + 4 层 `1×1` shortcut），stem 在 `64×64` 与 `32×32` 保持高分辨率。
    - **输出**：`38` 类 logits（37 类 MPSZ + 1 类 `bad` 背景/误切负样本）。
 2. **`MahjongDetectorCNN`（`detector` 阶段）**
    - **输入**：`1 × 3 × 640 × 640` 整桌图像（`DETECTOR_INPUT_SIZE=640`，`DETECTOR_STRIDE=4`，特征图 `160 × 160`）。
@@ -85,7 +55,94 @@ vision_training/
 
 ---
 
-## 4. 配置文件与全部参数详解
+## 3. 推理耗时剖析与后续优化路线
+
+### 3.1 推理耗时异常排查与性能剖析
+
+> **问题背景**：不使用模型推理（纯传统 CV）在 Windows 上单图仅 ~326–554 ms，但接入 `tile_cnn.onnx` 后早期在 Linux VM 上实测单图耗时达到 `1.7–7.5 s`（平均 `4.31 s`），显著慢于预期。
+
+#### 同机逐阶段实测拆分（`mahjongsoul_advisor.analyze_mahjong_image`）
+
+| 测试图 | 亮牌数 (`classify_tile` 调用次数) | 传统 CV 总耗时 | 传统 CV 分类耗时 | CNN Hybrid 总耗时 | CNN 推理耗时 (`_forward_probs`) | 几何分割/其他耗时 |
+|---|---:|---:|---:|---:|---:|---:|
+| `自家副露_明杆.png` | 20 | 704.0 ms | 105.4 ms（**5.27 ms/张**） | 2,342.0 ms | 1,385.5 ms（**69.27 ms/张**） | ~780–956 ms |
+| `测试图_12.png` | 58 *(2张暗杠牌背跳过)* | 1,012.6 ms | 229.2 ms（**3.95 ms/张**） | 5,278.8 ms | 4,498.0 ms（**77.55 ms/张**） | ~781 ms |
+| `下家立直.png` | 66 | 1,069.3 ms | 289.2 ms（**4.38 ms/张**） | 7,140.9 ms | 6,239.5 ms（**94.54 ms/张**） | ~780–902 ms |
+| `测试图_13.png` | 87 | 2,034.7 ms | 503.3 ms（**5.79 ms/张**） | 6,784.7 ms | 5,602.9 ms（**64.40 ms/张**） | ~1,182 ms |
+
+#### 补充微基准测试（OpenCV `5.1.0`，`cv2.getNumThreads() == 2`）
+
+- **模型冷加载耗时**（`cv2.dnn.readNetFromONNX` 解析 ~31 MB 权重）：**`711.6 ms`**（每次单图 CLI 启动都会触发；`--watch` 常驻模式下仅加载一次）。
+- **单张牌内部拆分**（20 次平均）：图像预处理（`letterbox_square_rgb + normalize_rgb_chw`）仅 **`0.27 ms`**，`cv2.dnn.forward()` 占 **`62.90 ms`**（> 99.5%）。
+- **线程数影响**（`batch=1`）：1 线程 `98.07 ms/张`、2 线程 `57.01 ms/张`、4 线程 `82.89 ms/张`（超物理核数发生线程争用反而变慢）。
+- **Batch 大小影响**：
+
+| Batch 大小 | 单 Batch 耗时 | 均摊单张耗时 | 相对 `batch=1` 提速 |
+|---:|---:|---:|---:|
+| 1 | 68.12 ms | 68.12 ms/张 | 1.00× |
+| 8 | 451.77 ms | 56.47 ms/张 | 1.21× |
+| 16 | 808.89 ms | **50.56 ms/张** | **1.35×** |
+| 32 | 1,968.89 ms | 61.53 ms/张 | 1.11× |
+| 64 | 3,943.97 ms | 61.62 ms/张 | 1.11× |
+
+- **排查结论**：`classify_tile` 对每张亮牌只调用恰好 **1 次**（无重复调用），性能瓶颈 100% 集中在单次 `cv2.dnn.forward()` 过慢。
+- **`cv2.dnn.getPerfProfile()` 逐层耗时 Top 10**（单张 27 层总计 `66.58 ms`）：
+  - `/stage2/stage2.0/conv1/Conv`：6.03 ms
+  - `/stage1/stage1.1/conv2/Conv`：5.38 ms
+  - `/stage1/stage1.1/conv1/Conv`：5.04 ms
+  - `/stage2/stage2.1/conv2/Conv`：4.79 ms
+  - `/stage1/stage1.0/conv2/Conv`：3.98 ms
+  - `/stage3/stage3.1/conv2/Conv`：3.94 ms
+  - `/stage1/stage1.0/conv1/Conv`：3.92 ms
+  - `/stage3/stage3.0/conv2/Conv`：3.89 ms
+  - `/stage2/stage2.0/conv2/Conv`：3.84 ms
+  - `/stage3/stage3.1/conv1/Conv`：3.78 ms
+
+---
+
+### 3.2 推理耗时的根本原因（按影响主次排序）
+
+#### 原因 1（最核心）：`MahjongTileCNN` 并非轻量网络，而是 ResNet-18 量级的重型 CNN
+- [cnn/models.py](cnn/models.py) 中 `MahjongTileCNN` 通道配置为 `3 → 32 → 48 → 64 → 128 → 256 → 384`，4 个 stage 各含 **2 个标准 `3×3` 残差块**（共 **18 层标准稠密 `3×3` 卷积** + 4 层 `1×1` shortcut），且 stem 在 `64×64` 与 `32×32` 保持高分辨率；[train_cnn.py](train_cnn.py) 将 `width_mult` 硬编码为 `1.0`。
+- 精确计算结果：
+  - **参数量**：**`7.76M` 参数**（FP32 权重 ~30–31 MB，为 MobileNetV2 的 2.2 倍）。
+  - **单牌计算量**：**`510.3M MACs = 1.02 GFLOPs / 张`**（对比：标准 ResNet-18 跑一张 `224×224` ImageNet 图像才 `1.8 GFLOPs`）。
+  - **整帧计算量**：一局截图含 60–87 张牌，累计需执行 **`61–89 GFLOPs`**——相当于每帧在 CPU 上完整跑 **34–50 遍 ResNet-18**！
+- 对 `64×64`、38 类固定牌面识别任务而言属于严重过参数化。
+
+#### 原因 2：`--mode hybrid` 保留全部传统几何分割 + `batch=1` 逐张串行前向
+- [mahjongsoul_advisor.py](../mahjongsoul_advisor.py) 在 `hybrid` 模式下仍然执行全套传统几何定位（窗口检测 + 透视校正 + 手牌/牌河/副露分割，Linux 虚拟机约 `~780–1,180 ms`，Windows 物理机约 `~300–450 ms`），仅把原本 `4–5 ms/张` 的传统单牌模板分类替换成了 CNN；只要 CNN 单张耗时高于 `4 ms`，`hybrid` 总耗时就必然慢于纯传统 CV。
+- 所有牌在 `for` 循环中逐张以 `batch=1` 送入 `self._net.setInput(nchw)` → `forward()`，未收集整图全部牌切片做批量前向推理。
+
+#### 原因 3：推理后端仅为纯 CPU FP32 的 OpenCV DNN
+- 当前 `.venv` 未安装 `onnxruntime`，仅依赖 OpenCV DNN 跑 FP32 权重，缺乏 ONNX Runtime 的图融合优化、高效多线程 SGEMM 以及 INT8 动态/静态量化支持。
+
+#### 原因 4：Linux 虚拟机测试环境 CPU 核数少且屏蔽 AVX2/FMA 指令集
+- 剖析时所用 Linux VM 仅 **2 核 vCPU（无超线程）**，虚拟化层**屏蔽了 `avx2`、`fma`（FMA3）与 `avx512f`**（仅暴露到 `avx`），导致 OpenCV DNN 内置的 AVX2/FMA3/AVX-512 加速核全部无法启用。纯传统 CV 在该环境下也要 `704–2,035 ms`（平均 `1,098 ms`，Windows 物理机为 `326–554 ms`，差距约 2–4 倍）。
+- **但即使在 Windows 多核 + AVX2 物理机上**：由于单帧算力仍高达 `61–89 GFLOPs`，使用 OpenCV DNN 逐张跑当前 ~30 MB 模型依然需要 `~0.8–2.0 s`，仍慢于纯传统 CV 的 `~500 ms`。因此核心解决方向仍是模型轻量化与批量推理。
+
+---
+
+### 3.3 后续优化方向（详细路线）
+
+#### 性能优化路线（按投入产出比排序）
+
+| 优先级 | 优化项 | 具体方案 | 预期效果 |
+|---|---|---|---|
+| **P0（最关键）** | **模型轻量化** | ① 在 [train_cnn.py](train_cnn.py) 开放 `width_mult`（如 `0.25`：参数量降到 ~0.50M / 2 MB、算力 ~68 MFLOPs，直接快 **15×**）；<br>② 进一步将残差块改为 **MobileNet 风格深度可分离卷积（DWConv + PWConv）**，压缩至 `< 0.3M 参数 / < 1 MB / ~15–25 MFLOPs` | 单牌 CPU 推理从 `65–95 ms` 降至 **`< 1–2 ms`**（整图 60 张牌 `< 60–100 ms`，提速 **15×–50×**），同时保持 99%+ 准确率 |
+| **P1（零训练成本）** | **整图批量推理** | 在 `TileCnnBackend` 新增 `classify_tiles_batch(crops)`，在 [mahjongsoul_advisor.py](../mahjongsoul_advisor.py) 中合并手牌 + 牌河 + 副露切片按 `batch=16` 统一前向 | 立即减少 Python/C++ 调用与内存搬运开销，直接提速 **25%–35%** |
+| **P2（推理加速）** | **可选 `onnxruntime` + INT8 / DirectML** | 保留 OpenCV DNN 零依赖回退，检测到 `onnxruntime` 时优先使用（Windows 可直接启用 CPU AVX2+INT8 量化或 DirectML GPU 加速） | CPU 端再提速 **2×–4×**，GPU 端整图分类可压至 **`< 10 ms`** |
+| **P3（常驻提速）** | **`--watch` 跨帧切片缓存** | 在持续监视模式下复用已加载模型（免去 `711.6 ms` 冷加载耗时），并对位置/像素未变化的牌河与副露槽位跳过重复分类 | 实时监视单帧增量识别耗时可稳定控制在 **`< 100–200 ms`** |
+
+#### 精度与泛化补充优化方向
+
+1. **检测器跨域与小目标增强**：在 [cnn/synthetic_board.py](cnn/synthetic_board.py) 与合成训练集中增加全屏桌面缩放比例、不同窗口尺寸及真实桌面 UI 负样本背景，改善高分辨率全桌面截图中对小牌（如 `0s`）及小窗口的漏检，并抑制牌山背面的误检。
+2. **完成 `locator` 训练与联调**：在 Colab 执行 `--stage locator` 训练产出 `tile_locator.onnx`，随后使用 `infer_screenshot.py --mode locator` 验证定位+分类联合效果。
+3. **难例与稀缺类别数据扩充**：持续补充带有宝牌斜向白色高光/流光的切片（如 `5p`）以及稀缺类别样本（尤其赤宝牌 `0m`、`0p`、`0s` 与部分万/筒/索子牌的各家角度切片）。
+
+---
+
+## 4. 训练配置与完整参数详解
 
 ### 4.1 JSON 训练配置（`vision_training/configs/`）
 
@@ -114,7 +171,7 @@ vision_training/
 | `configs/smoke.json` | 5 | 3 | 3 | 64 | 16 | 64 | 8 / 8 | 0.001 | 0 | 端到端冒烟与链路回归验证 |
 | `configs/full.json` | 60 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 标准全量训练基线 |
 | `configs/custom_tile_70epochs.json` | 70 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 70 轮分类增强版本 |
-| `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | **当前最新配置**（三阶段 100 轮） |
+| `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 三阶段 100 轮训练配置 |
 
 ---
 
@@ -163,7 +220,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 `start_training.py` 支持本地直接训练（`--target local`）或通过 **Google Colab REST API** 自动申请 GPU/TPU 运行时、上传轻量训练代码包 `mahjong_cnn_bundle.zip`、在云端通过 `rclone` 或 Google Drive 拉取/同步数据集与训练产物并回收运行时。
 
 > **代码与数据分离设计**：
-> `build_training_bundle()` 生成的 `vision_training/build/mahjong_cnn_bundle.zip` 仅包含训练代码、`configs/`、`test/` 与 `requirements.txt`（**不包含**根目录 `mahjongsoul_advisor.py` 与 `data_set/` 图片，也不含本地敏感凭据）。训练图片建议提前打包上传至 Google Drive 的 `data_set.zip`，通过 `--drive-mount-method rclone` 拉取至云端本地 SSD 训练，结束后将 `outputs/` 回传 Drive 并下载回本地。
+> `build_training_bundle()` 生成的 `vision_training/build/mahjong_cnn_bundle.zip` 仅包含训练代码、`configs/`、`test/` 与样本图（**不包含**根目录 `mahjongsoul_advisor.py` 与 `data_set/` 图片，也不含本地敏感凭据）。训练图片建议提前打包上传至 Google Drive 的 `data_set.zip`，通过 `--drive-mount-method rclone` 拉取至云端本地 SSD 训练，结束后将 `outputs/` 回传 Drive 并下载回本地。
 
 #### 完整 CLI 参数列表（共 25 个选项）
 
@@ -225,7 +282,7 @@ python vision_training/start_training.py --target local --config vision_training
 
 ---
 
-## 5. 本地推理与集成调用
+## 5. 本地推理与主程序集成
 
 ### 5.1 `infer_screenshot.py` — 截图识别与可视化验证
 
@@ -281,44 +338,47 @@ python vision_training/start_training.py --target local --config vision_training
 
 ---
 
-## 6. 数据集收集与去重工具 (`deduplicate_dataset.py`)
+## 6. 数据清洗工具 (`clean_dataset.py`)
 
-### 6.1 切片采集与 MPSZ 标签命名
+### 6.1 切片采集与 MPSZ 目录规范
 
 运行主程序 `--save-tiles` 时会自动把每局切片写入 `vision_training/data_set/<标签>/`，也可人工放入按标签分目录的图像：
 
 - **标准牌面（37 类）**：`1m`–`9m`（万）、`1p`–`9p`（筒）、`1s`–`9s`（索）、`0m`/`0p`/`0s`（红宝牌 5）、`1z`–`7z`（东南西北白发中）。
 - **负样本类别（1 类）**：`bad`（空牌槽、牌背、遮挡或边界框截断，用于抑制检测器误检）。
 
-> 根目录 `AGENTS.md` / `mahjongsoul_advisor.py` 读写含中文路径图像均统一使用 `np.fromfile` + `cv2.imdecode` 与 `cv2.imencode` + `Path.write_bytes`。
+> 根目录 `AGENTS.md` / `mahjongsoul_advisor.py` 及 `clean_dataset.py` 读写含中文路径图像均统一使用 `np.fromfile` / `Path.read_bytes` + `cv2.imdecode` 与 `cv2.imencode` + `Path.write_bytes`。
 
-### 6.2 `deduplicate_dataset.py` 完整参数说明
+### 6.2 `clean_dataset.py` 功能说明与完整参数列表
 
-用于计算单牌或大图的视觉相似度（`0–1000` 标度，像素均方根 + 结构比较）、删除重复冗余截图，并可批量生成副露/杠牌所需的横躺旋转增强样本（`*_rot90l.*`）：
+[clean_dataset.py](clean_dataset.py) 提供数据集清洗与方向增强两项独立工作流（两种模式下均支持 `--dry-run` 预览，且必须经交互确认 `[y/N]` 后才写入或删除磁盘文件）：
+
+1. **高相似冗余样本清洗模式（默认）**：按目录独立计算视觉相似度（`0.0–1000.0` 标度，融合 **60% 分块结构相似度 12-patch SSIM + 40% 归一化 RGB 像素 RMSE**），剔除静态连续冗余切片同时保留光照/宝牌流光/立直暗化差异；默认非递归，启用 `-r` 时遍历子目录并在每个子目录内部独立去重。
+2. **逆时针 90° 横置增强模式（`--rotate-left`）**：支持单个图片文件或目录（目录默认非递归，可配合 `-r`），为正立牌面切片无损生成逆时针旋转 90° 的新副本（追加 `_rot90l` 后缀，不覆盖原图；自动跳过 `table/` 目录与已有 `_rot90l` 副本）。**注意：启用 `--rotate-left` 时仅执行旋转，不执行去重删除。**
 
 ```powershell
-# 预览递归去重结果（不实际删除文件）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py --recursive --dry-run
+# 1. 预览全目录递归相似度清洗结果（不实际删除文件）
+.venv\Scripts\python.exe vision_training\clean_dataset.py --recursive --dry-run
 
-# 指定目录执行去重（自定义阈值 970）
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py vision_training\data_set -r -t 970
+# 2. 对指定目录执行清洗（自定义相似度阈值 970 并打印明细）
+.venv\Scripts\python.exe vision_training\clean_dataset.py vision_training\data_set -r -t 970 -v
 
-# 在去重后自动补全缺失的逆时针 90 度横置牌增强样本 (*_rot90l.png)
-.venv\Scripts\python.exe vision_training\deduplicate_dataset.py --recursive --rotate-left
+# 3. 批量生成缺失的逆时针 90 度横置牌增强样本 (*_rot90l.png，仅生成新图，不删原图)
+.venv\Scripts\python.exe vision_training\clean_dataset.py --recursive --rotate-left
 ```
 
 完整 CLI 参数列表（共 8 个参数）：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `path`（位置参数） | `vision_training/data_set` | 目标图像目录（与 `--dir` 互斥） |
-| `--dir <path>` | `None` | 目标图像目录（显式参数形式，与位置参数 `path` 互斥） |
-| `-t, --threshold <float>` | `960` | 相似度判重阈值（范围 `0–1000`，默认 `960` 对应 96.0% 相似即判为重复） |
-| `-r, --recursive` | `False` | 递归处理所有子目录（每个子目录独立去重；启用 `--rotate-left` 时跳过 `table/` 目录） |
-| `--dry-run` | `False` | 干跑模式：只统计与打印计划删除/生成的路径，不修改磁盘文件 |
-| `-v, --verbose` | `False` | 打印每组重复图片及相似度明细 |
-| `--workers <int>` | `8` | 并发图像读取与特征预处理线程数 |
-| `--rotate-left` | `False` | 在（非预览）去重后，为每个正立牌样本生成 `_rot90l` 逆时针 90° 横置副本（自动跳过已有 `_rot90l` 样本及 `table/` 目录） |
+| `path`（位置参数） | `vision_training/data_set` | 要清洗的目录路径（启用 `--rotate-left` 时也支持单个图片文件；与 `--dir` 互斥） |
+| `--dir <path>` | `None` | 要清洗的目录路径（显式参数形式，启用 `--rotate-left` 时也支持单个图片文件；与位置参数 `path` 互斥） |
+| `-t, --threshold <float>` | `960` | 判定为冗余的最低相似度阈值，范围 `[0, 1000]`（默认 `960`，即 96.0% 相似） |
+| `-r, --recursive` | `False` | 递归遍历全部子目录（清洗模式下按子目录独立去重；`--rotate-left` 模式下跳过 `table/` 目录） |
+| `--dry-run` | `False` | 预览模式：仅统计与打印计划删除或待生成的路径，不修改磁盘文件 |
+| `-v, --verbose` | `False` | 打印每组冗余文件匹配详情或每张待旋转文件的输出映射明细 |
+| `--workers <int>` | `8` | 并发读取、特征提取或图像旋转的线程数（必须 `>= 1`） |
+| `--rotate-left` | `False` | 将目标图片逆时针旋转 90° 并另存为 `_rot90l` 后缀新文件（不覆盖原图；启用时仅执行旋转，不执行去重删除） |
 
 ---
 
@@ -327,6 +387,9 @@ python vision_training/start_training.py --target local --config vision_training
 `vision_training/test/` 下包含全部模块回归测试：
 
 ```powershell
+# 运行数据清洗与横置增强工具单元测试
+.venv\Scripts\python.exe -m unittest -v vision_training/test/test_clean_dataset.py
+
 # 运行 start_training（打包逻辑 / 参数传递 / rclone / Colab API Mock）测试
 .venv\Scripts\python.exe -m unittest -v vision_training/test/test_start_training.py
 
@@ -334,4 +397,4 @@ python vision_training/start_training.py --target local --config vision_training
 .venv\Scripts\python.exe -m unittest discover -s vision_training/test -v
 ```
 
-> 说明：若当前本地 `.venv` 未安装 `torch` / `onnx`，`test_cnn_pipeline.py` 中的部分 PyTorch/ONNX 端到端用例会自动 `skip`；全部与打包/调度/去重相关的纯 Python 与 OpenCV 用例均可在本地完整通过。云端训练可通过 `start_training.py --run-remote-tests` 在拥有 PyTorch 的 Colab 环境中执行完整测试。
+> 说明：若当前本地 `.venv` 未安装 `torch` / `onnx`，`test_cnn_pipeline.py` 中的部分 PyTorch/ONNX 端到端用例会自动 `skip`；全部与打包、调度及数据清洗相关的纯 Python 与 OpenCV 用例均可在本地完整通过。云端训练可通过 `start_training.py --run-remote-tests` 在拥有 PyTorch 的 Colab 环境中执行完整测试。
