@@ -10,7 +10,7 @@
 vision_training/
 ├── README.md                        # 本说明文档（目录结构、性能剖析与优化路线、参数详解及清洗工具）
 ├── start_training.py                # 统一训练启动器（本地 / Colab REST API 自动打包、调度与 --existing-runtime 复用）
-├── colab_runtime_manager.py         # Colab 算力生命周期管理工具（specs / acquire / list / get / release）
+├── colab_runtime_manager.py         # Colab 算力单例守护进程管理工具（specs/acquire/stop/status/list/get/release/long-keepalive/cancel-long-keepalive/exit）
 ├── train_cnn.py                     # PyTorch 训练与 ONNX (opset 13) 导出主脚本
 ├── infer_screenshot.py              # 本地 ONNX 截图推理验证工具（detector / hybrid / locator）
 ├── clean_dataset.py                 # 数据集清洗工具（视觉相似度去重与逆时针 90° 横置增强）
@@ -25,13 +25,15 @@ vision_training/
 │   ├── smoke.json                   # 快速冒烟配置（5 / 3 / 3 轮，num_workers=0）
 │   ├── full.json                    # 标准完整配置（60 / 40 / 40 轮，400 boards/epoch）
 │   ├── custom_tile_70epochs.json    # 70 轮分类增强配置（70 / 40 / 40 轮）
-│   └── custom_both_100epochs.json   # 三阶段 100 轮训练配置
+│   ├── custom_both_100epochs.json   # 三阶段 100 轮训练配置
+│   └── keepalive_detector_5epochs.json # long-keepalive 专用的 5 轮 detector 保活配置（400 boards/epoch，export_onnx=false）
 ├── test/                            # 模块单元测试（unittest）
 │   ├── __init__.py
 │   ├── test_cnn_pipeline.py         # 数据集扫描、模型前向/导出、包结构集成测试
 │   ├── test_clean_dataset.py        # 数据清洗、相似度计算与左旋增强测试
-│   ├── test_colab_runtime_manager.py # Colab 算力管理 CLI（acquire/list/get/release/specs）模拟测试
+│   ├── test_colab_runtime_manager.py # Colab 算力单例守护进程、普通/长效保活、状态探针与 exit 全流程模拟测试
 │   └── test_start_training.py       # 打包逻辑、参数透传、rclone 与 Colab REST API 模拟测试
+├── keepalive_data_set/              # Git 跟踪的独立轻量保活数据集（38 类 × 2 张 = 76 张 PNG，专供 long-keepalive 使用，无需 Google Drive）
 ├── data_set/                        # 本地真实切片与整桌背景目录（图片默认 gitignored，保留 .gitkeep）
 │   └── table/                       # 整桌无标注窗口原图（scan_tile_dataset 会忽略此目录）
 ├── build/                           # start_training.py 生成的 mahjong_cnn_bundle.zip（gitignored）
@@ -166,14 +168,15 @@ vision_training/
 | `num_workers` | `int >= 0` | PyTorch `DataLoader` 工作进程数（Windows 本地调试建议设 `0`） |
 | `export_onnx` | `bool` | 训练结束后是否导出 `.onnx` 并做数值一致性校验 |
 
-现有 4 个预设配置文件对比：
+现有 5 个预设配置文件对比：
 
-| 配置文件 | `epochs_tile` | `epochs_detector` | `epochs_locator` | `boards_per_epoch` | `val_boards` | `batch_size` | `det/loc_bs` | `lr` | `num_workers` | 适用场景 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `configs/smoke.json` | 5 | 3 | 3 | 64 | 16 | 64 | 8 / 8 | 0.001 | 0 | 端到端冒烟与链路回归验证 |
-| `configs/full.json` | 60 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 标准全量训练基线 |
-| `configs/custom_tile_70epochs.json` | 70 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 70 轮分类增强版本 |
-| `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | 三阶段 100 轮训练配置 |
+| 配置文件 | `epochs_tile` | `epochs_detector` | `epochs_locator` | `boards_per_epoch` | `val_boards` | `batch_size` | `det/loc_bs` | `lr` | `num_workers` | `export_onnx` | 适用场景 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `configs/smoke.json` | 5 | 3 | 3 | 64 | 16 | 64 | 8 / 8 | 0.001 | 0 | `true` | 端到端冒烟与链路回归验证 |
+| `configs/full.json` | 60 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 标准全量训练基线 |
+| `configs/custom_tile_70epochs.json` | 70 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 70 轮分类增强版本 |
+| `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 三阶段 100 轮训练配置 |
+| `configs/keepalive_detector_5epochs.json` | 1 | 5 | 1 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `false` | `colab_runtime_manager.py long-keepalive` 周期性保活（仅训 `detector` 5 轮，不导出也不回传产物） |
 
 ---
 
@@ -285,46 +288,71 @@ python vision_training/start_training.py --target local --config vision_training
 
 ---
 
-### 4.4 `colab_runtime_manager.py` — Colab 算力管理与 `--existing-runtime` 复用工作流
+### 4.4 `colab_runtime_manager.py` — Colab 单例守护进程算力管理、双模式保活与 `--existing-runtime` 复用工作流
 
-当需要在稀缺加速器（如 `V5E1`、`V6E1`、`A100`）上进行多轮训练、调参或排障时，可使用独立 CLI 工具 `vision_training/colab_runtime_manager.py` 将“申请/持有算力”与“执行训练”解耦：先申请并保留实例，再通过 `start_training.py --existing-runtime` 反复复用，最后按需显式释放。
+当需要在稀缺加速器（如 `V5E1`、`V6E1`、`A100`）上进行多轮训练、调参或排障时，可使用独立 CLI 工具 `vision_training/colab_runtime_manager.py` 将“申请/持有/保活算力”与“执行训练”解耦：先申请并交给常驻单例守护进程自动保活，再通过 `start_training.py --existing-runtime` 反复复用，最后按需显式 `release` 或 `exit` 清理。
+
+#### 单例持久化守护进程与双模式保活机制
+
+- **持久化单例守护进程（每个 `--state-dir` 仅 1 个，默认 `vision_training/outputs/runtime_manager/`）**：
+  - `acquire`（默认后台模式）自动启动或复用同一个单例守护进程，通过本机回环 HTTP IPC 通信；连续或并发申请多台实例共享同一守护进程。
+  - 无论申请成功、失败还是被 `stop` 中止，**守护进程均持续保持存活**，并自动将申请成功的实例纳入托管列表。
+  - 凭据安全：Google OAuth `access_token` 与 Colab 代理 Token 仅保存在守护进程内存中，绝不写入 `daemon.json`（POSIX `0600`）、任务 JSON、`--out-file` 或任何日志。
+- **机制一：官方机制普通保活（自动对全部托管实例生效）**：
+  - 在 `expireTime` 到期前主动调用 `GET /v1beta/runtimes/{id}` 刷新 Colab 代理 Token（5 分钟提前量），并周期性在专用会话 `_colab_rm_keepalive.ipynb` 上执行纯 Python 轻量心跳维持活跃状态。
+  - **纯 Python 心跳绝不导入 `torch` / `torch_xla` / `torch_tpu`**，不会占用 GPU 显存，也不会锁定独占的 TPU `/dev/accel0` 设备。
+- **机制二：长效周期性训练保活（`long-keepalive` / `cancel-long-keepalive`）**：
+  - **当前仅支持单个实例**（多实例支持为后续 TODO；若已有实例启用长效保活，重复对其他实例启用会明确报错）。
+  - 默认先等待 **30 分钟（`--interval 1800`）** 再执行第 1 轮（传 `--immediate` 可立即开始），之后每隔 30 分钟将训练代码 + Git 跟踪的独立轻量数据集 `vision_training/keepalive_data_set/`（38 类共 76 张 PNG，**不依赖 Google Drive 或 `rclone`**）+ 补丁后的 `colab_train_cnn.ipynb` 一并打包为 `keepalive_training_package.zip`，上传至隔离目录 `/content/keepalive_work/`，在 `_colab_rm_keepalive_train.ipynb` 上训练 5 轮全盘牌面位置+类别检测器 `MahjongDetectorCNN`（`--stage detector`，默认配置 `vision_training/configs/keepalive_detector_5epochs.json`：`boards_per_epoch=400`、`val_boards=60`、`export_onnx=false`），**不回收任何训练输出**并在结束后清理远端工作目录，循环运行直至手动取消。
+  - 调用 `cancel-long-keepalive` 可立即取消长效保活并中断当前正在运行的保活训练（中断远端 kernel + 删除 `_colab_rm_keepalive_train.ipynb` 会话以立刻释放 GPU/TPU），单例守护进程继续维持普通保活。
+
+#### 全部 10 个规范单名子命令一览（无别名）
 
 所有子命令均支持与 `start_training.py` 一致的认证与端点参数：`--access-token`、`--token-file`、`--quota-project`、`--api-base-url`。
 
 | 子命令 | 核心参数与用途 |
 | :--- | :--- |
 | `specs` | `[--json]` — 查询当前账号可用的 Colab 运行时规格 |
-| `acquire` | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 3]`、`[--wait-retries 99]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--log-file <path>]`、`[--state-dir <dir>]`、`[--foreground]`、`[--json]` — 默认启动后台守护进程并将抢卡日志写入文件（默认 `vision_training/outputs/runtime_manager/logs/<job_id>.log`），复用与 `start_training.py` 相同的选型与缺货等待重试逻辑，**成功分配后保持实例存活直至显式 `release`**；也可搭配 `--stop [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5]` 直接停止正在申请中的后台进程 |
-| `stop` | `[<job_id>...] [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]` — 主动停止仍在排队/重试中的后台抢卡守护进程（优先 `SIGTERM` 优雅退出，超时后强制终止并更新状态与日志） |
-| `status` | `[<job_id>] [--accelerator <TYPE>] [--running-only] [--state-dir <dir>] [--json]` — 查看后台抢卡任务状态（`STATUS` 列含当前尝试次数/总尝试次数，如 `running (2/100)`）、PID、已分配实例与日志文件路径 |
-| `list` | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；支持表格、JSON 数组或逐行 `runtimes/<id>`（`--names-only`） |
-| `get` | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--json]` — 查询单个实例的状态与连接信息 |
-| `release` | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--json]` — 释放指定实例或全部匹配实例（目标参数与 `--all` 互斥） |
+| `acquire` | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 3]`、`[--wait-retries 99]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--log-file <path>]`、`[--state-dir <dir>]`、`[--foreground]`、`[--json]` — 默认向单例守护进程提交后台抢卡任务并写日志到 `<state-dir>/logs/<job_id>.log`；成功后自动纳入守护进程执行官方机制普通保活（守护进程不退出）；支持 `--foreground` 前台同步阻塞模式，以及 `--stop [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5]` 取消排队中的抢卡任务 |
+| `stop` | `[<job_id>...] [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]` — **仅**取消仍在等待/重试中的后台抢卡任务；**不关闭单例守护进程，也不释放已申请实例** |
+| `status` | `[<job_id>] [--accelerator <TYPE>] [--running-only] [--state-dir <dir>] [--json]` — 查看抢卡任务进度（`STATUS` 列含尝试计数如 `running (2/100)`）、日志路径，以及单例守护进程存活、托管实例数与长效保活摘要 |
+| `list` | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--state-dir <dir>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；表格包含 `TRAINING`（`yes (keepalive)` / `yes (external)` / `no`）与 `KEEPALIVE`（`long` / `basic` / `-`）列；`--json` 包含 `is_training`、`training_source`、`training_display`、`keepalive_managed`、`long_keepalive_enabled` 字段 |
+| `get` | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--state-dir <dir>]`、`[--json]` — 查询单个实例的状态、连接信息以及训练/保活状态字段 |
+| `release` | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--state-dir <dir>]`、`[--json]` — 释放指定实例或全部匹配实例并从守护进程取消托管（目标参数与 `--all` 互斥；守护进程本身保持运行） |
+| `long-keepalive` | `[<runtime>] [--interval 1800] [--data-dir <path>] [--config <path>] [--immediate] [--state-dir <dir>] [--json]` — 在单个实例上启用长效周期性 `detector` 5 轮训练保活（省略 `<runtime>` 且仅有 1 台活跃实例时自动选中；若守护进程未运行会自动启动） |
+| `cancel-long-keepalive` | `[--wait-timeout 15] [--state-dir <dir>] [--json]` — 取消长效保活并**立即中止**当前运行中的保活训练（中断远端 kernel + 删除 `_colab_rm_keepalive_train.ipynb` 会话释放 GPU/TPU）；单例守护进程继续运行维持普通保活 |
+| `exit` | `[--keep-runtimes] [--wait-timeout 120] [--stop-timeout 5] [--state-dir <dir>] [--json]` — 关闭单例守护进程并全量清理：中止活跃抢卡任务与长效保活训练、关闭守护进程 Jupyter 会话、**默认释放全部由守护进程托管的远端 Colab 实例**（传入 `--keep-runtimes` 时保留远端实例），并清理 `<state_dir>/tmp/`、`daemon.json`、`daemon.lock` |
 
-#### 典型预分配 + 复用训练示例
+#### 典型预分配、保活与复用训练端到端示例
 
 ```bash
-# 1. 查询可用规格与当前活跃实例
+# 1. 查询可用规格与当前活跃实例（含 TRAINING / KEEPALIVE 状态列）
 .venv/bin/python vision_training/colab_runtime_manager.py specs
 .venv/bin/python vision_training/colab_runtime_manager.py list
 
-# 2. 申请并保留一台 V5E1 实例（默认自动转为后台守护进程，日志落盘到默认目录或 --log-file）
+# 2. 申请并托管一台 V5E1 实例（自动启动或复用单例守护进程，分配后自动进入官方机制普通保活）
 .venv/bin/python vision_training/colab_runtime_manager.py acquire \
   --accelerator V5E1 \
   --wait-interval 3 --wait-retries 99 \
   --log-file /tmp/colab_acquire_v5e1.log \
   --out-file /tmp/colab_runtime.json
 
-# 2b. 查看后台申请进度/日志，或按需中途停止申请（两种写法等效）
+# 2b. 查看抢卡进度与守护进程摘要，或仅取消排队中的抢卡任务（守护进程保持运行）
 .venv/bin/python vision_training/colab_runtime_manager.py status
 .venv/bin/python vision_training/colab_runtime_manager.py stop <job_id>
 # 或: .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop --all
 # （若需前台同步阻塞执行，可追加 --foreground）
 
-# 3. 查看该实例状态
-.venv/bin/python vision_training/colab_runtime_manager.py get /tmp/colab_runtime.json
+# 3. （可选）对单台实例开启长效周期性训练保活（默认 30 分钟后启动第 1 轮，每 30 分钟训练 5 轮 detector）
+.venv/bin/python vision_training/colab_runtime_manager.py long-keepalive /tmp/colab_runtime.json
+# 若需立即启动第 1 轮保活训练，可追加 --immediate
 
-# 4. 在已有实例上运行训练（支持 runtimes/<id>、裸 ID、JSON 文件或 auto）
+# 4. 复用前务必检查 list 的 TRAINING / KEEPALIVE 状态；若正在运行保活训练或启用了 long-keepalive，先取消保活训练释放 GPU/TPU
+.venv/bin/python vision_training/colab_runtime_manager.py list
+.venv/bin/python vision_training/colab_runtime_manager.py cancel-long-keepalive
+.venv/bin/python vision_training/colab_runtime_manager.py list  # 确认 TRAINING = no
+
+# 5. 在已有实例上运行正式训练（支持 runtimes/<id>、裸 ID、JSON 文件或 auto）
 .venv/bin/python vision_training/start_training.py \
   --config vision_training/configs/smoke.json \
   --stage tile \
@@ -338,13 +366,15 @@ python vision_training/start_training.py --target local --config vision_training
   --drive-mount-method rclone \
   --existing-runtime auto
 
-# 5. 全部训练完成后显式释放算力（避免配额持续消耗）
+# 6. 全部训练完成后按需释放单个实例，或用 exit 一键释放全部托管实例并关闭守护进程
 .venv/bin/python vision_training/colab_runtime_manager.py release /tmp/colab_runtime.json
-# 或批量释放全部活跃实例：
-.venv/bin/python vision_training/colab_runtime_manager.py release --all
+# 或关闭守护进程并默认释放全部托管的远端实例与本地临时文件：
+.venv/bin/python vision_training/colab_runtime_manager.py exit
+# 若仅需关闭本地守护进程而保留远端实例：
+.venv/bin/python vision_training/colab_runtime_manager.py exit --keep-runtimes
 ```
 
-> **生命周期契约**：使用 `--existing-runtime`（或向后兼容的 `--runtime-name`）时，`start_training.py` **绝不会新申请实例**，且无论训练成功或失败都**绝不会删除/释放该实例**——仅关闭本次临时 Jupyter session，并打印 `Keeping externally managed Colab runtime alive: <name> (release via vision_training/colab_runtime_manager.py release <name>)`。请务必在不再需要算力时通过 `colab_runtime_manager.py release` 手动释放，并确保 `--out-file` 生成的 JSON 不落入 Git 仓库。
+> **生命周期契约**：使用 `--existing-runtime`（或向后兼容的 `--runtime-name`）时，`start_training.py` **绝不会新申请实例**，且无论训练成功或失败都**绝不会删除/释放该实例**——仅关闭本次临时 Jupyter session，并打印 `Keeping externally managed Colab runtime alive: <name> (release via vision_training/colab_runtime_manager.py release <name>)`。复用前务必通过 `list` 确认 `TRAINING = no`（若存在保活训练先执行 `cancel-long-keepalive`）；不再需要算力时通过 `release` 或 `exit` 手动释放，并确保 `--out-file` 生成的 JSON 不落入 Git 仓库。
 
 ---
 

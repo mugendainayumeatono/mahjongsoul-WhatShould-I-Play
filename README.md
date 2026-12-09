@@ -164,11 +164,14 @@ mahjongsoul-WhatShould-I-Play/
 │   ├── test_mahjongsoul_advisor.py # 单元与回归测试套件（unittest，覆盖 CV、WGC、牌理等价性、性能与 CLI）
 │   └── run_integration_tests.py    # 批量截图端到端 CLI 集成测试脚本（输出标注图与文本报告到 debug_output/）
 ├── test_data/                    # 基准实机截图（*.png）与对应 15 行基准真值文件（*_result.txt）
-├── vision_training/              # 视觉识别训练工作区（面向后续轻量级 CNN 牌面分类器）
-│   ├── README.md                 # 训练目录结构、推理性能剖析与优化路线、参数详解及数据清洗说明
+├── vision_training/              # 视觉识别 CNN 训练与 Colab 算力管理工作区（详述见 vision_training/README.md）
+│   ├── README.md                 # 训练目录结构、推理性能剖析与优化路线、参数详解、算力管理及数据清洗说明
+│   ├── start_training.py         # 本地 / Colab REST API 统一训练启动与打包调度脚本
+│   ├── colab_runtime_manager.py  # Colab 算力单例守护进程管理工具（抢占、官方保活、长效训练保活、状态查询与退出清理）
 │   ├── clean_dataset.py          # 数据集清洗工具（视觉相似度去重与逆时针 90° 横置增强）
+│   ├── keepalive_data_set/       # Git 跟踪的独立轻量保活数据集（38 类 76 张 PNG，专供 long-keepalive 使用）
 │   ├── test/                     # vision_training 单元与流水线测试目录
-│   └── data_set/                 # 按 37 种 MPSZ 标签分目录存放的牌面训练切片根目录
+│   └── data_set/                 # 按 37 种 MPSZ + bad 标签分目录存放的本地训练切片根目录（图片默认 gitignored）
 ├── pyproject.toml                # 项目元数据与依赖定义
 ├── requirements.txt              # pip 依赖清单
 ├── uv.lock                       # uv 依赖锁文件

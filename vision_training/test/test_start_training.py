@@ -18,6 +18,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
@@ -231,6 +232,133 @@ class _LoopbackKernelWsServer:
         self._thread.join(timeout=2.0)
 
 
+class _BlockingKernelWsServer:
+    """Loopback kernel WebSocket that streams one line then blocks until the client hangs up.
+
+    Simulates a long-running remote training cell so local ``cancel_event`` handling can be
+    verified. Each connection is served on its own thread.
+    """
+
+    def __init__(self, expected_token: str, *, first_text: str = "Epoch 1/5 started\n") -> None:
+        self.expected_token = expected_token
+        self.first_text = first_text
+        self.connections = 0
+        self.received_codes: list[str] = []
+        self.execution_started = threading.Event()
+        self.client_disconnected = threading.Event()
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(8)
+        self._srv.settimeout(0.2)
+        self.port = int(self._srv.getsockname()[1])
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+
+    def _serve_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(5.0)
+            buf = bytearray()
+            try:
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+            except OSError:
+                return
+            sep = buf.index(b"\r\n\r\n")
+            raw_headers = bytes(buf[:sep]).decode("iso-8859-1")
+            del buf[: sep + 4]
+            headers: dict[str, str] = {}
+            for line in raw_headers.split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            if headers.get("x-colab-runtime-proxy-token") != self.expected_token:
+                conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                return
+            accept = base64.b64encode(
+                hashlib.sha1(
+                    (headers.get("sec-websocket-key", "") + start_training._WS_GUID).encode("ascii")
+                ).digest()
+            ).decode("ascii")
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
+            try:
+                opcode, payload = _ws_read_client_frame(conn, buf)
+            except (EOFError, OSError):
+                self.client_disconnected.set()
+                return
+            if opcode != 0x1:
+                self.client_disconnected.set()
+                return
+            req_msg = json.loads(payload.decode("utf-8"))
+            msg_id = req_msg["header"]["msg_id"]
+            self.received_codes.append(req_msg["content"]["code"])
+            _ws_send_server_frame(
+                conn,
+                0x1,
+                json.dumps(
+                    {
+                        "header": {"msg_id": "srv-busy", "msg_type": "status"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"execution_state": "busy"},
+                    }
+                ).encode("utf-8"),
+            )
+            _ws_send_server_frame(
+                conn,
+                0x1,
+                json.dumps(
+                    {
+                        "header": {"msg_id": "srv-stream", "msg_type": "stream"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"name": "stdout", "text": self.first_text},
+                    }
+                ).encode("utf-8"),
+            )
+            self.execution_started.set()
+            # Block (never send execute_reply/idle) until the client closes the socket.
+            conn.settimeout(0.1)
+            while not self._stop.is_set():
+                try:
+                    opcode, _ = _ws_read_client_frame(conn, buf)
+                except socket.timeout:
+                    continue
+                except (EOFError, OSError):
+                    break
+                if opcode == 0x8:
+                    break
+            self.client_disconnected.set()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._srv.close()
+        except Exception:
+            pass
+        self._thread.join(timeout=2.0)
+
+
 class _MockColabState:
     """Shared state for local HTTP mock mimicking Colab REST + Jupyter proxy."""
 
@@ -254,6 +382,12 @@ class _MockColabState:
         self.op_counter = 0
         self.listed_runtimes: list[dict] | None = None
         self.runtime_details: dict[str, dict] = {}
+        # Jupyter sessions/kernels listing & interrupt endpoints
+        self.sessions_payload: object = []
+        self.kernels_payload: object = []
+        self.raw_get_overrides: dict[str, bytes] = {}
+        self.interrupted_kernels: list[str] = []
+        self.interrupt_failures: dict[str, int] = {}
         self.specs_payload = [
             {
                 "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
@@ -450,6 +584,24 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 self._send_json(401, {"error": {"message": "force refresh"}})
                 return
 
+            if parsed.path in state.raw_get_overrides:
+                raw_override = state.raw_get_overrides[parsed.path]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_override)))
+                self.end_headers()
+                if raw_override:
+                    self.wfile.write(raw_override)
+                return
+
+            if parsed.path == "/api/sessions":
+                self._send_json(200, state.sessions_payload)  # type: ignore[arg-type]
+                return
+
+            if parsed.path == "/api/kernels":
+                self._send_json(200, state.kernels_payload)  # type: ignore[arg-type]
+                return
+
             if parsed.path == "/api/contents":
                 self._send_json(
                     200,
@@ -535,6 +687,21 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                         "req": json.loads(body.decode("utf-8")),
                     },
                 )
+                return
+
+            if parsed.path.startswith("/api/kernels/") and parsed.path.endswith("/interrupt"):
+                if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                    self._send_json(401, {"error": {"message": "unauthorized"}})
+                    return
+                kernel_id = parsed.path[len("/api/kernels/") : -len("/interrupt")]
+                if kernel_id in state.interrupt_failures:
+                    code = state.interrupt_failures[kernel_id]
+                    self._send_json(code, {"error": {"message": f"kernel {kernel_id} unavailable"}})
+                    return
+                state.interrupted_kernels.append(kernel_id)
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
 
             self._send_json(404, {"error": {"message": f"Unhandled POST {parsed.path}"}})
@@ -3292,6 +3459,245 @@ class TestColabRestApiLauncher(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             ws.close()
+
+
+class TestJupyterControlPrimitives(unittest.TestCase):
+    """Unit tests for ColabJupyterClient list_sessions/list_kernels/interrupt_kernel & execute_code options."""
+
+    def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+            clear=False,
+        )
+        self._env_patch.start()
+        self.ws = _LoopbackKernelWsServer("proxy-tok-1", stdout_text="Heartbeat line\n")
+        self.state = _MockColabState(self.ws.port)
+        self.srv = _make_mock_colab_server(self.state)
+        self.srv_thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.srv_thread.start()
+        self.base_url = f"http://127.0.0.1:{self.srv.server_port}"
+        self.rest = start_training.ColabRestClient(access_token="tok-ok", base_url=self.base_url)
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.ws.close()
+        self._env_patch.stop()
+
+    def _make_jupyter(self) -> "start_training.ColabJupyterClient":
+        runtime = {
+            "name": "runtimes/rt-ctl",
+            "connectionInfo": {
+                "url": self.base_url,
+                "token": "proxy-tok-1",
+                "expireTime": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            },
+        }
+        return start_training.ColabJupyterClient(rest_client=self.rest, runtime=runtime, timeout=10.0)
+
+    def _ws_url_patch(self, port: int):
+        return mock.patch.object(
+            start_training.ColabJupyterClient,
+            "_ws_channels_url",
+            lambda _self, k, s: f"ws://127.0.0.1:{port}/api/kernels/{k}/channels?session_id={s}",
+        )
+
+    def test_execution_cancelled_error_is_colab_api_error(self) -> None:
+        self.assertTrue(issubclass(start_training.ExecutionCancelledError, start_training.ColabApiError))
+
+    def test_list_sessions_and_list_kernels(self) -> None:
+        jupyter = self._make_jupyter()
+        sessions = [
+            {
+                "id": "sess-a",
+                "name": "mahjong_cnn_training.ipynb",
+                "path": "mahjong_cnn_training.ipynb",
+                "kernel": {"id": "kern-a", "execution_state": "busy", "connections": 1},
+            },
+            {
+                "id": "sess-b",
+                "name": "_colab_rm_keepalive.ipynb",
+                "path": "_colab_rm_keepalive.ipynb",
+                "kernel": {"id": "kern-b", "execution_state": "idle", "connections": 0},
+            },
+        ]
+        kernels = [
+            {"id": "kern-a", "name": "python3", "execution_state": "busy"},
+            {"id": "kern-b", "name": "python3", "execution_state": "idle"},
+        ]
+        self.state.sessions_payload = sessions
+        self.state.kernels_payload = kernels
+        self.assertEqual(jupyter.list_sessions(), sessions)
+        self.assertEqual(jupyter.list_kernels(), kernels)
+        # Requests carry the proxy token header against the documented Jupyter endpoints
+        get_paths = [p for m, p, _ in self.state.calls if m == "GET"]
+        self.assertIn("/api/sessions", get_paths)
+        self.assertIn("/api/kernels", get_paths)
+        for m, p, hdrs in self.state.calls:
+            if p in ("/api/sessions", "/api/kernels"):
+                self.assertEqual(hdrs.get("x-colab-runtime-proxy-token"), "proxy-tok-1")
+
+        # Non-list JSON payloads normalize to []
+        self.state.sessions_payload = {"unexpected": "dict"}
+        self.state.kernels_payload = {"unexpected": "dict"}
+        self.assertEqual(jupyter.list_sessions(), [])
+        self.assertEqual(jupyter.list_kernels(), [])
+
+        # Empty bodies normalize to []
+        self.state.raw_get_overrides["/api/sessions"] = b""
+        self.state.raw_get_overrides["/api/kernels"] = b""
+        self.assertEqual(jupyter.list_sessions(), [])
+        self.assertEqual(jupyter.list_kernels(), [])
+
+    def test_interrupt_kernel_success_failure_and_empty(self) -> None:
+        jupyter = self._make_jupyter()
+        self.assertTrue(jupyter.interrupt_kernel("kern-a"))
+        self.assertEqual(self.state.interrupted_kernels, ["kern-a"])
+        post_calls = [(m, p) for m, p, _ in self.state.calls if m == "POST"]
+        self.assertIn(("POST", "/api/kernels/kern-a/interrupt"), post_calls)
+
+        # HTTP error -> False (best-effort, never raises)
+        self.state.interrupt_failures["kern-gone"] = 404
+        self.assertFalse(jupyter.interrupt_kernel("kern-gone"))
+        self.assertEqual(self.state.interrupted_kernels, ["kern-a"])
+
+        # Empty kernel id -> False without any network call
+        self.state.calls.clear()
+        self.assertFalse(jupyter.interrupt_kernel(""))
+        self.assertEqual(self.state.calls, [])
+
+        # Unreachable proxy -> False (network error swallowed)
+        dead_rt = {
+            "name": "",
+            "connectionInfo": {"url": "http://127.0.0.1:9", "token": "proxy-tok-1"},
+        }
+        dead = start_training.ColabJupyterClient(rest_client=self.rest, runtime=dead_rt, timeout=2.0)
+        self.assertFalse(dead.interrupt_kernel("kern-a"))
+
+    def test_execute_code_default_writes_stdout_backward_compatible(self) -> None:
+        jupyter = self._make_jupyter()
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with self._ws_url_patch(self.ws.port), mock.patch.object(sys, "stdout", out_buf), mock.patch.object(
+            sys, "stderr", err_buf
+        ):
+            jupyter.execute_code("kern-1", "sess-1", "print('hi')", timeout=10.0)
+        self.assertIn("Heartbeat line", out_buf.getvalue())
+        self.assertEqual(self.ws.received_code, "print('hi')")
+
+    def test_execute_code_output_callback_routes_stream_and_error(self) -> None:
+        jupyter = self._make_jupyter()
+        captured: list[tuple[str, str]] = []
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with self._ws_url_patch(self.ws.port), mock.patch.object(sys, "stdout", out_buf), mock.patch.object(
+            sys, "stderr", err_buf
+        ):
+            jupyter.execute_code(
+                "kern-1",
+                "sess-1",
+                "x = 1",
+                timeout=10.0,
+                output_callback=lambda name, text: captured.append((name, text)),
+            )
+        self.assertEqual(captured, [("stdout", "Heartbeat line\n")])
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(err_buf.getvalue(), "")
+
+        # Error tracebacks are routed to output_callback("stderr", ...) and still raise ColabApiError
+        self.ws.fail_execution = True
+        captured.clear()
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with self._ws_url_patch(self.ws.port), mock.patch.object(sys, "stdout", out_buf), mock.patch.object(
+            sys, "stderr", err_buf
+        ):
+            with self.assertRaises(start_training.ColabApiError) as ctx:
+                jupyter.execute_code(
+                    "kern-1",
+                    "sess-1",
+                    "raise RuntimeError('boom')",
+                    timeout=10.0,
+                    output_callback=lambda name, text: captured.append((name, text)),
+                )
+        self.assertNotIsInstance(ctx.exception, start_training.ExecutionCancelledError)
+        self.assertIn("boom", str(ctx.exception))
+        self.assertIn(("stdout", "Heartbeat line\n"), captured)
+        stderr_items = [text for name, text in captured if name == "stderr"]
+        self.assertTrue(any("Traceback: boom" in t for t in stderr_items), msg=str(captured))
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(err_buf.getvalue(), "")
+
+    def test_execute_code_quiet_suppresses_stdout_and_stderr(self) -> None:
+        jupyter = self._make_jupyter()
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with self._ws_url_patch(self.ws.port), mock.patch.object(sys, "stdout", out_buf), mock.patch.object(
+            sys, "stderr", err_buf
+        ):
+            jupyter.execute_code("kern-1", "sess-1", "import time", timeout=10.0, quiet=True)
+            self.ws.fail_execution = True
+            with self.assertRaises(start_training.ColabApiError):
+                jupyter.execute_code("kern-1", "sess-1", "raise SystemError", timeout=10.0, quiet=True)
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(err_buf.getvalue(), "")
+
+    def test_execute_code_cancel_event_aborts_blocking_execution_promptly(self) -> None:
+        jupyter = self._make_jupyter()
+        blocking = _BlockingKernelWsServer("proxy-tok-1")
+        try:
+            # 1) cancel_event set while the remote cell is still running
+            cancel_event = threading.Event()
+            captured: list[tuple[str, str]] = []
+
+            def _cancel_when_started() -> None:
+                if blocking.execution_started.wait(timeout=5.0):
+                    time.sleep(0.2)
+                cancel_event.set()
+
+            canceller = threading.Thread(target=_cancel_when_started, daemon=True)
+            canceller.start()
+            started = time.monotonic()
+            with self._ws_url_patch(blocking.port):
+                with self.assertRaises(start_training.ExecutionCancelledError) as ctx:
+                    jupyter.execute_code(
+                        "kern-train",
+                        "sess-train",
+                        "train()",
+                        timeout=60.0,
+                        cancel_event=cancel_event,
+                        output_callback=lambda name, text: captured.append((name, text)),
+                    )
+            elapsed = time.monotonic() - started
+            canceller.join(timeout=2.0)
+            self.assertIsInstance(ctx.exception, start_training.ColabApiError)
+            self.assertIn("cancel", str(ctx.exception).lower())
+            self.assertLess(elapsed, 5.0, msg=f"cancel took {elapsed:.2f}s")
+            self.assertIn(("stdout", "Epoch 1/5 started\n"), captured)
+            self.assertEqual(blocking.received_codes, ["train()"])
+            # The WebSocket is closed in finally -> server observes the disconnect promptly
+            self.assertTrue(blocking.client_disconnected.wait(timeout=3.0))
+
+            # 2) cancel_event already set before execution -> raises immediately
+            pre_set = threading.Event()
+            pre_set.set()
+            started2 = time.monotonic()
+            with self._ws_url_patch(blocking.port):
+                with self.assertRaises(start_training.ExecutionCancelledError):
+                    jupyter.execute_code(
+                        "kern-train",
+                        "sess-train",
+                        "train_again()",
+                        timeout=60.0,
+                        cancel_event=pre_set,
+                    )
+            self.assertLess(time.monotonic() - started2, 3.0)
+
+            # 3) Unset cancel_event behaves normally (fast loopback execution completes)
+            with self._ws_url_patch(self.ws.port), mock.patch.object(sys, "stdout", io.StringIO()):
+                jupyter.execute_code(
+                    "kern-1", "sess-1", "ok()", timeout=10.0, cancel_event=threading.Event(), quiet=True
+                )
+            self.assertEqual(self.ws.received_code, "ok()")
+        finally:
+            blocking.close()
 
 
 if __name__ == "__main__":

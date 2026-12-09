@@ -5,12 +5,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 from datetime import datetime, timedelta, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,11 +40,125 @@ from vision_training import start_training
 from vision_training.test.test_start_training import (
     _LoopbackKernelWsServer,
     _build_minimal_png_bytes,
+    _ws_send_server_frame,
 )
 
 
 def _future_iso(hours: int = 1) -> str:
     return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+
+
+_TMP_PREFIX = "crm_test_"
+
+
+def _proc_state(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    # Format: pid (comm) S ...  -- comm may contain spaces/parentheses
+    return raw.rsplit(")", 1)[-1].strip()[:1]
+
+
+def _pid_running(pid: object) -> bool:
+    """True if pid is a live (non-zombie) process; reaps our own exited children."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if sys.platform.startswith("linux"):
+        state = _proc_state(pid)
+        if state in ("Z", "X", ""):
+            return False
+    return True
+
+
+def _wait_pid_gone(pid: object, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_running(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_running(pid)
+
+
+def _find_daemon_pids(marker: str) -> list[int]:
+    """Find singleton daemon processes whose command line mentions marker (e.g. a temp dir)."""
+    pids: list[int] = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return pids
+    marker_b = marker.encode("utf-8")
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"_singleton-daemon" in cmdline and marker_b in cmdline:
+            pid = int(entry.name)
+            if pid != os.getpid() and _pid_running(pid):
+                pids.append(pid)
+    return pids
+
+
+def _read_daemon_json(state_dir: Path) -> dict:
+    path = Path(state_dir) / "daemon.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _daemon_pid(state_dir: Path) -> int | None:
+    info = _read_daemon_json(state_dir)
+    pid = info.get("pid", info.get("daemon_pid"))
+    return pid if isinstance(pid, int) else None
+
+
+def _kill_daemons_under(root: Path) -> None:
+    """Terminate (SIGTERM then SIGKILL) and reap every singleton daemon tied to root."""
+    root = Path(root)
+    pids: set[int] = set(_find_daemon_pids(str(root)))
+    if root.exists():
+        for daemon_json in list(root.rglob("daemon.json")) + ([root / "daemon.json"] if root.is_dir() else []):
+            pid = _daemon_pid(daemon_json.parent)
+            if pid and pid != os.getpid():
+                pids.add(pid)
+    for pid in pids:
+        if not _pid_running(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    for pid in pids:
+        if not _wait_pid_gone(pid, timeout=4.0):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _wait_pid_gone(pid, timeout=3.0)
+
+
+def tearDownModule() -> None:  # noqa: N802
+    """Safety net: no singleton daemon spawned by these tests may outlive the module."""
+    for pid in _find_daemon_pids(_TMP_PREFIX):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        _wait_pid_gone(pid, timeout=3.0)
 
 
 class _MockColabManagerState:
@@ -92,6 +214,26 @@ class _MockColabManagerState:
         self.deleted_sessions: list[str] = []
         self.upload_chunks: dict[str, list[tuple[int | None, bytes]]] = {}
         self.assembled_files: dict[str, bytes] = {}
+        # Seconds until connectionInfo.expireTime for created runtimes (short -> forces proactive refresh)
+        self.runtime_expire_seconds: float = 7200.0
+        self.runtime_get_counts: dict[str, int] = {}
+        # Jupyter sessions / kernels tracked by the mock proxy
+        self.lock = threading.RLock()
+        self.session_counter = 0
+        self.sessions: dict[str, dict] = {}
+        self.created_sessions: list[dict] = []
+        self.interrupted_kernels: list[str] = []
+        self.kernel_interrupt_events: dict[str, threading.Event] = {}
+        self.kernel_closed_events: dict[str, threading.Event] = {}
+        self.unreachable_sessions_probe = False
+        # WebSocket execution tracking
+        self.ws_executions: list[dict] = []
+        self.train_mode: str = "block"  # "block" (until interrupted/cancelled) or "fast"
+        self.training_started = threading.Event()
+        self.training_finished = threading.Event()
+        self.training_aborted_by: list[str] = []
+        self.heartbeat_event = threading.Event()
+        self.shutdown_event = threading.Event()
         out_buf = io.BytesIO()
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("outputs/labels.json", json.dumps({"tile_classes": ["1m"]}))
@@ -105,6 +247,92 @@ class _MockColabManagerState:
             name = str(rt.get("name") or "")
             if name:
                 self.runtimes_by_name[name] = rt
+
+    # ----- Jupyter session helpers -----
+    def add_session(self, name: str, *, execution_state: str = "idle") -> dict:
+        with self.lock:
+            self.session_counter += 1
+            sid = f"sess-{self.session_counter}"
+            kid = f"kern-{self.session_counter}"
+            sess = {
+                "id": sid,
+                "name": name,
+                "path": name,
+                "type": "notebook",
+                "kernel": {
+                    "id": kid,
+                    "name": "python3",
+                    "execution_state": execution_state,
+                    "last_activity": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "connections": 0,
+                },
+            }
+            self.sessions[sid] = sess
+            self.created_sessions.append(dict(sess))
+            self.kernel_interrupt_events[kid] = threading.Event()
+            self.kernel_closed_events[kid] = threading.Event()
+            return sess
+
+    def session_for_kernel(self, kernel_id: str) -> dict | None:
+        with self.lock:
+            for sess in self.sessions.values():
+                if sess["kernel"]["id"] == kernel_id:
+                    return sess
+            for sess in self.created_sessions:
+                if sess["kernel"]["id"] == kernel_id:
+                    return sess
+        return None
+
+    def set_kernel_state(self, kernel_id: str, execution_state: str) -> None:
+        with self.lock:
+            for sess in self.sessions.values():
+                if sess["kernel"]["id"] == kernel_id:
+                    sess["kernel"]["execution_state"] = execution_state
+                    sess["kernel"]["last_activity"] = (
+                        datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    )
+
+    def session_names(self) -> list[str]:
+        with self.lock:
+            return [s["name"] for s in self.sessions.values()]
+
+    def executions_for(self, session_name: str) -> list[dict]:
+        with self.lock:
+            return [e for e in self.ws_executions if e["session_name"] == session_name]
+
+    def call_paths(self, method: str) -> list[str]:
+        return [c[1] for c in list(self.calls) if c[0] == method]
+
+
+_KEEPALIVE_TRAIN_SESSION = "_colab_rm_keepalive_train.ipynb"
+_KEEPALIVE_HEARTBEAT_SESSION = "_colab_rm_keepalive.ipynb"
+
+
+def _ws_frame_reader(rfile, out_q: "queue.Queue[tuple[int, bytes] | None]") -> None:
+    """Read client WebSocket frames from a buffered file object, pushing (opcode, payload)."""
+    try:
+        while True:
+            hdr = rfile.read(2)
+            if not hdr or len(hdr) < 2:
+                break
+            b1, b2 = hdr[0], hdr[1]
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", rfile.read(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", rfile.read(8))[0]
+            mask_key = rfile.read(4) if masked else None
+            payload = rfile.read(length) if length else b""
+            if mask_key:
+                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+            out_q.put((opcode, payload))
+            if opcode == 0x8:
+                break
+    except Exception:
+        pass
+    out_q.put(None)
 
 
 def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServer:
@@ -159,8 +387,16 @@ def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServe
 
             if parsed.path.startswith("/v1beta/runtimes/"):
                 rt_name = parsed.path[len("/v1beta/") :]
+                state.runtime_get_counts[rt_name] = state.runtime_get_counts.get(rt_name, 0) + 1
                 if rt_name in state.runtimes_by_name:
-                    self._send_json(200, state.runtimes_by_name[rt_name])
+                    rt_obj = state.runtimes_by_name[rt_name]
+                    conn = rt_obj.get("connectionInfo")
+                    if isinstance(conn, dict) and conn.get("token") == state.proxy_token:
+                        # Each refresh hands out a renewed expiry like the real API.
+                        conn["expireTime"] = (
+                            datetime.now(timezone.utc) + timedelta(seconds=state.runtime_expire_seconds)
+                        ).isoformat().replace("+00:00", "Z")
+                    self._send_json(200, rt_obj)
                     return
                 self._send_json(404, {"error": {"code": 404, "message": f"Runtime {rt_name} not found"}})
                 return
@@ -182,7 +418,9 @@ def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServe
                         "connectionInfo": {
                             "url": f"http://127.0.0.1:{self.server.server_port}",
                             "token": state.proxy_token,
-                            "expireTime": _future_iso(2),
+                            "expireTime": (
+                                datetime.now(timezone.utc) + timedelta(seconds=state.runtime_expire_seconds)
+                            ).isoformat().replace("+00:00", "Z"),
                         },
                     }
                     if state.created_runtime_bodies:
@@ -204,6 +442,26 @@ def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServe
                     self._send_json(200, {"name": op_name, "done": False})
                 else:
                     self._send_json(200, {"name": op_name, "done": True, "response": {}})
+                return
+
+            m_channels = re.match(r"^/api/kernels/([^/]+)/channels$", parsed.path)
+            if m_channels and hdrs.get("upgrade", "").lower() == "websocket":
+                if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                    self._send_json(401, {"error": {"message": "proxy token unauthorized"}})
+                    return
+                self._serve_kernel_websocket(m_channels.group(1), hdrs)
+                return
+
+            if parsed.path in ("/api/sessions", "/api/kernels"):
+                if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                    self._send_json(401, {"error": {"message": "proxy token unauthorized"}})
+                    return
+                with state.lock:
+                    sessions = [json.loads(json.dumps(s)) for s in state.sessions.values()]
+                if parsed.path == "/api/sessions":
+                    self._send_json(200, sessions)  # type: ignore[arg-type]
+                else:
+                    self._send_json(200, [s["kernel"] for s in sessions])  # type: ignore[arg-type]
                 return
 
             if parsed.path in ("/api/contents",) or parsed.path.startswith(("/files/", "/api/contents/")):
@@ -275,14 +533,26 @@ def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServe
                 if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
                     self._send_json(401, {"error": {"message": "unauthorized"}})
                     return
-                self._send_json(
-                    200,
-                    {
-                        "id": "sess-1",
-                        "kernel": {"id": "kern-1"},
-                        "req": json.loads(body.decode("utf-8")) if body else {},
-                    },
-                )
+                req = json.loads(body.decode("utf-8")) if body else {}
+                sess = state.add_session(str(req.get("name") or req.get("path") or "untitled.ipynb"))
+                resp = json.loads(json.dumps(sess))
+                resp["req"] = req
+                self._send_json(200, resp)
+                return
+
+            if parsed.path.startswith("/api/kernels/") and parsed.path.endswith("/interrupt"):
+                if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
+                    self._send_json(401, {"error": {"message": "unauthorized"}})
+                    return
+                kernel_id = parsed.path[len("/api/kernels/") : -len("/interrupt")]
+                with state.lock:
+                    state.interrupted_kernels.append(kernel_id)
+                    ev = state.kernel_interrupt_events.get(kernel_id)
+                if ev is not None:
+                    ev.set()
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
 
             self._send_json(404, {"error": {"message": f"Unhandled POST {parsed.path}"}})
@@ -336,11 +606,146 @@ def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServe
                 return
 
             if parsed.path.startswith("/api/sessions/"):
-                state.deleted_sessions.append(parsed.path[len("/api/sessions/") :])
-                self._send_json(204, {})
+                sid = parsed.path[len("/api/sessions/") :]
+                with state.lock:
+                    state.deleted_sessions.append(sid)
+                    sess = state.sessions.pop(sid, None)
+                if sess is not None:
+                    ev = state.kernel_closed_events.get(sess["kernel"]["id"])
+                    if ev is not None:
+                        ev.set()
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
 
             self._send_json(404, {"error": {"message": f"Unhandled DELETE {parsed.path}"}})
+
+        # ----- WebSocket kernel channel emulation -----
+        def _ws_send_json(self, msg: dict) -> None:
+            _ws_send_server_frame(self.connection, 0x1, json.dumps(msg).encode("utf-8"))
+
+        def _iopub(self, parent_id: str, msg_type: str, content: dict) -> dict:
+            return {
+                "header": {"msg_id": f"srv-{time.monotonic_ns()}", "msg_type": msg_type},
+                "msg_type": msg_type,
+                "parent_header": {"msg_id": parent_id},
+                "content": content,
+            }
+
+        def _serve_kernel_websocket(self, kernel_id: str, hdrs: dict[str, str]) -> None:
+            self.close_connection = True
+            ws_key = hdrs.get("sec-websocket-key", "")
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + start_training._WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            self.wfile.write(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
+            self.wfile.flush()
+            frames: "queue.Queue[tuple[int, bytes] | None]" = queue.Queue()
+            threading.Thread(target=_ws_frame_reader, args=(self.rfile, frames), daemon=True).start()
+            try:
+                while not state.shutdown_event.is_set():
+                    try:
+                        item = frames.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        return
+                    opcode, payload = item
+                    if opcode == 0x8:
+                        return
+                    if opcode == 0x9:
+                        _ws_send_server_frame(self.connection, 0xA, payload)
+                        continue
+                    if opcode != 0x1:
+                        continue
+                    try:
+                        req = json.loads(payload.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if not self._handle_execute_request(kernel_id, req, frames):
+                        return
+            except OSError:
+                return
+            finally:
+                state.set_kernel_state(kernel_id, "idle")
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def _handle_execute_request(self, kernel_id: str, req: dict, frames) -> bool:
+            msg_id = str((req.get("header") or {}).get("msg_id") or "")
+            code = str((req.get("content") or {}).get("code") or "")
+            sess = state.session_for_kernel(kernel_id)
+            session_name = sess["name"] if sess else ""
+            is_training = session_name == _KEEPALIVE_TRAIN_SESSION
+            with state.lock:
+                state.ws_executions.append(
+                    {"kernel_id": kernel_id, "session_name": session_name, "code": code, "time": time.time()}
+                )
+            state.set_kernel_state(kernel_id, "busy")
+            self._ws_send_json(self._iopub(msg_id, "status", {"execution_state": "busy"}))
+            if not is_training:
+                if session_name == _KEEPALIVE_HEARTBEAT_SESSION:
+                    state.heartbeat_event.set()
+                self._ws_send_json(self._iopub(msg_id, "execute_reply", {"status": "ok"}))
+                self._ws_send_json(self._iopub(msg_id, "status", {"execution_state": "idle"}))
+                state.set_kernel_state(kernel_id, "idle")
+                return True
+
+            self._ws_send_json(
+                self._iopub(msg_id, "stream", {"name": "stdout", "text": "[detector] Epoch 1/5 started\n"})
+            )
+            state.training_started.set()
+            if state.train_mode == "fast":
+                self._ws_send_json(
+                    self._iopub(msg_id, "stream", {"name": "stdout", "text": "[detector] Epoch 5/5 done\n"})
+                )
+                self._ws_send_json(self._iopub(msg_id, "execute_reply", {"status": "ok"}))
+                self._ws_send_json(self._iopub(msg_id, "status", {"execution_state": "idle"}))
+                state.set_kernel_state(kernel_id, "idle")
+                state.training_finished.set()
+                return True
+
+            interrupt_ev = state.kernel_interrupt_events.setdefault(kernel_id, threading.Event())
+            closed_ev = state.kernel_closed_events.setdefault(kernel_id, threading.Event())
+            while not state.shutdown_event.is_set():
+                if interrupt_ev.is_set():
+                    state.training_aborted_by.append("interrupt")
+                    self._ws_send_json(
+                        self._iopub(
+                            msg_id,
+                            "error",
+                            {"ename": "KeyboardInterrupt", "evalue": "", "traceback": ["KeyboardInterrupt"]},
+                        )
+                    )
+                    self._ws_send_json(
+                        self._iopub(msg_id, "execute_reply", {"status": "error", "ename": "KeyboardInterrupt"})
+                    )
+                    self._ws_send_json(self._iopub(msg_id, "status", {"execution_state": "idle"}))
+                    state.set_kernel_state(kernel_id, "idle")
+                    return True
+                if closed_ev.is_set():
+                    state.training_aborted_by.append("session_deleted")
+                    return False
+                try:
+                    item = frames.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None or item[0] == 0x8:
+                    state.training_aborted_by.append("client_closed")
+                    return False
+                if item[0] == 0x9:
+                    _ws_send_server_frame(self.connection, 0xA, item[1])
+            return False
 
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
@@ -535,17 +940,26 @@ class TestNormalizeAndHelpers(unittest.TestCase):
                 crm.resolve_runtime_targets(["runtimes/"])
 
 
-class TestColabRuntimeManagerCLI(unittest.TestCase):
+class _CrmMockServerMixin:
+    """setUp/tearDown + helpers shared by CLI and singleton-daemon tests (no test methods)."""
+
+    extra_env: dict[str, str] = {}
+
     def setUp(self) -> None:
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
-                "NO_PROXY": "127.0.0.1,localhost",
-                "no_proxy": "127.0.0.1,localhost",
-            },
-            clear=False,
-        )
+        env = {
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }
+        env.update(self.extra_env)
+        self._env_patch = mock.patch.dict(os.environ, env, clear=False)
         self._env_patch.start()
+        # Never touch the developer's real default state dir (or a real daemon living there).
+        default_tmp = Path(tempfile.mkdtemp(prefix=_TMP_PREFIX)).resolve()
+        self.addCleanup(shutil.rmtree, default_tmp, True)
+        self.addCleanup(_kill_daemons_under, default_tmp)
+        self._default_state_patch = mock.patch.object(crm, "DEFAULT_STATE_DIR", default_tmp / "default_state")
+        self._default_state_patch.start()
+        self.addCleanup(self._default_state_patch.stop)
         self.state = _MockColabManagerState()
         self.srv = _make_mock_colab_server(self.state)
         self.srv_thread = threading.Thread(
@@ -557,6 +971,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         self.base_url = f"http://127.0.0.1:{self.srv.server_port}"
 
     def tearDown(self) -> None:
+        self.state.shutdown_event.set()
         self.srv.shutdown()
         self.srv.server_close()
         self._env_patch.stop()
@@ -568,6 +983,82 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rc = crm.main(argv)
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
+    @contextlib.contextmanager
+    def _daemon_tmpdir(self):
+        """Temp dir whose singleton daemons are killed BEFORE the directory is removed."""
+        tmp = Path(tempfile.mkdtemp(prefix=_TMP_PREFIX)).resolve()
+        try:
+            yield str(tmp)
+        finally:
+            _kill_daemons_under(tmp)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _new_state_dir(self) -> Path:
+        tmp = Path(tempfile.mkdtemp(prefix=_TMP_PREFIX)).resolve()
+        # LIFO cleanup: daemons are terminated first, then the directory is removed.
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(_kill_daemons_under, tmp)
+        return tmp / "rm_state"
+
+    def _cleanup_state_daemons(self, state_dir: Path) -> None:
+        """Terminate & reap the singleton daemon (and any legacy job PIDs) for state_dir."""
+        _kill_daemons_under(Path(state_dir))
+
+    def _auth(self, token: str = "tok-ok") -> list[str]:
+        return ["--access-token", token, "--api-base-url", self.base_url]
+
+    def _wait_job_terminal(self, state_dir: Path, job_id: str, timeout: float = 15.0) -> dict:
+        deadline = time.monotonic() + timeout
+        rec: dict = {}
+        while time.monotonic() < deadline:
+            rc_st, out_st, err_st = self._run_cli(["status", job_id, "--state-dir", str(state_dir), "--json"])
+            self.assertEqual(rc_st, 0, msg=err_st)
+            rec = json.loads(out_st)
+            if rec["effective_status"] in ("succeeded", "failed", "stopped", "exited"):
+                return rec
+            time.sleep(0.05)
+        self.fail(f"Job {job_id} did not reach a terminal status: {rec}")
+
+    def _acquire_bg(self, state_dir: Path, accelerator: str = "V5E1", *, token: str = "tok-ok", extra=()) -> dict:
+        rc, out, err = self._run_cli(
+            [
+                "acquire",
+                "--accelerator",
+                accelerator,
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *extra,
+                *self._auth(token),
+            ]
+        )
+        self.assertEqual(rc, 0, msg=err)
+        launch = json.loads(out)
+        self.assertIsInstance(launch.get("job_id"), str)
+        return launch
+
+    def _list_json(self, state_dir: Path, *extra: str) -> list[dict]:
+        rc, out, err = self._run_cli(["list", "--json", "--state-dir", str(state_dir), *extra, *self._auth()])
+        self.assertEqual(rc, 0, msg=err)
+        return json.loads(out)
+
+    def _assert_no_secrets(self, state_dir: Path | None, secrets: tuple[str, ...], *texts: str) -> None:
+        for text in texts:
+            for secret in secrets:
+                self.assertNotIn(secret, text)
+        if state_dir is not None and Path(state_dir).exists():
+            for path in Path(state_dir).rglob("*"):
+                if not path.is_file() or path.suffix == ".zip":
+                    continue
+                try:
+                    raw = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for secret in secrets:
+                    self.assertNotIn(secret, raw, msg=f"secret leaked into {path}")
+
+
+class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
     def test_shared_auth_options_before_and_after_subcommand_and_token_file(self) -> None:
         # 1) Options AFTER subcommand
         rc, out, err = self._run_cli(
@@ -1561,7 +2052,11 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
                             msg=f"{label}: training must not call delete_runtime",
                         )
                         self.assertEqual(self.state.deleted_runtimes, [])
-                        self.assertEqual(self.state.deleted_sessions, ["sess-1"])
+                        train_sessions = [
+                            s["id"] for s in self.state.created_sessions if s["name"] == "mahjong_cnn_training.ipynb"
+                        ]
+                        self.assertEqual(len(self.state.deleted_sessions), 1)
+                        self.assertEqual(self.state.deleted_sessions, train_sessions[-1:])
                         self.assertIn(expected_keep_line, stdout_text)
                         for text in (stdout_text, stderr_text):
                             self.assertNotIn(oauth_token, text)
@@ -1603,15 +2098,6 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         finally:
             ws.close()
 
-    def _cleanup_state_daemons(self, state_dir: Path) -> None:
-        """Ensure any background acquire daemon spawned in state_dir is terminated and reaped."""
-        if not state_dir.exists():
-            return
-        for rec in crm._list_job_records(state_dir, running_only=True):
-            pid = rec.get("pid")
-            if isinstance(pid, int) and pid > 0:
-                crm._terminate_pid(pid, stop_timeout=1.0)
-
     def test_acquire_daemon_default_writes_log_out_file_and_never_leaks_token(self) -> None:
         secret_token = "tok-daemon-secret-never-leak"
         self.state.sync_lifecycle_to_list = True
@@ -1619,7 +2105,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             (429, {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}}),
         ]
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with self._daemon_tmpdir() as tmpdir:
             tmp = Path(tmpdir)
             state_dir = tmp / "rm_state"
             log_file = tmp / "custom_logs" / "v5e1_acquire.log"
@@ -1729,7 +2215,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}},
         )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with self._daemon_tmpdir() as tmpdir:
             tmp = Path(tmpdir)
             state_dir = tmp / "rm_state"
             self.addCleanup(self._cleanup_state_daemons, state_dir)
@@ -1779,6 +2265,12 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertEqual(running_jobs[0]["total_attempts"], 51)
             self.assertEqual(running_jobs[0]["status_display"], f"running ({job1_attempt}/51)")
             self.assertTrue(crm._is_pid_alive(job1_pid))
+            daemon_pid = _daemon_pid(state_dir)
+            self.assertIsInstance(daemon_pid, int)
+            self.assertTrue(crm._is_pid_alive(daemon_pid))
+            self.assertEqual(running_jobs[0].get("daemon_pid"), daemon_pid)
+            self.assertTrue(running_jobs[0].get("daemon_alive"))
+            self.assertTrue(running_jobs[0]["alive"])
 
             rc_tbl_run, out_tbl_run, err_tbl_run = self._run_cli(
                 ["status", "--state-dir", str(state_dir)]
@@ -1801,7 +2293,9 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertEqual(len(stop_payload1["stopped"]), 1)
             self.assertEqual(stop_payload1["stopped"][0]["job_id"], job1_id)
             self.assertEqual(stop_payload1["failed"], [])
-            self.assertFalse(crm._is_pid_alive(job1_pid))
+            # `stop` cancels only the in-flight acquire job: the singleton daemon stays alive
+            self.assertTrue(crm._is_pid_alive(daemon_pid))
+            self.assertEqual(_daemon_pid(state_dir), daemon_pid)
             self.assertEqual(self.state.deleted_runtimes, [])
 
             rc_st1, out_st1, _ = self._run_cli(
@@ -1810,6 +2304,8 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertEqual(rc_st1, 0)
             st1_rec = json.loads(out_st1)
             self.assertEqual(st1_rec["effective_status"], "stopped")
+            self.assertFalse(st1_rec["alive"])
+            self.assertTrue(st1_rec.get("daemon_alive"))
             stopped_attempt = st1_rec["current_attempt"]
             self.assertGreaterEqual(stopped_attempt, 1)
             self.assertEqual(st1_rec["total_attempts"], 51)
@@ -1903,13 +2399,37 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertEqual(rc_none, 0)
             self.assertIn("No running acquire daemon jobs found", out_none)
 
+            # All acquire jobs were stopped, yet the SAME singleton daemon is still alive
+            for jid in (job_a, job_b):
+                rc_j, out_j, _ = self._run_cli(["status", jid, "--state-dir", str(state_dir), "--json"])
+                self.assertEqual(rc_j, 0)
+                rec_j = json.loads(out_j)
+                self.assertEqual(rec_j["effective_status"], "stopped")
+                self.assertFalse(rec_j["alive"])
+            self.assertTrue(crm._is_pid_alive(daemon_pid))
+            self.assertEqual(_daemon_pid(state_dir), daemon_pid)
+            self.assertEqual(self.state.deleted_runtimes, [])
+
+            # 4) `exit` shuts the singleton daemon down cleanly
+            rc_exit, out_exit, err_exit = self._run_cli(
+                ["exit", "--state-dir", str(state_dir), "--json", *self._auth()]
+            )
+            self.assertEqual(rc_exit, 0, msg=err_exit)
+            exit_payload = json.loads(out_exit)
+            self.assertTrue(exit_payload["daemon_exited"])
+            self.assertEqual(exit_payload["daemon_pid"], daemon_pid)
+            self.assertTrue(_wait_pid_gone(daemon_pid, timeout=10.0))
+            self.assertFalse((state_dir / "daemon.json").exists())
+            self.assertFalse((state_dir / "daemon.lock").exists())
+            self.assertEqual(self.state.deleted_runtimes, [])
+
     def test_acquire_daemon_failure_records_error_in_log_and_state(self) -> None:
         self.state.sticky_create_runtime_response = (
             403,
             {"error": {"code": 403, "message": "Permission denied for resource"}},
         )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with self._daemon_tmpdir() as tmpdir:
             state_dir = Path(tmpdir) / "rm_state"
             self.addCleanup(self._cleanup_state_daemons, state_dir)
 
@@ -1962,7 +2482,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertIn("failed (1/6)", out_tbl_fail)
 
     def test_acquire_stop_and_daemon_flag_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with self._daemon_tmpdir() as tmpdir:
             state_dir = Path(tmpdir) / "rm_state"
             bad_cases = (
                 ["acquire", "--stop", "--foreground", "--state-dir", str(state_dir)],
@@ -2051,8 +2571,20 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         self.assertEqual(len(subparsers_actions), 1)
         self.assertEqual(
             set(subparsers_actions[0].choices.keys()),
-            {"acquire", "stop", "status", "list", "get", "release", "specs"},
+            {
+                "acquire",
+                "stop",
+                "status",
+                "list",
+                "get",
+                "release",
+                "specs",
+                "long-keepalive",
+                "cancel-long-keepalive",
+                "exit",
+            },
         )
+        self.assertEqual(len(subparsers_actions[0].choices), 10)
         removed_aliases = (
             "create",
             "stop-acquire",
@@ -2063,6 +2595,9 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             "inspect",
             "delete",
             "list-specs",
+            "keepalive",
+            "shutdown",
+            "quit",
         )
         for alias in removed_aliases:
             with mock.patch.object(sys, "stderr", io.StringIO()):
@@ -2075,7 +2610,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         self.assertEqual(parsed.wait_interval, 3.0)
         self.assertEqual(parsed.wait_retries, 99)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with self._daemon_tmpdir() as tmpdir:
             state_dir = Path(tmpdir) / "rm_state"
             self.addCleanup(self._cleanup_state_daemons, state_dir)
 
@@ -2117,6 +2652,796 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertEqual(rec["current_attempt"], 1)
             self.assertEqual(rec["total_attempts"], 100)
             self.assertEqual(rec["status_display"], "succeeded (1/100)")
+
+
+_TORCH_IMPORT_RE = re.compile(r"\b(import|from)\s+(torch|torch_xla|torch_tpu)\b")
+
+
+class TestKeepAliveAssets(unittest.TestCase):
+    """Offline checks for the independent keep-alive dataset, config and training package."""
+
+    def test_keepalive_constants(self) -> None:
+        self.assertEqual(crm.DAEMON_STATE_FILENAME, "daemon.json")
+        self.assertEqual(crm.DAEMON_LOCK_FILENAME, "daemon.lock")
+        self.assertEqual(crm.DEFAULT_KEEPALIVE_INTERVAL, 300.0)
+        self.assertEqual(crm.DEFAULT_LONG_KEEPALIVE_INTERVAL, 1800.0)
+        self.assertEqual(crm.KEEPALIVE_HEARTBEAT_SESSION_NAME, _KEEPALIVE_HEARTBEAT_SESSION)
+        self.assertEqual(crm.KEEPALIVE_TRAIN_SESSION_NAME, _KEEPALIVE_TRAIN_SESSION)
+        self.assertEqual(
+            Path(crm.DEFAULT_KEEPALIVE_DATA_DIR).resolve(), (VISION_DIR / "keepalive_data_set").resolve()
+        )
+        self.assertEqual(
+            Path(crm.DEFAULT_KEEPALIVE_CONFIG).resolve(),
+            (VISION_DIR / "configs" / "keepalive_detector_5epochs.json").resolve(),
+        )
+
+    def test_keepalive_dataset_covers_all_classes_with_split(self) -> None:
+        from vision_training.cnn.constants import CLASSIFIER_CLASSES
+        from vision_training.cnn.dataset import scan_tile_dataset, stratified_group_split
+
+        data_dir = VISION_DIR / "keepalive_data_set"
+        self.assertTrue(data_dir.is_dir())
+        samples = scan_tile_dataset(data_dir)
+        labels = {s.label for s in samples}
+        self.assertEqual(labels, set(CLASSIFIER_CLASSES))
+        self.assertEqual(len(CLASSIFIER_CLASSES), 38)
+        groups: dict[str, set[str]] = {}
+        for s in samples:
+            groups.setdefault(s.label, set()).add(s.base_group)
+        for label in CLASSIFIER_CLASSES:
+            self.assertGreaterEqual(len(groups.get(label, set())), 2, msg=f"class {label} needs >=2 base groups")
+        train, val = stratified_group_split(samples, val_ratio=0.15, seed=42)
+        self.assertGreater(len(train), 0)
+        self.assertGreater(len(val), 0)
+        self.assertEqual({s.label for s in train}, set(CLASSIFIER_CLASSES))
+        self.assertEqual({s.label for s in val}, set(CLASSIFIER_CLASSES))
+        # Git-tracked & small: never ignored, well under 1 MB
+        total = sum(p.stat().st_size for p in data_dir.rglob("*.png"))
+        self.assertLess(total, 1_000_000)
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", str(data_dir / "1m" / "keepalive_01.png")],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0, msg="keepalive_data_set must not be git-ignored")
+
+    def test_keepalive_config_validates(self) -> None:
+        cfg_path = VISION_DIR / "configs" / "keepalive_detector_5epochs.json"
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["epochs_detector"], 5)
+        self.assertEqual(raw["boards_per_epoch"], 400)
+        self.assertEqual(raw["val_boards"], 60)
+        self.assertIs(raw["export_onnx"], False)
+        validated = start_training.validate_training_config(cfg_path, stage="detector")
+        self.assertEqual(validated["epochs_detector"], 5)
+        self.assertEqual(validated["boards_per_epoch"], 400)
+        self.assertEqual(validated["val_boards"], 60)
+        self.assertIs(validated["export_onnx"], False)
+        start_training.validate_training_config(cfg_path, stage="all")
+
+    @staticmethod
+    def _snapshot(path: Path) -> list[tuple[str, int, int]] | None:
+        if not path.exists():
+            return None
+        return sorted(
+            (str(p.relative_to(path)), p.stat().st_size, p.stat().st_mtime_ns) for p in path.rglob("*")
+        )
+
+    def test_build_keepalive_training_package_contents(self) -> None:
+        build_before = self._snapshot(VISION_DIR / "build")
+        outputs_before = self._snapshot(VISION_DIR / "outputs")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            staging = Path(tmpdir) / "keepalive_pkg"
+            pkg_path, stats = crm.build_keepalive_training_package(REPO_ROOT, staging)
+            pkg_path = Path(pkg_path)
+            self.assertEqual(pkg_path.name, "keepalive_training_package.zip")
+            self.assertEqual(pkg_path.parent.resolve(), staging.resolve())
+            self.assertTrue(zipfile.is_zipfile(pkg_path))
+            self.assertIsInstance(stats, dict)
+            for value in stats.values():
+                self.assertIsInstance(value, int)
+            with zipfile.ZipFile(pkg_path) as zf:
+                names = set(zf.namelist())
+                nb_name = next(n for n in names if n.endswith("colab_train_cnn.ipynb"))
+                notebook = json.loads(zf.read(nb_name).decode("utf-8"))
+            # Training code
+            self.assertIn("vision_training/train_cnn.py", names)
+            self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
+            # Validated config
+            self.assertIn("vision_training/configs/keepalive_detector_5epochs.json", names)
+            # Independent dataset for ALL 38 classes, never the Drive/full data_set
+            from vision_training.cnn.constants import CLASSIFIER_CLASSES
+
+            ds_entries = [n for n in names if n.startswith("vision_training/keepalive_data_set/") and n.endswith(".png")]
+            self.assertEqual(
+                {n.split("/")[2] for n in ds_entries},
+                set(CLASSIFIER_CLASSES),
+            )
+            self.assertGreaterEqual(len(ds_entries), 76)
+            self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
+            self.assertFalse(any("rclone" in n.lower() for n in names))
+            self.assertFalse(any(n.endswith("data_set.zip") for n in names))
+            # Patched notebook: detector stage, no Drive mount
+            code_blob = "\n".join(
+                "".join(c.get("source", [])) for c in notebook.get("cells", []) if c.get("cell_type") == "code"
+            )
+            self.assertIn('STAGE = "detector"', code_blob)
+            self.assertIn('DRIVE_MOUNT_METHOD = "none"', code_blob)
+            self.assertIn("keepalive_detector_5epochs.json", code_blob)
+        self.assertEqual(self._snapshot(VISION_DIR / "build"), build_before)
+        self.assertEqual(self._snapshot(VISION_DIR / "outputs"), outputs_before)
+
+    def test_build_keepalive_training_script_gpu_and_tpu(self) -> None:
+        import ast
+
+        cfg = "vision_training/configs/keepalive_detector_5epochs.json"
+        gpu_script = crm.build_keepalive_training_script(cfg, runtime_variant="GPU")
+        ast.parse(gpu_script)
+        for needle in (
+            "RUNTIME_VARIANT = 'GPU'",
+            "keepalive_training_package.zip",
+            "keepalive_work",
+            "train_cnn.py",
+            "--stage",
+            "detector",
+            "vision_training/keepalive_data_set",
+            cfg,
+            "start_new_session",
+            "PR_SET_PDEATHSIG",
+            "killpg",
+        ):
+            self.assertIn(needle, gpu_script)
+        self.assertNotIn("mahjong_cnn_outputs.zip", gpu_script)
+        self.assertNotIn("mahjong_cnn_work", gpu_script)
+        self.assertNotIn("drive.mount", gpu_script)
+        self.assertNotIn("rclone", gpu_script.lower())
+
+        tpu_script = crm.build_keepalive_training_script(cfg, runtime_variant="TPU")
+        ast.parse(tpu_script)
+        self.assertIn("RUNTIME_VARIANT = 'TPU'", tpu_script)
+        self.assertIn("--device", tpu_script)
+        self.assertIn('"tpu"', tpu_script)
+        self.assertNotIn("mahjong_cnn_outputs.zip", tpu_script)
+
+
+class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
+    """End-to-end tests against a REAL detached singleton daemon process and a loopback Colab mock."""
+
+    extra_env = {"_COLAB_RM_KEEPALIVE_INTERVAL": "0.3"}
+
+    def _wait_for(self, predicate, timeout: float, msg: str = "") -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail(msg or "condition not met in time")
+
+    def _register_runtime(self, rt_id: str, *, url: str | None = None) -> str:
+        name = f"runtimes/{rt_id}"
+        rt = {
+            "name": name,
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+            "state": "RUNNING",
+            "connectionInfo": {
+                "url": url or self.base_url,
+                "token": self.state.proxy_token,
+                "expireTime": _future_iso(2),
+            },
+        }
+        self.state.set_runtimes([*self.state.runtimes, rt])
+        return name
+
+    def _train_session(self) -> dict | None:
+        for sess in reversed(self.state.created_sessions):
+            if sess["name"] == _KEEPALIVE_TRAIN_SESSION:
+                return sess
+        return None
+
+    # ------------------------------------------------------------------ singleton daemon
+    def test_singleton_daemon_persists_after_acquire_and_is_shared_sequentially(self) -> None:
+        secret = "tok-singleton-secret-oauth"
+        self.state.proxy_token = "secret-proxy-token-singleton"
+        self.state.sync_lifecycle_to_list = True
+        state_dir = self._new_state_dir()
+
+        launch1 = self._acquire_bg(state_dir, "V5E1", token=secret)
+        rec1 = self._wait_job_terminal(state_dir, launch1["job_id"])
+        self.assertEqual(rec1["effective_status"], "succeeded", msg=str(rec1))
+        self.assertFalse(rec1["alive"])
+        daemon_pid = _daemon_pid(state_dir)
+        self.assertIsInstance(daemon_pid, int)
+        self.assertEqual(launch1["pid"], daemon_pid)
+        # The daemon does NOT exit after the acquire job succeeds
+        time.sleep(0.5)
+        self.assertTrue(_pid_running(daemon_pid))
+        self.assertTrue(crm._is_pid_alive(daemon_pid))
+        self.assertEqual(rec1.get("daemon_pid"), daemon_pid)
+        self.assertTrue(rec1.get("daemon_alive"))
+
+        # Second sequential acquire reuses the exact same daemon PID
+        launch2 = self._acquire_bg(state_dir, "T4", token=secret)
+        self.assertEqual(launch2["pid"], daemon_pid)
+        rec2 = self._wait_job_terminal(state_dir, launch2["job_id"])
+        self.assertEqual(rec2["effective_status"], "succeeded", msg=str(rec2))
+        self.assertEqual(rec2["runtime"]["name"], "runtimes/rt-created-2")
+        self.assertEqual(_daemon_pid(state_dir), daemon_pid)
+        self.assertTrue(_pid_running(daemon_pid))
+        self.assertEqual(_find_daemon_pids(str(state_dir)), [daemon_pid])
+
+        # Human status shows the daemon summary header
+        rc_h, out_h, err_h = self._run_cli(["status", "--state-dir", str(state_dir)])
+        self.assertEqual(rc_h, 0, msg=err_h)
+        self.assertIn(str(daemon_pid), out_h)
+
+        # daemon.json is 0600 and never contains secrets
+        if os.name == "posix":
+            mode = (state_dir / "daemon.json").stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+        self.assertEqual(self.state.deleted_runtimes, [])
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out_h, err_h)
+
+    def test_concurrent_acquires_spawn_exactly_one_daemon(self) -> None:
+        state_dir = self._new_state_dir()
+        script = VISION_DIR / "colab_runtime_manager.py"
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(script),
+                    "acquire",
+                    "--accelerator",
+                    acc,
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                    *self._auth("tok-concurrent"),
+                ],
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for acc in ("V5E1", "T4", "L4", "V6E1")
+        ]
+        launches = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, msg=err)
+            launches.append(json.loads(out))
+        daemon_pid = _daemon_pid(state_dir)
+        self.assertIsInstance(daemon_pid, int)
+        self.assertEqual({lc["pid"] for lc in launches}, {daemon_pid})
+        self.assertEqual(len({lc["job_id"] for lc in launches}), 4)
+        for lc in launches:
+            rec = self._wait_job_terminal(state_dir, lc["job_id"])
+            self.assertEqual(rec["effective_status"], "succeeded", msg=str(rec))
+        self.assertEqual(_find_daemon_pids(str(state_dir)), [daemon_pid])
+        self.assertTrue(_pid_running(daemon_pid))
+        created = sorted(n for n in self.state.runtimes_by_name if n.startswith("runtimes/rt-created-"))
+        self.assertEqual(len(created), 4)
+
+    # ------------------------------------------------------------------ normal keep-alive
+    def test_normal_keepalive_refreshes_token_heartbeats_pure_python_and_untracks_404(self) -> None:
+        secret = "tok-keepalive-secret-oauth"
+        self.state.runtime_expire_seconds = 60.0  # within the 5-minute refresh margin
+        state_dir = self._new_state_dir()
+
+        launch = self._acquire_bg(state_dir, "T4", token=secret)
+        rec = self._wait_job_terminal(state_dir, launch["job_id"])
+        self.assertEqual(rec["effective_status"], "succeeded", msg=str(rec))
+        rt_name = rec["runtime"]["name"]
+        daemon_pid = _daemon_pid(state_dir)
+
+        # Heartbeats execute on the dedicated keep-alive session, repeatedly
+        self._wait_for(
+            lambda: len(self.state.executions_for(_KEEPALIVE_HEARTBEAT_SESSION)) >= 2,
+            timeout=20.0,
+            msg="expected >= 2 keep-alive heartbeats",
+        )
+        self.assertIn(_KEEPALIVE_HEARTBEAT_SESSION, [s["name"] for s in self.state.created_sessions])
+        for execution in self.state.executions_for(_KEEPALIVE_HEARTBEAT_SESSION):
+            code = execution["code"]
+            compile(code, "<heartbeat>", "exec")
+            self.assertIsNone(_TORCH_IMPORT_RE.search(code), msg=code)
+            self.assertNotIn("torch", code)
+            self.assertNotIn("/dev/accel", code)
+        # Proactive connectionInfo refresh via GET /v1beta/runtimes/{id} before expireTime
+        self._wait_for(
+            lambda: self.state.runtime_get_counts.get(rt_name, 0) >= 1,
+            timeout=10.0,
+            msg="expected proactive runtimes.get refresh",
+        )
+        self.assertIn(rt_name, (state_dir / "daemon.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.state.deleted_runtimes, [])
+
+        # Remote runtime disappears (HTTP 404) -> daemon auto-untracks it
+        self.state.runtimes_by_name.pop(rt_name, None)
+        self.state.runtime_expire_seconds = 60.0
+        self._wait_for(
+            lambda: rt_name not in (state_dir / "daemon.json").read_text(encoding="utf-8"),
+            timeout=20.0,
+            msg="runtime not untracked after HTTP 404",
+        )
+        time.sleep(0.6)
+        count_after = len(self.state.executions_for(_KEEPALIVE_HEARTBEAT_SESSION))
+        time.sleep(1.2)
+        self.assertLessEqual(len(self.state.executions_for(_KEEPALIVE_HEARTBEAT_SESSION)), count_after + 1)
+        self.assertTrue(_pid_running(daemon_pid))
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token))
+
+    # ------------------------------------------------------------------ long keep-alive
+    def test_long_keepalive_waits_interval_then_trains_detector_without_drive_or_download(self) -> None:
+        secret = "tok-long-keepalive-secret"
+        self.state.train_mode = "fast"
+        state_dir = self._new_state_dir()
+        rt_name = self._register_runtime("rt-long")
+
+        t0 = time.monotonic()
+        rc, out, err = self._run_cli(
+            [
+                "long-keepalive",
+                rt_name,
+                "--interval",
+                "2",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc, 0, msg=err)
+        json.loads(out)
+        daemon_pid = _daemon_pid(state_dir)
+        self.assertTrue(_pid_running(daemon_pid))
+
+        # Default: does NOT start immediately (waits --interval before Cycle #1)
+        time.sleep(0.8)
+        self.assertFalse(self.state.training_started.is_set())
+        self.assertNotIn("content/keepalive_training_package.zip", self.state.upload_chunks)
+        self.assertTrue(self.state.training_finished.wait(timeout=60.0), msg="Cycle #1 never completed")
+        self.assertGreaterEqual(time.monotonic() - t0, 1.9)
+
+        # Uploaded package: code + independent dataset, no rclone.conf / Drive / bundle zips
+        self.assertIn("content/keepalive_training_package.zip", self.state.assembled_files)
+        pkg_raw = self.state.assembled_files["content/keepalive_training_package.zip"]
+        with zipfile.ZipFile(io.BytesIO(pkg_raw)) as zf:
+            pkg_names = set(zf.namelist())
+        self.assertIn("vision_training/train_cnn.py", pkg_names)
+        self.assertTrue(any(n.startswith("vision_training/keepalive_data_set/") for n in pkg_names))
+        uploaded = set(self.state.upload_chunks)
+        self.assertFalse(any("rclone" in p for p in uploaded), msg=str(uploaded))
+        self.assertNotIn("content/mahjong_cnn_bundle.zip", uploaded)
+        self.assertNotIn("content/data_set.zip", uploaded)
+
+        # Training executed --stage detector with the 5-epoch keep-alive config, no Drive mount
+        train_execs = self.state.executions_for(_KEEPALIVE_TRAIN_SESSION)
+        self.assertGreaterEqual(len(train_execs), 1)
+        code = train_execs[0]["code"]
+        self.assertIn("detector", code)
+        self.assertIn("keepalive_detector_5epochs.json", code)
+        self.assertIn("keepalive_training_package.zip", code)
+        self.assertNotIn("drive.mount", code)
+        self.assertNotIn("rclone", code.lower())
+
+        # Training session is deleted after completion; outputs are never downloaded
+        train_sess = self._train_session()
+        self.assertIsNotNone(train_sess)
+        self._wait_for(
+            lambda: train_sess["id"] in self.state.deleted_sessions,
+            timeout=10.0,
+            msg="training session not deleted after completion",
+        )
+        all_get_paths = self.state.call_paths("GET")
+        self.assertFalse(any("mahjong_cnn_outputs.zip" in p for p in all_get_paths), msg=str(all_get_paths))
+        self.assertEqual(self.state.deleted_runtimes, [])
+
+        # Long keep-alive log captured remote output; daemon still alive
+        log_path = state_dir / "logs" / "long_keepalive.log"
+        self._wait_for(lambda: log_path.is_file(), timeout=5.0, msg="long_keepalive.log missing")
+        self.assertIn("Epoch", log_path.read_text(encoding="utf-8", errors="replace"))
+        self.assertTrue(_pid_running(daemon_pid))
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out, err)
+
+        rc_c, out_c, err_c = self._run_cli(
+            ["cancel-long-keepalive", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc_c, 0, msg=err_c)
+        self.assertTrue(_pid_running(daemon_pid))
+
+    def test_long_keepalive_single_instance_and_runtime_auto_selection(self) -> None:
+        state_dir = self._new_state_dir()
+
+        # 0 active runtimes -> error with acquire hint (no daemon needed)
+        rc0, _, err0 = self._run_cli(["long-keepalive", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc0, 1)
+        self.assertIn("acquire", err0)
+
+        rt_a = self._register_runtime("rt-a")
+        rt_b = self._register_runtime("rt-b")
+
+        # >1 active runtimes without explicit target -> error listing candidates
+        rc_amb, _, err_amb = self._run_cli(["long-keepalive", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_amb, 1)
+        self.assertIn(rt_a, err_amb)
+        self.assertIn(rt_b, err_amb)
+
+        rc1, out1, err1 = self._run_cli(
+            ["long-keepalive", rt_a, "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
+        )
+        self.assertEqual(rc1, 0, msg=err1)
+        daemon_pid = _daemon_pid(state_dir)
+
+        # Second runtime is rejected (single-instance limit) with a clear message
+        rc2, out2, err2 = self._run_cli(
+            ["long-keepalive", rt_b, "--interval", "3600", "--state-dir", str(state_dir), *self._auth()]
+        )
+        self.assertEqual(rc2, 1)
+        self.assertIn("ERROR", err2)
+        self.assertIn(rt_a, err2)
+        self.assertTrue(_pid_running(daemon_pid))
+
+        listed = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertTrue(listed[rt_a]["long_keepalive_enabled"])
+        self.assertTrue(listed[rt_a]["keepalive_managed"])
+        self.assertFalse(listed[rt_b]["long_keepalive_enabled"])
+        rc_tbl, out_tbl, _ = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_tbl, 0)
+        self.assertIn("KEEPALIVE", out_tbl)
+        self.assertIn("long", out_tbl)
+        self.assertIn("cancel-long-keepalive", out_tbl)
+
+        # Releasing rt_a with --state-dir notifies the daemon to unregister & clear long-keepalive
+        rc_rel, _, err_rel = self._run_cli(
+            ["release", rt_a, "--state-dir", str(state_dir), "--json", *self._auth()]
+        )
+        self.assertEqual(rc_rel, 0, msg=err_rel)
+        self.assertEqual(self.state.deleted_runtimes, [rt_a])
+        self.state.set_runtimes([r for r in self.state.runtimes if r["name"] != rt_a])
+        self._wait_for(
+            lambda: rt_a not in (state_dir / "daemon.json").read_text(encoding="utf-8"),
+            timeout=5.0,
+            msg="released runtime not unregistered from daemon",
+        )
+        # Now with exactly 1 active runtime (rt_b), omitting [runtime] auto-selects rt_b
+        rc_auto, out_auto, err_auto = self._run_cli(
+            ["long-keepalive", "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
+        )
+        self.assertEqual(rc_auto, 0, msg=err_auto)
+        self.assertIn(rt_b, out_auto)
+        listed2 = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertTrue(listed2[rt_b]["long_keepalive_enabled"])
+        self.assertTrue(_pid_running(daemon_pid))
+
+    def test_cancel_long_keepalive_aborts_running_training_immediately(self) -> None:
+        secret = "tok-cancel-secret-oauth"
+        self.state.train_mode = "block"
+        state_dir = self._new_state_dir()
+        rt_name = self._register_runtime("rt-cancel")
+
+        rc, out, err = self._run_cli(
+            [
+                "long-keepalive",
+                rt_name,
+                "--immediate",
+                "--interval",
+                "3600",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc, 0, msg=err)
+        daemon_pid = _daemon_pid(state_dir)
+        self.assertTrue(self.state.training_started.wait(timeout=60.0), msg="training never started")
+        train_sess = self._train_session()
+        self.assertIsNotNone(train_sess)
+
+        # list / get report the active keep-alive training
+        rec = {r["name"]: r for r in self._list_json(state_dir)}[rt_name]
+        self.assertTrue(rec["is_training"])
+        self.assertEqual(rec["training_source"], "keepalive")
+        self.assertEqual(rec["training_display"], "yes (keepalive)")
+        self.assertTrue(rec["long_keepalive_enabled"])
+        rc_tbl, out_tbl, _ = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_tbl, 0)
+        self.assertIn("TRAINING", out_tbl)
+        self.assertIn("yes (keepalive)", out_tbl)
+        self.assertIn("cancel-long-keepalive", out_tbl)
+        rc_get, out_get, err_get = self._run_cli(
+            ["get", rt_name, "--json", "--state-dir", str(state_dir), *self._auth()]
+        )
+        self.assertEqual(rc_get, 0, msg=err_get)
+        self.assertTrue(json.loads(out_get)["is_training"])
+
+        # Cancel while training is actively running -> immediate interrupt + session delete
+        started = time.monotonic()
+        rc_c, out_c, err_c = self._run_cli(
+            [
+                "cancel-long-keepalive",
+                "--wait-timeout",
+                "15",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(rc_c, 0, msg=err_c)
+        self.assertLess(elapsed, 10.0, msg=f"cancel took {elapsed:.1f}s")
+        payload = json.loads(out_c)
+        self.assertTrue(payload["training_aborted"], msg=str(payload))
+        self.assertIn(train_sess["kernel"]["id"], self.state.interrupted_kernels)
+        self.assertIn(train_sess["id"], self.state.deleted_sessions)
+        self.assertNotIn(_KEEPALIVE_TRAIN_SESSION, self.state.session_names())
+
+        # list now reports TRAINING = no; daemon keeps running for normal keep-alive
+        rec_after = {r["name"]: r for r in self._list_json(state_dir)}[rt_name]
+        self.assertFalse(rec_after["is_training"])
+        self.assertEqual(rec_after["training_display"], "no")
+        self.assertFalse(rec_after["long_keepalive_enabled"])
+        rc_tbl2, out_tbl2, _ = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_tbl2, 0)
+        self.assertNotIn("yes (keepalive)", out_tbl2)
+        self.assertTrue(_pid_running(daemon_pid))
+        self.assertEqual(_daemon_pid(state_dir), daemon_pid)
+        self.assertEqual(self.state.deleted_runtimes, [])
+
+        # Cancelling again (nothing active) is a clean no-op
+        rc_again, _, err_again = self._run_cli(
+            ["cancel-long-keepalive", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc_again, 0, msg=err_again)
+        self.assertTrue(_pid_running(daemon_pid))
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out, err, out_c, err_c)
+
+    def test_cancel_long_keepalive_without_daemon_is_clean(self) -> None:
+        state_dir = self._new_state_dir()
+        rc, out, err = self._run_cli(["cancel-long-keepalive", "--state-dir", str(state_dir), "--json"])
+        self.assertEqual(rc, 0, msg=err)
+        json.loads(out)
+        self.assertEqual(_find_daemon_pids(str(state_dir)), [])
+
+    # ------------------------------------------------------------------ list / get status
+    def test_list_and_get_training_status_external_idle_and_unreachable(self) -> None:
+        state_dir = self._new_state_dir()
+        rt_ext = self._register_runtime("rt-ext")
+        rt_dead = self._register_runtime("rt-dead", url="http://proxy1")
+        ext_sess = self.state.add_session("mahjong_cnn_training.ipynb", execution_state="busy")
+
+        started = time.monotonic()
+        recs = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertLess(time.monotonic() - started, 15.0)
+        self.assertTrue(recs[rt_ext]["is_training"])
+        self.assertEqual(recs[rt_ext]["training_source"], "external")
+        self.assertEqual(recs[rt_ext]["training_display"], "yes (external)")
+        self.assertFalse(recs[rt_ext]["keepalive_managed"])
+        self.assertFalse(recs[rt_ext]["long_keepalive_enabled"])
+        # Unreachable proxy URL never breaks list
+        self.assertFalse(recs[rt_dead]["is_training"])
+        self.assertIsNone(recs[rt_dead]["training_source"])
+        self.assertEqual(recs[rt_dead]["training_display"], "no")
+        for rec in recs.values():
+            self.assertNotIn("token", json.dumps(rec).lower().replace("has_connection_info", ""))
+
+        rc_tbl, out_tbl, err_tbl = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_tbl, 0, msg=err_tbl)
+        header_lines = [line for line in out_tbl.splitlines() if "NAME" in line and "VARIANT" in line]
+        self.assertEqual(len(header_lines), 1, msg=out_tbl)
+        for col in ("NAME", "VARIANT", "ACCELERATOR", "SHAPE", "STATE", "EXPIRE_TIME", "CONN", "TRAINING", "KEEPALIVE"):
+            self.assertIn(col, header_lines[0])
+        self.assertIn("yes (external)", out_tbl)
+
+        rc_get, out_get, err_get = self._run_cli(
+            ["get", rt_ext, "--json", "--state-dir", str(state_dir), *self._auth()]
+        )
+        self.assertEqual(rc_get, 0, msg=err_get)
+        got = json.loads(out_get)
+        self.assertTrue(got["is_training"])
+        self.assertEqual(got["training_source"], "external")
+        rc_geth, out_geth, _ = self._run_cli(["get", rt_ext, "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_geth, 0)
+        self.assertIn("is_training", out_geth)
+        self.assertIn("training_source", out_geth)
+        self.assertIn("keepalive_managed", out_geth)
+        self.assertIn("long_keepalive_enabled", out_geth)
+
+        rc_dead, out_dead, err_dead = self._run_cli(
+            ["get", rt_dead, "--json", "--state-dir", str(state_dir), *self._auth()]
+        )
+        self.assertEqual(rc_dead, 0, msg=err_dead)
+        self.assertEqual(json.loads(out_dead)["training_display"], "no")
+
+        # Idle external session -> no
+        self.state.set_kernel_state(ext_sess["kernel"]["id"], "idle")
+        recs = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertEqual(recs[rt_ext]["training_display"], "no")
+        self.assertFalse(recs[rt_ext]["is_training"])
+
+        # Only the busy lightweight heartbeat session -> still no
+        with self.state.lock:
+            self.state.sessions.clear()
+        self.state.add_session(_KEEPALIVE_HEARTBEAT_SESSION, execution_state="busy")
+        recs = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertEqual(recs[rt_ext]["training_display"], "no")
+
+        # Busy keep-alive TRAIN session (seen remotely) -> yes (keepalive)
+        self.state.add_session(_KEEPALIVE_TRAIN_SESSION, execution_state="busy")
+        recs = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertEqual(recs[rt_ext]["training_display"], "yes (keepalive)")
+        self.assertEqual(recs[rt_ext]["training_source"], "keepalive")
+
+        # --names-only skips remote probing entirely
+        self.state.calls.clear()
+        rc_n, out_n, _ = self._run_cli(["list", "--names-only", "--state-dir", str(state_dir), *self._auth()])
+        self.assertEqual(rc_n, 0)
+        self.assertEqual(set(out_n.split()), {rt_ext, rt_dead})
+        self.assertNotIn("/api/sessions", self.state.call_paths("GET"))
+
+    def test_enrich_runtime_records_with_status_in_process(self) -> None:
+        rt_ext = self._register_runtime("rt-enrich")
+        self.state.add_session("mahjong_cnn_training.ipynb", execution_state="starting")
+        raw = list(self.state.runtimes)
+        records = [crm.normalize_runtime_record(r) for r in raw]
+        baseline = json.loads(json.dumps(records))
+        rest = start_training.ColabRestClient(access_token="tok-ok", base_url=self.base_url)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            enriched = crm.enrich_runtime_records_with_status(
+                records, raw, state_dir=Path(tmpdir) / "none", rest_client=rest, probe_remote=True
+            )
+            self.assertEqual(enriched[0]["name"], rt_ext)
+            self.assertEqual(enriched[0]["training_display"], "yes (external)")
+            # probe_remote=False never contacts the proxy
+            self.state.calls.clear()
+            offline = crm.enrich_runtime_records_with_status(
+                [crm.normalize_runtime_record(r) for r in raw],
+                raw,
+                state_dir=Path(tmpdir) / "none",
+                rest_client=rest,
+                probe_remote=False,
+            )
+            self.assertEqual(offline[0]["training_display"], "no")
+            self.assertNotIn("/api/sessions", self.state.call_paths("GET"))
+        # normalize_runtime_record output itself is unchanged (compat)
+        self.assertEqual([crm.normalize_runtime_record(r) for r in raw], baseline)
+        self.assertNotIn("is_training", crm.normalize_runtime_record(raw[0]))
+
+    # ------------------------------------------------------------------ exit
+    def test_exit_releases_managed_runtimes_aborts_training_and_jobs_and_cleans_state(self) -> None:
+        secret = "tok-exit-secret-oauth"
+        self.state.sync_lifecycle_to_list = True
+        self.state.train_mode = "block"
+        state_dir = self._new_state_dir()
+
+        launch1 = self._acquire_bg(state_dir, "V5E1", token=secret)
+        rec1 = self._wait_job_terminal(state_dir, launch1["job_id"])
+        self.assertEqual(rec1["effective_status"], "succeeded", msg=str(rec1))
+        rt_name = rec1["runtime"]["name"]
+        daemon_pid = _daemon_pid(state_dir)
+
+        # An in-flight retrying acquire job
+        self.state.sticky_create_runtime_response = (
+            429,
+            {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}},
+        )
+        launch2 = self._acquire_bg(
+            state_dir, "L4", token=secret, extra=("--wait-interval", "5", "--wait-retries", "50")
+        )
+        self.assertEqual(launch2["pid"], daemon_pid)
+
+        # Active long keep-alive training on the acquired runtime
+        rc_lk, _, err_lk = self._run_cli(
+            [
+                "long-keepalive",
+                rt_name,
+                "--immediate",
+                "--interval",
+                "3600",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_lk, 0, msg=err_lk)
+        self.assertTrue(self.state.training_started.wait(timeout=60.0), msg="training never started")
+        train_sess = self._train_session()
+        self.assertTrue((state_dir / "daemon.json").exists())
+        self.assertTrue((state_dir / "tmp").exists())
+
+        rc, out, err = self._run_cli(
+            ["exit", "--wait-timeout", "60", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc, 0, msg=err)
+        payload = json.loads(out)
+        for key in (
+            "daemon_exited",
+            "daemon_pid",
+            "stopped_jobs",
+            "cancelled_long_keepalive",
+            "training_aborted",
+            "closed_sessions",
+            "released_runtimes",
+            "failed_releases",
+            "cleaned_paths",
+        ):
+            self.assertIn(key, payload)
+        self.assertTrue(payload["daemon_exited"])
+        self.assertEqual(payload["daemon_pid"], daemon_pid)
+        self.assertTrue(payload["cancelled_long_keepalive"])
+        self.assertTrue(payload["training_aborted"])
+        self.assertIn(launch2["job_id"], json.dumps(payload["stopped_jobs"]))
+        self.assertEqual(payload["released_runtimes"], [rt_name])
+        self.assertEqual(payload["failed_releases"], [])
+        self.assertEqual(self.state.deleted_runtimes, [rt_name])
+        self.assertTrue(
+            train_sess["kernel"]["id"] in self.state.interrupted_kernels
+            or train_sess["id"] in self.state.deleted_sessions
+        )
+
+        self.assertTrue(_wait_pid_gone(daemon_pid, timeout=15.0))
+        self.assertFalse((state_dir / "tmp").exists())
+        self.assertFalse((state_dir / "daemon.json").exists())
+        self.assertFalse((state_dir / "daemon.lock").exists())
+        self.assertEqual(_find_daemon_pids(str(state_dir)), [])
+
+        rec2 = self._wait_job_terminal(state_dir, launch2["job_id"])
+        self.assertEqual(rec2["effective_status"], "stopped")
+        self.assertFalse(rec2["alive"])
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out, err)
+
+        # exit when no daemon is running -> rc=0 cleanly
+        rc_again, out_again, err_again = self._run_cli(
+            ["exit", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc_again, 0, msg=err_again)
+        self.assertFalse(json.loads(out_again)["daemon_exited"])
+        self.assertEqual(self.state.deleted_runtimes, [rt_name])
+
+    def test_exit_keep_runtimes_preserves_remote_runtimes(self) -> None:
+        self.state.sync_lifecycle_to_list = True
+        state_dir = self._new_state_dir()
+        launch = self._acquire_bg(state_dir, "T4")
+        rec = self._wait_job_terminal(state_dir, launch["job_id"])
+        self.assertEqual(rec["effective_status"], "succeeded", msg=str(rec))
+        daemon_pid = _daemon_pid(state_dir)
+
+        rc, out, err = self._run_cli(
+            ["exit", "--keep-runtimes", "--state-dir", str(state_dir), "--json", *self._auth()]
+        )
+        self.assertEqual(rc, 0, msg=err)
+        payload = json.loads(out)
+        self.assertTrue(payload["daemon_exited"])
+        self.assertEqual(payload["released_runtimes"], [])
+        self.assertEqual(self.state.deleted_runtimes, [])
+        self.assertTrue(_wait_pid_gone(daemon_pid, timeout=15.0))
+        self.assertFalse((state_dir / "daemon.json").exists())
+        self.assertFalse((state_dir / "daemon.lock").exists())
+        self.assertIn(rec["runtime"]["name"], self.state.runtimes_by_name)
+
+    def test_exit_without_daemon_cleans_stale_files(self) -> None:
+        state_dir = self._new_state_dir()
+        # Completely absent state dir
+        rc0, out0, err0 = self._run_cli(["exit", "--state-dir", str(state_dir), "--json"])
+        self.assertEqual(rc0, 0, msg=err0)
+        self.assertFalse(json.loads(out0)["daemon_exited"])
+
+        # Stale daemon.json (dead pid) + lock + tmp/
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "daemon.json").write_text(
+            json.dumps({"pid": 999999999, "port": 9, "token": "x" * 64}), encoding="utf-8"
+        )
+        (state_dir / "daemon.lock").write_text("", encoding="utf-8")
+        (state_dir / "tmp" / "keepalive_pkg").mkdir(parents=True)
+        rc1, out1, err1 = self._run_cli(["exit", "--state-dir", str(state_dir)])
+        self.assertEqual(rc1, 0, msg=err1)
+        self.assertFalse((state_dir / "daemon.json").exists())
+        self.assertFalse((state_dir / "daemon.lock").exists())
+        self.assertFalse((state_dir / "tmp").exists())
+        self.assertEqual(self.state.deleted_runtimes, [])
 
 
 if __name__ == "__main__":

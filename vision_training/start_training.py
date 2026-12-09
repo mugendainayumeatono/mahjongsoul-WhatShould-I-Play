@@ -21,6 +21,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
@@ -131,6 +132,10 @@ class ColabApiError(RuntimeError):
 
 class _WebSocketDisconnectedError(ColabApiError):
     """Raised when the kernel WebSocket drops before execution finishes."""
+
+
+class ExecutionCancelledError(ColabApiError):
+    """Raised when remote kernel execution is cancelled by a local cancel_event."""
 
 
 def is_retryable_provisioning_error(exc: ColabApiError) -> bool:
@@ -1680,6 +1685,43 @@ class ColabJupyterClient:
         except json.JSONDecodeError:
             return None
 
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        """List active Jupyter sessions via GET /api/sessions."""
+        raw = self._request_bytes("GET", "/api/sessions").decode("utf-8", errors="replace").strip()
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [item for item in parsed if isinstance(item, dict)]
+
+    def list_kernels(self) -> List[Dict[str, Any]]:
+        """List active Jupyter kernels via GET /api/kernels."""
+        raw = self._request_bytes("GET", "/api/kernels").decode("utf-8", errors="replace").strip()
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [item for item in parsed if isinstance(item, dict)]
+
+    def interrupt_kernel(self, kernel_id: str) -> bool:
+        """Best-effort interruption of a running Jupyter kernel."""
+        cleaned = str(kernel_id or "").strip()
+        if not cleaned:
+            return False
+        try:
+            self._request_bytes("POST", f"/api/kernels/{quote(cleaned)}/interrupt")
+            return True
+        except ColabApiError:
+            return False
+
     def create_session(
         self,
         name: str = "mahjong_cnn_training.ipynb",
@@ -1724,8 +1766,15 @@ class ColabJupyterClient:
         session_id: str,
         code: str,
         timeout: float = 7200.0,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        output_callback: Optional[Callable[[str, str], None]] = None,
+        quiet: bool = False,
     ) -> None:
         """Execute Python code on a remote Colab kernel via Jupyter WebSocket channels."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExecutionCancelledError("Remote execution cancelled by local request.")
+
         self.ensure_fresh_connection(force=False)
         ws_url = self._ws_channels_url(kernel_id, session_id)
         ws = _SimpleWebSocket(
@@ -1764,24 +1813,38 @@ class ColabJupyterClient:
         deadline = time.monotonic() + timeout
 
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ExecutionCancelledError("Remote execution cancelled by local request.")
             ws.send_text(json.dumps(request_msg))
             while not (got_reply and got_idle):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ExecutionCancelledError("Remote execution cancelled by local request.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ColabApiError(f"Remote execution timed out after {timeout:.0f}s.")
+                recv_timeout = min(0.5, remaining) if cancel_event is not None else min(30.0, remaining)
                 try:
-                    raw_msg = ws.recv_text(timeout=min(30.0, remaining))
+                    raw_msg = ws.recv_text(timeout=recv_timeout)
                 except (socket.timeout, TimeoutError):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ExecutionCancelledError("Remote execution cancelled by local request.")
                     continue
                 except (ConnectionError, ssl.SSLError, OSError) as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ExecutionCancelledError("Remote execution cancelled by local request.") from exc
                     raise _WebSocketDisconnectedError(
                         f"Kernel WebSocket connection dropped before execution completed: {exc}"
                     ) from exc
 
                 if raw_msg is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ExecutionCancelledError("Remote execution cancelled by local request.")
                     raise _WebSocketDisconnectedError(
                         "Kernel WebSocket disconnected before execution completed."
                     )
+
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ExecutionCancelledError("Remote execution cancelled by local request.")
 
                 try:
                     msg = json.loads(raw_msg)
@@ -1796,15 +1859,22 @@ class ColabJupyterClient:
 
                 if msg_type == "stream":
                     text = str(content.get("text") or "")
-                    stream_name = content.get("name")
-                    target = sys.stderr if stream_name == "stderr" else sys.stdout
-                    target.write(text)
-                    target.flush()
+                    stream_name = str(content.get("name") or "stdout")
+                    if output_callback is not None:
+                        output_callback(stream_name, text)
+                    elif not quiet:
+                        target = sys.stderr if stream_name == "stderr" else sys.stdout
+                        target.write(text)
+                        target.flush()
                 elif msg_type == "error":
                     tb_lines = content.get("traceback") or []
                     if tb_lines:
-                        sys.stderr.write("\n".join(str(line) for line in tb_lines) + "\n")
-                        sys.stderr.flush()
+                        tb_text = "\n".join(str(line) for line in tb_lines) + "\n"
+                        if output_callback is not None:
+                            output_callback("stderr", tb_text)
+                        elif not quiet:
+                            sys.stderr.write(tb_text)
+                            sys.stderr.flush()
                     ename = content.get("ename", "ExecutionError")
                     evalue = content.get("evalue", "Remote kernel error")
                     raise ColabApiError(f"Remote kernel error ({ename}): {evalue}")
@@ -1850,6 +1920,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import zipfile
