@@ -637,8 +637,10 @@ class TestColabRestApiLauncher(unittest.TestCase):
 
             with zipfile.ZipFile(bundle, "r") as zf:
                 names = set(zf.namelist())
+            self.assertNotIn("mahjongsoul_advisor.py", names)
+            self.assertNotIn("vision_training/infer_screenshot.py", names)
+            self.assertNotIn("sample_screenshots/sample_game.png", names)
             self.assertIn("vision_training/train_cnn.py", names)
-            self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
@@ -2118,6 +2120,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             )
             ast.parse(remote_script, filename="remote_subset.py")
             self.assertIn("STAGE = 'tile,locator'", remote_script)
+            self.assertNotIn("--sample-screenshot", remote_script)
+            self.assertNotIn("sample_game.png", remote_script)
 
             # Local training forwards --config and normalized --stage directly to train_cnn.py
             with mock.patch("vision_training.start_training.importlib.util.find_spec", return_value=object()), mock.patch(
@@ -2143,6 +2147,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn("--config", called_cmd)
             self.assertEqual(called_cmd[called_cmd.index("--config") + 1], str(custom_cfg))
             self.assertEqual(called_cmd[called_cmd.index("--stage") + 1], "tile,locator")
+            self.assertNotIn("--sample-screenshot", called_cmd)
 
     def test_unified_accelerator_exact_colab_names_and_tpu_specs(self) -> None:
         # --variant flag must no longer exist; GPU/TPU/CPU share --accelerator

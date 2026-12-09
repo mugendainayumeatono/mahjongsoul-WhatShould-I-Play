@@ -73,13 +73,22 @@ from vision_training.cnn.synthetic_board import (  # noqa: E402
     generate_synthetic_board,
     group_samples_by_class,
 )
-from vision_training.infer_screenshot import (  # noqa: E402
-    BoardDetectorBackend,
-    TileCnnBackend,
-    TileDetection,
-    annotate_detections_on_image,
-    decode_detector_outputs,
-)
+try:
+    from vision_training.infer_screenshot import (  # noqa: E402
+        BoardDetectorBackend,
+        TileCnnBackend,
+        TileDetection,
+        annotate_detections_on_image,
+        decode_detector_outputs,
+    )
+    _HAS_INFER_SCREENSHOT = True
+except ImportError:
+    BoardDetectorBackend = None  # type: ignore[assignment]
+    TileCnnBackend = None  # type: ignore[assignment]
+    TileDetection = None  # type: ignore[assignment]
+    annotate_detections_on_image = None  # type: ignore[assignment]
+    decode_detector_outputs = None  # type: ignore[assignment]
+    _HAS_INFER_SCREENSHOT = False
 
 
 def _make_synthetic_tile_bgr(
@@ -356,6 +365,7 @@ class TestStaticAuditsAndInferenceUtils(unittest.TestCase):
             all_violations.extend(_audit_no_pretrained_ast(path))
         self.assertEqual(all_violations, [], f"Pretrained audit failed: {all_violations}")
 
+    @unittest.skipUnless(_HAS_INFER_SCREENSHOT, "infer_screenshot / mahjongsoul_advisor not present in Colab training bundle")
     def test_decode_detector_outputs_nms_and_coord_unletterbox(self) -> None:
         # Simulate a 720x1280 screenshot letterboxed to 640x640 (scale=0.5, pad_x=0, pad_y=140)
         orig_h, orig_w = 720, 1280
@@ -408,6 +418,7 @@ class TestStaticAuditsAndInferenceUtils(unittest.TestCase):
         self.assertAlmostEqual(d2.bbox_xyxy[2], 984.0, places=2)
         self.assertAlmostEqual(d2.bbox_xyxy[3], 556.0, places=2)
 
+    @unittest.skipUnless(_HAS_INFER_SCREENSHOT, "infer_screenshot / mahjongsoul_advisor not present in Colab training bundle")
     def test_annotate_and_chinese_path_write_read_roundtrip(self) -> None:
         base_img = np.full((240, 360, 3), (42, 74, 48), dtype=np.uint8)
         dets = [
@@ -486,16 +497,16 @@ class TestPackagingAndNotebook(unittest.TestCase):
             with zipfile.ZipFile(bundle_path, "r") as zf:
                 names = set(zf.namelist())
 
+            self.assertNotIn("mahjongsoul_advisor.py", names)
+            self.assertNotIn("vision_training/infer_screenshot.py", names)
+            self.assertNotIn("sample_screenshots/sample_game.png", names)
             self.assertIn("vision_training/train_cnn.py", names)
-            self.assertIn("vision_training/infer_screenshot.py", names)
             self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
             self.assertIn("vision_training/configs/smoke.json", names)
             self.assertIn("vision_training/configs/full.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
             self.assertIn("vision_training/cnn/models.py", names)
             self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
-            if (REPO_ROOT / "test_data" / "测试图_12.png").is_file():
-                self.assertIn("sample_screenshots/sample_game.png", names)
 
             with zipfile.ZipFile(dataset_zip_path, "r") as dzf:
                 ds_names = set(dzf.namelist())
@@ -513,7 +524,9 @@ class TestPackagingAndNotebook(unittest.TestCase):
             )
             self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
-            self.assertIn("sample_annotated_locator.png", code_blob)
+            self.assertIn("training_curves.png", code_blob)
+            self.assertNotIn("sample_annotated_locator.png", code_blob)
+            self.assertNotIn("--sample-screenshot", code_blob)
 
     def test_stage_parsing_and_shared_config_validation(self) -> None:
         self.assertEqual(VALID_TRAINING_STAGES, ("tile", "detector", "locator"))
@@ -695,47 +708,60 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertEqual(payload["locator_stride"], LOCATOR_STRIDE)
             self.assertEqual(payload["locator_outputs"], list(LOCATOR_OUTPUT_NAMES))
 
-            # Sample screenshot inference must not crash even when TileLocatorBackend is not yet present
+            # Simulating absent infer_screenshot / mahjongsoul_advisor must not crash training
             sample_img = tmp / "测试样本.png"
             write_image_png(sample_img, np.full((120, 160, 3), (40, 80, 40), dtype=np.uint8))
             (tmp / "tile_locator.onnx").write_bytes(b"placeholder")
-            outputs = train_cnn._run_sample_screenshot_inference(sample_img, tmp)
-            self.assertIn("sample_annotated_locator", outputs)
-
-            # With mocked TileLocatorBackend (box-only and locator+tile), sample_annotated_locator.png is written
-            fake_box = types.SimpleNamespace(x1=10.0, y1=12.0, x2=42.0, y2=60.0, score=0.91)
-            fake_det = TileDetection(
-                bbox_xyxy=(10.0, 12.0, 42.0, 60.0),
-                code="5z",
-                confidence=0.93,
-                detector_score=0.91,
+            with mock.patch.dict(sys.modules, {"vision_training.infer_screenshot": None}):
+                missing_outputs = train_cnn._run_sample_screenshot_inference(sample_img, tmp)
+            self.assertEqual(
+                missing_outputs,
+                {
+                    "sample_annotated_detector": None,
+                    "sample_annotated_locator": None,
+                    "sample_annotated_hybrid": None,
+                },
             )
 
-            class _FakeLocatorBackend:
-                def __init__(self, locator_model_path, tile_model_path=None, **_kwargs):
-                    self.locator_model_path = locator_model_path
-                    self.tile_model_path = tile_model_path
+            if _HAS_INFER_SCREENSHOT:
+                # Sample screenshot inference must not crash even when TileLocatorBackend is not yet present
+                outputs = train_cnn._run_sample_screenshot_inference(sample_img, tmp)
+                self.assertIn("sample_annotated_locator", outputs)
 
-                def locate(self, _img):
-                    return [fake_box]
+                # With mocked TileLocatorBackend (box-only and locator+tile), sample_annotated_locator.png is written
+                fake_box = types.SimpleNamespace(x1=10.0, y1=12.0, x2=42.0, y2=60.0, score=0.91)
+                fake_det = TileDetection(
+                    bbox_xyxy=(10.0, 12.0, 42.0, 60.0),
+                    code="5z",
+                    confidence=0.93,
+                    detector_score=0.91,
+                )
 
-                def detect(self, _img):
-                    return [fake_det]
+                class _FakeLocatorBackend:
+                    def __init__(self, locator_model_path, tile_model_path=None, **_kwargs):
+                        self.locator_model_path = locator_model_path
+                        self.tile_model_path = tile_model_path
 
-            from vision_training import infer_screenshot as _inf_mod
+                    def locate(self, _img):
+                        return [fake_box]
 
-            cn_out = tmp / "中文输出"
-            cn_out.mkdir(parents=True)
-            (cn_out / "tile_locator.onnx").write_bytes(b"placeholder")
-            with mock.patch.object(_inf_mod, "TileLocatorBackend", _FakeLocatorBackend, create=True):
-                out_boxes = train_cnn._run_sample_screenshot_inference(sample_img, cn_out)
-                self.assertEqual(out_boxes["sample_annotated_locator"], str(cn_out / "sample_annotated_locator.png"))
-                self.assertTrue((cn_out / "sample_annotated_locator.png").is_file())
+                    def detect(self, _img):
+                        return [fake_det]
 
-                (cn_out / "tile_cnn.onnx").write_bytes(b"placeholder")
-                out_dets = train_cnn._run_sample_screenshot_inference(sample_img, cn_out)
-                self.assertEqual(out_dets["sample_annotated_locator"], str(cn_out / "sample_annotated_locator.png"))
-                self.assertTrue((cn_out / "sample_annotated_locator.png").is_file())
+                from vision_training import infer_screenshot as _inf_mod
+
+                cn_out = tmp / "中文输出"
+                cn_out.mkdir(parents=True)
+                (cn_out / "tile_locator.onnx").write_bytes(b"placeholder")
+                with mock.patch.object(_inf_mod, "TileLocatorBackend", _FakeLocatorBackend, create=True):
+                    out_boxes = train_cnn._run_sample_screenshot_inference(sample_img, cn_out)
+                    self.assertEqual(out_boxes["sample_annotated_locator"], str(cn_out / "sample_annotated_locator.png"))
+                    self.assertTrue((cn_out / "sample_annotated_locator.png").is_file())
+
+                    (cn_out / "tile_cnn.onnx").write_bytes(b"placeholder")
+                    out_dets = train_cnn._run_sample_screenshot_inference(sample_img, cn_out)
+                    self.assertEqual(out_dets["sample_annotated_locator"], str(cn_out / "sample_annotated_locator.png"))
+                    self.assertTrue((cn_out / "sample_annotated_locator.png").is_file())
 
     def test_train_cnn_stage_dispatch_and_summary_schema(self) -> None:
         from vision_training import train_cnn
@@ -1277,18 +1303,19 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             tile_diff = float(np.max(np.abs(pt_tile_out - cv_tile_out)))
             self.assertLess(tile_diff, 1e-3, f"Tile ONNX parity diff too high: {tile_diff}")
 
-            # Verify TileCnnBackend on both .onnx and .pt
-            crop = _make_synthetic_tile_bgr(56, 38)
-            onnx_tile_backend = TileCnnBackend(tile_onnx_path)
-            pt_tile_backend = TileCnnBackend(tile_pt_path)
-            lbl_o, conf_o, bad_o = onnx_tile_backend.predict_crop(crop)
-            lbl_p, conf_p, bad_p = pt_tile_backend.predict_crop(crop)
-            self.assertEqual(lbl_o, lbl_p)
-            self.assertAlmostEqual(conf_o, conf_p, places=3)
-            self.assertAlmostEqual(bad_o, bad_p, places=3)
-            code_c, conf_c = onnx_tile_backend.classify_tile(crop)
-            self.assertIn(code_c, TILE_CLASSES)
-            self.assertGreaterEqual(conf_c, 0.0)
+            if _HAS_INFER_SCREENSHOT:
+                # Verify TileCnnBackend on both .onnx and .pt
+                crop = _make_synthetic_tile_bgr(56, 38)
+                onnx_tile_backend = TileCnnBackend(tile_onnx_path)
+                pt_tile_backend = TileCnnBackend(tile_pt_path)
+                lbl_o, conf_o, bad_o = onnx_tile_backend.predict_crop(crop)
+                lbl_p, conf_p, bad_p = pt_tile_backend.predict_crop(crop)
+                self.assertEqual(lbl_o, lbl_p)
+                self.assertAlmostEqual(conf_o, conf_p, places=3)
+                self.assertAlmostEqual(bad_o, bad_p, places=3)
+                code_c, conf_c = onnx_tile_backend.classify_tile(crop)
+                self.assertIn(code_c, TILE_CLASSES)
+                self.assertGreaterEqual(conf_c, 0.0)
 
             # 2) Board detector ONNX export + cv2.dnn parity + BoardDetectorBackend
             det_model = MahjongDetectorCNN(num_classes=len(TILE_CLASSES), base_channels=32).eval()
@@ -1334,15 +1361,16 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
                     f"Detector ONNX ch={ch} parity failed: max_abs_diff={diff}",
                 )
 
-            # Verify BoardDetectorBackend runs cleanly with ONNX + optional refiner
-            board_bgr = np.full((360, 640, 3), (48, 84, 42), dtype=np.uint8)
-            detector_backend = BoardDetectorBackend(
-                detector_model_path=det_onnx_path,
-                tile_refiner_path=tile_onnx_path,
-                score_thresh=0.5,
-            )
-            dets = detector_backend.detect(board_bgr)
-            self.assertIsInstance(dets, list)
+            if _HAS_INFER_SCREENSHOT:
+                # Verify BoardDetectorBackend runs cleanly with ONNX + optional refiner
+                board_bgr = np.full((360, 640, 3), (48, 84, 42), dtype=np.uint8)
+                detector_backend = BoardDetectorBackend(
+                    detector_model_path=det_onnx_path,
+                    tile_refiner_path=tile_onnx_path,
+                    score_thresh=0.5,
+                )
+                dets = detector_backend.detect(board_bgr)
+                self.assertIsInstance(dets, list)
 
             # 3) Tile locator ONNX export + cv2.dnn parity ({1, 4} heads only)
             from vision_training import train_cnn

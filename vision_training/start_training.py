@@ -235,7 +235,7 @@ def build_training_bundle(
     build_dir: Path,
     config_path: Optional[Path] = None,
 ) -> Tuple[Path, int]:
-    """Package ONLY code, configs, and sample screenshot into mahjong_cnn_bundle.zip."""
+    """Package ONLY training code and configs into mahjong_cnn_bundle.zip."""
     build_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = build_dir / "mahjong_cnn_bundle.zip"
 
@@ -251,7 +251,7 @@ def build_training_bundle(
         code_files.append((py_file, arcname))
         seen_arcnames.add(arcname)
 
-    for rel_name in ("train_cnn.py", "infer_screenshot.py", "test/test_cnn_pipeline.py"):
+    for rel_name in ("train_cnn.py", "test/test_cnn_pipeline.py"):
         src_path = vision_dir / Path(rel_name)
         if not src_path.is_file():
             raise FileNotFoundError(f"Missing required training pipeline file: {src_path}")
@@ -278,16 +278,10 @@ def build_training_bundle(
             code_files.append((config_path, cfg_arcname))
             seen_arcnames.add(cfg_arcname)
 
-    sample_src = repo_root / "test_data" / "测试图_12.png"
-
     total_files = 0
     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for src_path, arcname in code_files:
             zf.write(src_path, arcname=arcname)
-            total_files += 1
-
-        if sample_src.is_file():
-            zf.write(sample_src, arcname="sample_screenshots/sample_game.png")
             total_files += 1
 
     return bundle_path, total_files
@@ -2493,9 +2487,6 @@ try:
             ]
             if is_tpu_runtime:
                 cmd.extend(["--device", "tpu"])
-            sample_screenshot = Path("sample_screenshots/sample_game.png")
-            if sample_screenshot.exists():
-                cmd.extend(["--sample-screenshot", str(sample_screenshot)])
 
             _log("Running: " + " ".join(cmd))
             rc_train = _run_and_log(cmd, log_fh)
@@ -3150,9 +3141,6 @@ def run_local_training(
         "--output-dir",
         str(resolved_output_dir),
     ]
-    sample_path = repo_root / "test_data" / "测试图_12.png"
-    if sample_path.is_file():
-        cmd.extend(["--sample-screenshot", str(sample_path)])
 
     print("Running local training:", " ".join(cmd))
     completed = subprocess.run(cmd, cwd=str(repo_root), check=False)
@@ -3230,7 +3218,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--package-only",
         action="store_true",
         help=(
-            "Only build mahjong_cnn_bundle.zip (code/configs/sample), data_set.zip (dataset images), "
+            "Only build mahjong_cnn_bundle.zip (code/configs), data_set.zip (dataset images), "
             "and patched colab_train_cnn.ipynb without launching."
         ),
     )
@@ -3513,7 +3501,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     bundle_size_mb = bundle_path.stat().st_size / (1024 * 1024)
     dataset_size_mb = dataset_zip_path.stat().st_size / (1024 * 1024)
     print(
-        f"Packaged {code_file_count} code/config/sample files (0 dataset images) -> "
+        f"Packaged {code_file_count} code/config files (0 dataset images) -> "
         f"{bundle_path} ({bundle_size_mb:.2f} MB)"
     )
     if image_count == 0:

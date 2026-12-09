@@ -1316,11 +1316,20 @@ def _run_sample_screenshot_inference(
     sample_path: Path,
     output_dir: Path,
 ) -> Dict[str, Optional[str]]:
-    from vision_training.infer_screenshot import (
-        BoardDetectorBackend,
-        TileCnnBackend,
-        annotate_detections_on_image,
-    )
+    outputs: Dict[str, Optional[str]] = {
+        "sample_annotated_detector": None,
+        "sample_annotated_locator": None,
+        "sample_annotated_hybrid": None,
+    }
+    try:
+        from vision_training.infer_screenshot import (
+            BoardDetectorBackend,
+            TileCnnBackend,
+            annotate_detections_on_image,
+        )
+    except ImportError as exc:
+        print(f"Skipping sample screenshot inference (inference backend unavailable: {exc})")
+        return outputs
 
     try:
         from vision_training.infer_screenshot import TileLocatorBackend
@@ -1330,11 +1339,6 @@ def _run_sample_screenshot_inference(
         except Exception:
             TileLocatorBackend = None
 
-    outputs: Dict[str, Optional[str]] = {
-        "sample_annotated_detector": None,
-        "sample_annotated_locator": None,
-        "sample_annotated_hybrid": None,
-    }
     if not sample_path.exists():
         print(f"Sample screenshot not found, skipping visual check: {sample_path}")
         return outputs

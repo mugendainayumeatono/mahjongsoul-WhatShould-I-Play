@@ -20,7 +20,7 @@ vision_training/
 │   ├── constants.py                 # 类别映射（37+bad）、输入尺寸与合法配置项校验
 │   ├── dataset.py                   # 真实切片扫描/划分/增强、合成牌桌与定位器采样
 │   ├── models.py                    # MahjongTileCNN / MahjongDetectorCNN / MahjongLocatorCNN
-│   └── synthetic_board.py           # 合成整桌真值生成器（支持自定义 --sample-screenshot 背景）
+│   └── synthetic_board.py           # 合成整桌真值生成器
 ├── configs/                         # 显式训练超参配置（13 项必填键，无内置默认超参）
 │   ├── smoke.json                   # 快速冒烟配置（5 / 3 / 3 轮，num_workers=0）
 │   ├── full.json                    # 标准完整配置（60 / 40 / 40 轮，400 boards/epoch）
@@ -200,7 +200,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 | `--stage <stages>` | `all` | 要运行的训练阶段：`all`（依次执行 `tile,detector,locator`）、单阶段（`tile` / `detector` / `locator`）或逗号分隔子集（如 `tile,detector`） |
 | `--data-dir <dir>` | `vision_training/data_set` | 真实切片数据集目录（要求包含分类标签文件夹，忽略 `table/`） |
 | `--output-dir <dir>` | `vision_training/outputs` | 模型权重、ONNX、`labels.json`、`training_summary.json` 与可视化输出目录 |
-| `--sample-screenshot <path>` | `None` | 可选：指定整桌截图用于合成数据背景/生成 `sample_annotated_detector.png`（不传时若存在本地测试图会自动回退选取） |
+| `--sample-screenshot <path>` | `None` | 可选（仅限手动本地运行 `train_cnn.py`）：训练结束后于本机生成样本图推理标注；`start_training.py` 调度（Colab/本地）不会自动传入该参数，推理应由本地 `infer_screenshot.py` 独立执行 |
 | `--epochs-tile <int>` | 取自 JSON | 覆盖 `epochs_tile` |
 | `--epochs-detector <int>` | 取自 JSON | 覆盖 `epochs_detector` |
 | `--epochs-locator <int>` | 取自 JSON | 覆盖 `epochs_locator` |
@@ -222,7 +222,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 `start_training.py` 支持本地直接训练（`--target local`）或通过 **Google Colab REST API** 自动申请 GPU/TPU 运行时、上传轻量训练代码包 `mahjong_cnn_bundle.zip`、在云端通过 `rclone` 或 Google Drive 拉取/同步数据集与训练产物并回收运行时。
 
 > **代码与数据分离设计**：
-> `build_training_bundle()` 生成的 `vision_training/build/mahjong_cnn_bundle.zip` 仅包含训练代码、`configs/`、`test/` 与样本图（**不包含**根目录 `mahjongsoul_advisor.py` 与 `data_set/` 图片，也不含本地敏感凭据）。训练图片建议提前打包上传至 Google Drive 的 `data_set.zip`，通过 `--drive-mount-method rclone` 拉取至云端本地 SSD 训练，结束后将 `outputs/` 回传 Drive 并下载回本地。
+> `build_training_bundle()` 生成的 `vision_training/build/mahjong_cnn_bundle.zip` 仅包含训练代码、`configs/` 与 `test/`（**不包含**根目录 `mahjongsoul_advisor.py`、`infer_screenshot.py`、样本截图及 `data_set/` 图片，也不含本地敏感凭据）。训练图片建议提前打包上传至 Google Drive 的 `data_set.zip`，通过 `--drive-mount-method rclone` 拉取至云端本地 SSD 训练，结束后将 `outputs/` 回传 Drive 并下载回本地。
 
 #### 完整 CLI 参数列表（共 27 个选项）
 

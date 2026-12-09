@@ -21,7 +21,7 @@ description: >-
 ## 核心架构约定（必守）
 
 1. **代码与数据集严格分离**：
-   - `mahjong_cnn_bundle.zip` 仅含代码、配置与示例图（~1.05 MB，**0 张数据集图片**）。
+   - `mahjong_cnn_bundle.zip` 仅含训练代码与配置（~1 MB，不含 `mahjongsoul_advisor.py`、`infer_screenshot.py`、示例截图及任何数据集图片）。
    - `data_set.zip` 独立存放 38 类切片（`<class>/<img.png>`，含 37 类 MPSZ + `bad`），托管于 Google Drive `gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip`。
    - **严禁向 Google Drive 逐个上传大量散装 PNG 切片**（Google Drive 创建小文件限速约 2–4 个/秒）；数据集同步必须以单个 `data_set.zip` 形式进行。
 2. **默认走无头 `rclone` 链路**：
@@ -259,7 +259,7 @@ set -o pipefail
      - **模式 A（自动申请）**：日志末尾出现 `Releasing Colab runtime: ...`。
      - **模式 B（`--existing-runtime` / `--runtime-name` 复用）**：日志末尾出现 `Keeping externally managed Colab runtime alive: <name> (release via vision_training/colab_runtime_manager.py release <name>)`（确认未误释放外部托管实例）。
 2. **产物与指标汇报**：
-   - 检查 `vision_training/outputs/` 包含：`tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`（按 `--stage`）、`labels.json`、`training_summary.json`、`training_curves.png`、`sample_annotated_detector.png`、`sample_annotated_locator.png` 及 `.pt` 权重。
+   - 检查 `vision_training/outputs/` 包含：`tile_cnn.onnx`、`board_detector.onnx`、`tile_locator.onnx`（按 `--stage`）、`labels.json`、`training_summary.json`、`training_curves.png` 及 `.pt` 权重（Colab 云端仅做训练，不执行样本图推理，样本图推理统一在下一步于本机通过 `infer_screenshot.py` 独立执行）。
    - 读取 `vision_training/outputs/training_summary.json`，向用户汇报：总样本数与 train/val 划分、单牌分类器最佳 `val_acc` / `val_loss`、检测器最佳 `val_loss`（`hm`/`box`/`cls`）、定位器最佳 `val_loss`（`hm`/`box`）、ONNX 数值误差、总耗时与实际使用的加速设备/后端（`device` / `device_backend`）。
 3. **本地 OpenCV DNN 冒烟推理验证**（无需 PyTorch）：
    ```bash
