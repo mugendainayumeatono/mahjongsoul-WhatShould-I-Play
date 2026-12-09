@@ -294,7 +294,9 @@ python vision_training/start_training.py --target local --config vision_training
 | 子命令（别名） | 核心参数与用途 |
 | :--- | :--- |
 | `specs`（`list-specs`） | `[--json]` — 查询当前账号可用的 Colab 运行时规格 |
-| `acquire`（`create`） | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 30]`、`[--wait-retries 50]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--json]` — 复用与 `start_training.py` 相同的选型与缺货等待重试逻辑申请实例，**保持存活直至显式 `release`** |
+| `acquire`（`create`） | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 30]`、`[--wait-retries 50]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--log-file <path>]`、`[--state-dir <dir>]`、`[--foreground]`、`[--json]` — 默认启动后台守护进程并将抢卡日志写入文件（默认 `vision_training/outputs/runtime_manager/logs/<job_id>.log`），复用与 `start_training.py` 相同的选型与缺货等待重试逻辑，**成功分配后保持实例存活直至显式 `release`**；也可搭配 `--stop [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5]` 直接停止正在申请中的后台进程 |
+| `stop-acquire`（`stop` / `cancel-acquire`） | `[<job_id>...] [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]` — 主动停止仍在排队/重试中的后台抢卡守护进程（优先 `SIGTERM` 优雅退出，超时后强制终止并更新状态与日志） |
+| `acquire-status`（`jobs` / `status`） | `[<job_id>] [--accelerator <TYPE>] [--running-only] [--state-dir <dir>] [--json]` — 查看后台抢卡任务状态、PID、已分配实例与日志文件路径 |
 | `list`（`ls`） | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；支持表格、JSON 数组或逐行 `runtimes/<id>`（`--names-only`） |
 | `get`（`inspect`） | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--json]` — 查询单个实例的状态与连接信息 |
 | `release`（`delete`） | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--json]` — 释放指定实例或全部匹配实例（目标参数与 `--all` 互斥） |
@@ -306,11 +308,18 @@ python vision_training/start_training.py --target local --config vision_training
 .venv/bin/python vision_training/colab_runtime_manager.py specs
 .venv/bin/python vision_training/colab_runtime_manager.py list
 
-# 2. 申请并保留一台 V5E1 实例，将标准化元数据保存到仓库外临时文件（勿提交到 git）
+# 2. 申请并保留一台 V5E1 实例（默认自动转为后台守护进程，日志落盘到默认目录或 --log-file）
 .venv/bin/python vision_training/colab_runtime_manager.py acquire \
   --accelerator V5E1 \
   --wait-interval 30 --wait-retries 50 \
+  --log-file /tmp/colab_acquire_v5e1.log \
   --out-file /tmp/colab_runtime.json
+
+# 2b. 查看后台申请进度/日志，或按需中途停止申请（两种写法等效）
+.venv/bin/python vision_training/colab_runtime_manager.py acquire-status
+.venv/bin/python vision_training/colab_runtime_manager.py acquire --stop --job-id <job_id>
+# 或: .venv/bin/python vision_training/colab_runtime_manager.py stop-acquire --all
+# （若需前台同步阻塞执行，可追加 --foreground）
 
 # 3. 查看该实例状态
 .venv/bin/python vision_training/colab_runtime_manager.py get /tmp/colab_runtime.json

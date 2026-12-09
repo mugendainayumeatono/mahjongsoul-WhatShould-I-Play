@@ -129,18 +129,31 @@ description: >-
    .venv/bin/python vision_training/colab_runtime_manager.py specs
    .venv/bin/python vision_training/colab_runtime_manager.py specs --json
    ```
-2. **申请并保留常驻实例（`acquire` / 别名 `create`）**：
-   - 复用与 `start_training.py` 相同的规格选择与缺货/超时等待重试逻辑（默认 `--wait-interval 30`、`--wait-retries 50`、`--wait-timeout 300`），分配成功后**保持实例持续存活**，直到用户显式执行 `release`。
+2. **申请并保留常驻实例（`acquire` / 别名 `create`，默认后台守护进程）**：
+   - 复用与 `start_training.py` 相同的规格选择与缺货/超时等待重试逻辑（默认 `--wait-interval 30`、`--wait-retries 50`、`--wait-timeout 300`）。
+   - **默认行为（后台守护进程 + 文件日志）**：执行 `acquire` 启动后会自动转为脱离终端的后台守护进程继续抢卡，并将完整日志写入 `<state-dir>/logs/<job_id>.log`（默认 `vision_training/outputs/runtime_manager/logs/<job_id>.log`，已在 `.gitignore` 忽略范围内；也可用 `--log-file` 指定路径），分配成功后**保持实例持续存活**，直到用户显式执行 `release`。
+   - 传入 `--foreground` 可切回前台同步阻塞模式；传入 `--json` 时标准输出仅打印纯 JSON（后台模式输出任务元数据含 `job_id`/`pid`/`log_file`，前台模式输出标准化运行时信息并将进度重定向到 `stderr`）。
    ```bash
+   # 默认后台守护进程申请（推荐用于 V5E1/V6E1/A100 等稀缺卡长时间抢占）
    .venv/bin/python vision_training/colab_runtime_manager.py acquire \
      --accelerator <T4|L4|G4|A100|H100|V5E1|V6E1|NONE|AUTO> \
      [--high-mem] \
      [--runtime-id <id>] \
      [--wait-interval 30] [--wait-retries 50] [--wait-timeout 300] \
+     [--log-file <scratch_dir>/acquire.log] \
+     [--state-dir <state_dir>] \
      --out-file <scratch_dir>/colab_runtime.json \
      [--json]
+
+   # 查询后台抢卡任务状态与日志路径（acquire-status / 别名 jobs, status）
+   .venv/bin/python vision_training/colab_runtime_manager.py acquire-status [--running-only] [--json]
+   .venv/bin/python vision_training/colab_runtime_manager.py acquire-status <job_id> [--json]
+
+   # 停止正在等待/重试的后台抢卡进程（acquire --stop 或独立子命令 stop-acquire / stop / cancel-acquire）
+   .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop [--job-id <job_id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--json]
+   .venv/bin/python vision_training/colab_runtime_manager.py stop-acquire [<job_id>...] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--json]
    ```
-   - 传入 `--json` 时标准输出仅打印纯 JSON（重试与等待进度输出到 `stderr`），适合管道或自动化调用。
+   - 说明：`acquire --stop` 仅中止仍在等待/重试的后台申请进程（不会释放已经成功分配的实例；已分配实例仍需用 `release` 释放）。若当前存在多个运行中抢卡任务且未指定 `--job-id` / `--accelerator` / `--all`，会列出候选任务并报错提示。
 3. **列出当前活跃实例（`list` / 别名 `ls`）**：
    ```bash
    # 人类可读表格

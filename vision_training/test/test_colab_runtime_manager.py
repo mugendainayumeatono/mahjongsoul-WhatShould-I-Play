@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
@@ -78,6 +79,7 @@ class _MockColabManagerState:
         self.created_runtime_bodies: list[dict] = []
         self.created_runtime_queries: list[dict[str, list[str]]] = []
         self.create_runtime_responses: list[tuple[int, dict]] = []
+        self.sticky_create_runtime_response: tuple[int, dict] | None = None
         self.op_outcomes: list[dict] = []
         self.op_counter = 0
         self.created_counter = 0
@@ -259,6 +261,10 @@ def _make_mock_colab_server(state: _MockColabManagerState) -> ThreadingHTTPServe
                 state.created_runtime_queries.append(qs)
                 if state.create_runtime_responses:
                     code, resp_obj = state.create_runtime_responses.pop(0)
+                    self._send_json(code, resp_obj)
+                    return
+                if state.sticky_create_runtime_response is not None:
+                    code, resp_obj = state.sticky_create_runtime_response
                     self._send_json(code, resp_obj)
                     return
                 state.op_counter += 1
@@ -648,6 +654,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
+                    "--foreground",
                     "--accelerator",
                     "T4",
                     "--high-mem",
@@ -706,6 +713,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rc2, out2, err2 = self._run_cli(
                 [
                     "create",
+                    "--foreground",
                     "--accelerator",
                     "V5E1",
                     "--json",
@@ -726,6 +734,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rc3, out3, err3 = self._run_cli(
                 [
                     "acquire",
+                    "--foreground",
                     "--accelerator",
                     "AUTO",
                     "--json",
@@ -759,6 +768,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
                 rc, out, err = self._run_cli(
                     [
                         "acquire",
+                        "--foreground",
                         "--accelerator",
                         "V6E1",
                         "--wait-interval",
@@ -813,6 +823,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
+                    "--foreground",
                     "--accelerator",
                     "V6E1",
                     "--wait-retries",
@@ -847,6 +858,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rc2, _, err2 = self._run_cli(
                 [
                     "acquire",
+                    "--foreground",
                     "--accelerator",
                     "V6E1",
                     "--wait-interval",
@@ -875,6 +887,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             ["--accelerator", "T4", "--wait-interval", "inf"],
             ["--accelerator", "T4", "--wait-retries", "-1"],
             ["--accelerator", "   "],
+            [],
         )
         for flags in bad_arg_cases:
             self.state.calls.clear()
@@ -1385,10 +1398,11 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
                 acquired_file = tmp / "acquired_runtime.json"
                 listed_file = tmp / "listed_runtimes.json"
 
-                # 1) Acquire TPU runtime via colab_runtime_manager.main (--out-file + --json)
+                # 1) Acquire TPU runtime via colab_runtime_manager.main (--foreground --out-file + --json)
                 rc_acq, out_acq, err_acq = self._run_cli(
                     [
                         "acquire",
+                        "--foreground",
                         "--accelerator",
                         "V5E1",
                         "--out-file",
@@ -1588,6 +1602,367 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
                 self.assertEqual(json.loads(out_after), [])
         finally:
             ws.close()
+
+    def _cleanup_state_daemons(self, state_dir: Path) -> None:
+        """Ensure any background acquire daemon spawned in state_dir is terminated and reaped."""
+        if not state_dir.exists():
+            return
+        for rec in crm._list_job_records(state_dir, running_only=True):
+            pid = rec.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                crm._terminate_pid(pid, stop_timeout=1.0)
+
+    def test_acquire_daemon_default_writes_log_out_file_and_never_leaks_token(self) -> None:
+        secret_token = "tok-daemon-secret-never-leak"
+        self.state.sync_lifecycle_to_list = True
+        self.state.create_runtime_responses = [
+            (429, {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}}),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_dir = tmp / "rm_state"
+            log_file = tmp / "custom_logs" / "v5e1_acquire.log"
+            out_file = tmp / "acquired_daemon.json"
+            self.addCleanup(self._cleanup_state_daemons, state_dir)
+
+            rc, out, err = self._run_cli(
+                [
+                    "acquire",
+                    "--accelerator",
+                    "V5E1",
+                    "--wait-interval",
+                    "0.05",
+                    "--wait-retries",
+                    "5",
+                    "--state-dir",
+                    str(state_dir),
+                    "--log-file",
+                    str(log_file),
+                    "--out-file",
+                    str(out_file),
+                    "--json",
+                    "--access-token",
+                    secret_token,
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            launch_info = json.loads(out)
+            job_id = launch_info["job_id"]
+            self.assertIsInstance(launch_info["pid"], int)
+            self.assertEqual(launch_info["log_file"], str(log_file.resolve()))
+            self.assertEqual(launch_info["out_file"], str(out_file.resolve()))
+            self.assertNotIn(secret_token, out)
+            self.assertNotIn(secret_token, err)
+
+            # Poll acquire-status until daemon finishes provisioning
+            deadline = time.monotonic() + 10.0
+            status_rec = None
+            while time.monotonic() < deadline:
+                rc_st, out_st, err_st = self._run_cli(
+                    [
+                        "acquire-status",
+                        job_id,
+                        "--state-dir",
+                        str(state_dir),
+                        "--json",
+                    ]
+                )
+                self.assertEqual(rc_st, 0, msg=err_st)
+                status_rec = json.loads(out_st)
+                if status_rec["effective_status"] in ("succeeded", "failed", "stopped", "exited"):
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(status_rec)
+            self.assertEqual(status_rec["effective_status"], "succeeded", msg=str(status_rec))
+            self.assertFalse(status_rec["alive"])
+            self.assertEqual(status_rec["runtime"]["name"], "runtimes/rt-created-1")
+            self.assertEqual(status_rec["runtime"]["variant"], "TPU")
+            self.assertEqual(status_rec["runtime"]["accelerator"], "V5E1")
+            self.assertEqual(self.state.deleted_runtimes, [])
+
+            # Log file contains start, retry, and succeeded records without token
+            self.assertTrue(log_file.is_file())
+            log_text = log_file.read_text(encoding="utf-8")
+            self.assertIn("[START ", log_text)
+            self.assertIn("[Retry 1/5]", log_text)
+            self.assertIn("[SUCCEEDED ", log_text)
+            self.assertIn("runtimes/rt-created-1", log_text)
+            self.assertNotIn(secret_token, log_text)
+            self.assertNotIn("secret-proxy-token", log_text)
+
+            # State JSON also never leaks secrets
+            state_raw = Path(status_rec["state_file"]).read_text(encoding="utf-8")
+            self.assertNotIn(secret_token, state_raw)
+            self.assertNotIn("secret-proxy-token", state_raw)
+
+            # Saved --out-file feeds directly into start_training.resolve_existing_runtime
+            self.assertTrue(out_file.is_file())
+            rest_client = start_training.ColabRestClient(
+                access_token=secret_token,
+                base_url=self.base_url,
+            )
+            resolved = start_training.resolve_existing_runtime(rest_client, str(out_file))
+            self.assertEqual(resolved["name"], "runtimes/rt-created-1")
+
+    def test_acquire_stop_flag_and_stop_acquire_subcommand(self) -> None:
+        self.state.sticky_create_runtime_response = (
+            429,
+            {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}},
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_dir = tmp / "rm_state"
+            self.addCleanup(self._cleanup_state_daemons, state_dir)
+
+            # 1) Launch first retrying background acquire (human launch output)
+            rc1, out1, err1 = self._run_cli(
+                [
+                    "acquire",
+                    "--accelerator",
+                    "V5E1",
+                    "--wait-interval",
+                    "5",
+                    "--wait-retries",
+                    "50",
+                    "--state-dir",
+                    str(state_dir),
+                    "--access-token",
+                    "tok-stop-1",
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc1, 0, msg=err1)
+            self.assertIn("Started background Colab runtime acquisition daemon:", out1)
+            self.assertIn("acquire --stop --job-id", out1)
+
+            rc_list1, out_list1, _ = self._run_cli(
+                ["acquire-status", "--running-only", "--state-dir", str(state_dir), "--json"]
+            )
+            self.assertEqual(rc_list1, 0)
+            running_jobs = json.loads(out_list1)
+            self.assertEqual(len(running_jobs), 1)
+            job1_id = running_jobs[0]["job_id"]
+            job1_pid = running_jobs[0]["pid"]
+            job1_log = Path(running_jobs[0]["log_file"])
+            self.assertTrue(crm._is_pid_alive(job1_pid))
+
+            # 2) Stop single running job via `acquire --stop` without needing --job-id
+            rc_stop1, out_stop1, err_stop1 = self._run_cli(
+                [
+                    "acquire",
+                    "--stop",
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_stop1, 0, msg=err_stop1)
+            stop_payload1 = json.loads(out_stop1)
+            self.assertEqual(len(stop_payload1["stopped"]), 1)
+            self.assertEqual(stop_payload1["stopped"][0]["job_id"], job1_id)
+            self.assertEqual(stop_payload1["failed"], [])
+            self.assertFalse(crm._is_pid_alive(job1_pid))
+            self.assertEqual(self.state.deleted_runtimes, [])
+
+            rc_st1, out_st1, _ = self._run_cli(
+                ["acquire-status", job1_id, "--state-dir", str(state_dir), "--json"]
+            )
+            self.assertEqual(rc_st1, 0)
+            self.assertEqual(json.loads(out_st1)["effective_status"], "stopped")
+            self.assertIn("[STOPPED ", job1_log.read_text(encoding="utf-8"))
+
+            # Stopping an already-stopped job explicitly via stop-acquire reports already_stopped & exits 0
+            rc_again, out_again, err_again = self._run_cli(
+                ["stop-acquire", job1_id, "--state-dir", str(state_dir), "--json"]
+            )
+            self.assertEqual(rc_again, 0, msg=err_again)
+            again_payload = json.loads(out_again)
+            self.assertEqual(again_payload["stopped"], [])
+            self.assertEqual(len(again_payload["already_stopped"]), 1)
+            self.assertEqual(again_payload["already_stopped"][0]["job_id"], job1_id)
+
+            # 3) Launch two concurrent retrying daemons (V5E1 and L4)
+            rc_a, out_a, err_a = self._run_cli(
+                [
+                    "acquire",
+                    "--accelerator",
+                    "V5E1",
+                    "--wait-interval",
+                    "5",
+                    "--wait-retries",
+                    "50",
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                    "--access-token",
+                    "tok-a",
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc_a, 0, msg=err_a)
+            job_a = json.loads(out_a)["job_id"]
+
+            rc_b, out_b, err_b = self._run_cli(
+                [
+                    "acquire",
+                    "--accelerator",
+                    "L4",
+                    "--wait-interval",
+                    "5",
+                    "--wait-retries",
+                    "50",
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                    "--access-token",
+                    "tok-b",
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc_b, 0, msg=err_b)
+            job_b = json.loads(out_b)["job_id"]
+
+            # Ambiguous `acquire --stop` without --job-id or --all fails with exit 1 listing candidates
+            rc_ambig, _, err_ambig = self._run_cli(
+                ["acquire", "--stop", "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_ambig, 1)
+            self.assertIn(job_a, err_ambig)
+            self.assertIn(job_b, err_ambig)
+
+            # Filtered `acquire --stop --accelerator L4` stops only job_b
+            rc_filt, out_filt, err_filt = self._run_cli(
+                ["acquire", "--stop", "--accelerator", "L4", "--state-dir", str(state_dir), "--json"]
+            )
+            self.assertEqual(rc_filt, 0, msg=err_filt)
+            filt_payload = json.loads(out_filt)
+            self.assertEqual([x["job_id"] for x in filt_payload["stopped"]], [job_b])
+
+            # `stop-acquire --all` stops the remaining job_a (human output)
+            rc_all, out_all, err_all = self._run_cli(
+                ["stop", "--all", "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_all, 0, msg=err_all)
+            self.assertIn(job_a, out_all)
+
+            # Stopping when 0 jobs running returns exit 0 cleanly
+            rc_none, out_none, _ = self._run_cli(["stop-acquire", "--state-dir", str(state_dir)])
+            self.assertEqual(rc_none, 0)
+            self.assertIn("No running acquire daemon jobs found", out_none)
+
+    def test_acquire_daemon_failure_records_error_in_log_and_state(self) -> None:
+        self.state.sticky_create_runtime_response = (
+            403,
+            {"error": {"code": 403, "message": "Permission denied for resource"}},
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir) / "rm_state"
+            self.addCleanup(self._cleanup_state_daemons, state_dir)
+
+            rc, out, err = self._run_cli(
+                [
+                    "acquire",
+                    "--accelerator",
+                    "V6E1",
+                    "--wait-retries",
+                    "5",
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                    "--access-token",
+                    "tok-403",
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            job_id = json.loads(out)["job_id"]
+
+            deadline = time.monotonic() + 10.0
+            rec = None
+            while time.monotonic() < deadline:
+                rc_st, out_st, _ = self._run_cli(
+                    ["acquire-status", job_id, "--state-dir", str(state_dir), "--json"]
+                )
+                self.assertEqual(rc_st, 0)
+                rec = json.loads(out_st)
+                if rec["effective_status"] in ("succeeded", "failed", "stopped", "exited"):
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["effective_status"], "failed", msg=str(rec))
+            self.assertFalse(rec["alive"])
+            self.assertIn("HTTP 403", rec["error"])
+            log_text = Path(rec["log_file"]).read_text(encoding="utf-8")
+            self.assertIn("[ERROR ", log_text)
+            self.assertIn("HTTP 403", log_text)
+
+    def test_acquire_stop_and_daemon_flag_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir) / "rm_state"
+            bad_cases = (
+                ["acquire", "--stop", "--foreground", "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--out-file", str(Path(tmpdir) / "x.json"), "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--high-mem", "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--runtime-id", "abc", "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--log-file", str(Path(tmpdir) / "x.log"), "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--all", "--job-id", "j1", "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--job-id", "j1", "--accelerator", "T4", "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--stop-timeout", "0", "--state-dir", str(state_dir)],
+                ["acquire", "--stop", "--job-id", "does-not-exist", "--state-dir", str(state_dir)],
+                ["acquire", "--accelerator", "T4", "--all", "--state-dir", str(state_dir)],
+                ["acquire", "--accelerator", "T4", "--job-id", "j1", "--state-dir", str(state_dir)],
+                ["stop-acquire", "--all", "j1", "--state-dir", str(state_dir)],
+                ["stop-acquire", "j1", "--accelerator", "T4", "--state-dir", str(state_dir)],
+                ["stop-acquire", "--stop-timeout", "-1", "--state-dir", str(state_dir)],
+                ["acquire-status", "missing-job", "--state-dir", str(state_dir)],
+            )
+            for argv in bad_cases:
+                rc, _, err = self._run_cli(argv)
+                self.assertEqual(rc, 1, msg=f"Expected rc=1 for argv={argv}")
+                self.assertIn("ERROR:", err, msg=f"Expected ERROR message for argv={argv}")
+
+    def test_acquire_foreground_with_log_file_and_status_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fg_log = tmp / "fg" / "acquire_fg.log"
+            state_dir = tmp / "empty_state"
+            rc, out, err = self._run_cli(
+                [
+                    "acquire",
+                    "--foreground",
+                    "--accelerator",
+                    "T4",
+                    "--log-file",
+                    str(fg_log),
+                    "--json",
+                    "--access-token",
+                    "tok-fg",
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["name"], "runtimes/rt-created-1")
+            self.assertTrue(fg_log.is_file())
+            fg_log_text = fg_log.read_text(encoding="utf-8")
+            self.assertIn("Provisioning Colab runtime", fg_log_text)
+            self.assertIn("runtimes/rt-created-1", fg_log_text)
+
+            rc_empty, out_empty, _ = self._run_cli(["acquire-status", "--state-dir", str(state_dir)])
+            self.assertEqual(rc_empty, 0)
+            self.assertIn("No acquire daemon jobs found.", out_empty)
 
 
 if __name__ == "__main__":
