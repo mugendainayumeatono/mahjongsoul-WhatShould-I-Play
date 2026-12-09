@@ -2675,6 +2675,258 @@ def provision_runtime_with_wait(
     raise AssertionError("Unreachable: provision_runtime_with_wait loop exited without return or raise")
 
 
+def _iter_runtime_spec_dicts(runtime: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return candidate dicts that may hold runtime spec metadata in priority order."""
+    if not isinstance(runtime, dict):
+        return []
+    candidates: List[Dict[str, Any]] = []
+    for container_key in ("runtimeSpec", "spec", "key"):
+        sub = runtime.get(container_key)
+        if isinstance(sub, dict):
+            nested_key = sub.get("key")
+            if isinstance(nested_key, dict):
+                candidates.append(nested_key)
+            candidates.append(sub)
+    candidates.append(runtime)
+    return candidates
+
+
+def _extract_runtime_accelerator(runtime: Dict[str, Any]) -> str:
+    """Extract normalized uppercase accelerator name (e.g. 'T4', 'V5E1', 'NONE') from a runtime dict."""
+    for spec in _iter_runtime_spec_dicts(runtime):
+        for field in ("accelerator", "acceleratorType"):
+            val = str(spec.get(field) or "").strip().upper()
+            if val and val != "ACCELERATOR_UNSPECIFIED":
+                return val
+    return ""
+
+
+def _extract_runtime_variant(runtime: Dict[str, Any]) -> str:
+    """Extract normalized runtime variant ('GPU', 'TPU', 'CPU') from a Colab runtime payload."""
+    for spec in _iter_runtime_spec_dicts(runtime):
+        raw_var = str(spec.get("variant") or "").strip().upper()
+        if raw_var.startswith("VARIANT_"):
+            raw_var = raw_var[len("VARIANT_") :]
+        if raw_var and raw_var != "UNSPECIFIED":
+            return raw_var
+
+    accel = _extract_runtime_accelerator(runtime)
+    if accel:
+        if accel == "NONE":
+            return "CPU"
+        if (
+            accel in _KNOWN_TPU_ACCELERATORS
+            or accel.startswith("TPU")
+            or bool(re.match(r"^V\d+[A-Z_-]", accel))
+        ):
+            return "TPU"
+        return "GPU"
+    return "GPU"
+
+
+def _has_runtime_spec_metadata(runtime: Dict[str, Any]) -> bool:
+    """Return True if runtime contains explicit accelerator or non-unspecified variant metadata."""
+    if _extract_runtime_accelerator(runtime):
+        return True
+    for spec in _iter_runtime_spec_dicts(runtime):
+        raw_var = str(spec.get("variant") or "").strip().upper()
+        if raw_var and raw_var not in ("UNSPECIFIED", "VARIANT_UNSPECIFIED"):
+            return True
+    return False
+
+
+def _merge_runtime_metadata(
+    primary: Dict[str, Any],
+    fallback: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Preserve fallback spec metadata only when the primary runtime payload omits it."""
+    merged = dict(primary)
+    if isinstance(fallback, dict) and not _has_runtime_spec_metadata(merged):
+        for key in ("runtimeSpec", "spec", "key", "variant", "accelerator", "acceleratorType", "shape"):
+            if not merged.get(key) and fallback.get(key):
+                merged[key] = fallback[key]
+    return merged
+
+
+def _format_runtime_candidate(runtime: Dict[str, Any]) -> str:
+    """Format a runtime dict concisely as '<name> (accelerator=<X>, variant=<Y>)' for error messages."""
+    name = str(runtime.get("name") or "").strip()
+    if not name:
+        raw_id = str(runtime.get("runtime_id") or runtime.get("runtimeId") or "").strip()
+        name = ColabRestClient._normalize_runtime_name(raw_id) if raw_id else "<unnamed>"
+    accel = _extract_runtime_accelerator(runtime) or "UNKNOWN"
+    variant = _extract_runtime_variant(runtime)
+    return f"{name} (accelerator={accel}, variant={variant})"
+
+
+def _validate_resolved_runtime(runtime: Any, requested_ref: str) -> Dict[str, Any]:
+    """Validate that a resolved runtime payload contains non-empty name and connectionInfo."""
+    if not isinstance(runtime, dict):
+        raise ColabApiError(
+            f"Colab API returned unexpected runtime payload for '{requested_ref}': {runtime!r}"
+        )
+    name = str(runtime.get("name") or "").strip()
+    if not name:
+        raise ColabApiError(
+            f"Resolved Colab runtime for '{requested_ref}' is missing required 'name' field."
+        )
+    conn = runtime.get("connectionInfo")
+    if not isinstance(conn, dict):
+        raise ColabApiError(
+            f"Resolved Colab runtime '{name}' is missing required 'connectionInfo' field."
+        )
+    url = str(conn.get("url") or conn.get("proxyUrl") or "").strip()
+    token = str(conn.get("token") or "").strip()
+    if not url or not token:
+        raise ColabApiError(
+            f"Resolved Colab runtime '{name}' has incomplete connectionInfo (missing url or token)."
+        )
+    return runtime
+
+
+def _extract_runtime_name_from_entry(entry: Dict[str, Any], source_label: str) -> str:
+    """Extract and normalize a Colab runtime resource name from a JSON runtime dict."""
+    raw_name = str(entry.get("name") or "").strip()
+    if raw_name:
+        return ColabRestClient._normalize_runtime_name(raw_name)
+    raw_id = str(entry.get("runtime_id") or entry.get("runtimeId") or "").strip()
+    if raw_id:
+        return ColabRestClient._normalize_runtime_name(raw_id)
+    raise ColabApiError(
+        f"Runtime info file '{source_label}' does not contain a 'name' or 'runtime_id' field."
+    )
+
+
+def _load_runtime_entry_from_json_file(json_path: Path) -> Dict[str, Any]:
+    """Load a single runtime record from a JSON file created by colab_runtime_manager.py."""
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ColabApiError(f"Failed to parse runtime info file '{json_path}': {exc}") from exc
+
+    entries: Optional[List[Any]] = None
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        if "runtimes" in payload and not (
+            payload.get("name") or payload.get("runtime_id") or payload.get("runtimeId")
+        ):
+            raw_runtimes = payload.get("runtimes")
+            if not isinstance(raw_runtimes, list):
+                raise ColabApiError(
+                    f"Runtime info file '{json_path}' has invalid 'runtimes' field (expected a list)."
+                )
+            entries = raw_runtimes
+        else:
+            return payload
+    else:
+        raise ColabApiError(
+            f"Unsupported runtime info JSON format in '{json_path}': expected a runtime object or list."
+        )
+
+    if len(entries) == 0:
+        raise ColabApiError(
+            f"Runtime info file '{json_path}' contains 0 runtimes. "
+            "Allocate one with 'vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>' "
+            "or pass an explicit --existing-runtime <name>."
+        )
+
+    dict_entries: List[Dict[str, Any]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ColabApiError(
+                f"Runtime info file '{json_path}' contains a non-object runtime entry: {item!r}"
+            )
+        dict_entries.append(item)
+
+    if len(dict_entries) > 1:
+        candidates = ", ".join(_format_runtime_candidate(rt) for rt in dict_entries)
+        raise ColabApiError(
+            f"Runtime info file '{json_path}' contains {len(dict_entries)} runtimes: {candidates}. "
+            "Specify an explicit runtime name via --existing-runtime <name>."
+        )
+    return dict_entries[0]
+
+
+def resolve_existing_runtime(
+    rest_client: ColabRestClient,
+    existing_runtime: str,
+    *,
+    accelerator_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve an existing Colab runtime by name/ID, JSON file, or 'auto' without provisioning."""
+    raw_spec = str(existing_runtime or "").strip()
+    if not raw_spec:
+        raise ColabApiError("Existing runtime identifier must not be empty.")
+
+    if raw_spec.lower() == "auto":
+        norm_filter: Optional[str] = None
+        if accelerator_filter is not None:
+            cleaned_filter = str(accelerator_filter).strip().upper()
+            if cleaned_filter and cleaned_filter not in ("AUTO", "ANY"):
+                norm_filter = cleaned_filter
+
+        listed = [rt for rt in rest_client.list_runtimes() if isinstance(rt, dict)]
+        if norm_filter:
+            matched = [rt for rt in listed if _extract_runtime_accelerator(rt) == norm_filter]
+        else:
+            matched = listed
+
+        if len(matched) == 0:
+            if norm_filter:
+                existing_desc = (
+                    f" Available runtimes: {', '.join(_format_runtime_candidate(rt) for rt in listed)}."
+                    if listed
+                    else " No active Colab runtimes are currently running."
+                )
+                raise ColabApiError(
+                    f"No existing Colab runtime found matching accelerator={norm_filter}.{existing_desc} "
+                    f"Allocate one with: vision_training/colab_runtime_manager.py acquire --accelerator {norm_filter}"
+                )
+            raise ColabApiError(
+                "No existing Colab runtime found. "
+                "Allocate one with: vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>"
+            )
+
+        if len(matched) > 1:
+            candidates = ", ".join(_format_runtime_candidate(rt) for rt in matched)
+            filter_note = f" matching accelerator={norm_filter}" if norm_filter else ""
+            raise ColabApiError(
+                f"Multiple existing Colab runtimes found{filter_note} ({len(matched)}): {candidates}. "
+                "Specify an explicit runtime via --existing-runtime <name>."
+            )
+
+        selected = matched[0]
+        selected_name = _extract_runtime_name_from_entry(selected, "list_runtimes()")
+        fetched = rest_client.get_runtime(selected_name)
+        merged = _merge_runtime_metadata(fetched if isinstance(fetched, dict) else {}, selected)
+        return _validate_resolved_runtime(merged, selected_name)
+
+    candidate_path = Path(raw_spec).expanduser()
+    is_json_suffix = raw_spec.lower().endswith(".json")
+    resolved_file: Optional[Path] = None
+    if candidate_path.is_file():
+        resolved_file = candidate_path
+    elif is_json_suffix and not candidate_path.is_absolute():
+        repo_candidate = (get_repo_root() / candidate_path).resolve()
+        if repo_candidate.is_file():
+            resolved_file = repo_candidate
+
+    if resolved_file is not None:
+        entry = _load_runtime_entry_from_json_file(resolved_file)
+        target_name = _extract_runtime_name_from_entry(entry, str(resolved_file))
+        fetched = rest_client.get_runtime(target_name)
+        merged = _merge_runtime_metadata(fetched if isinstance(fetched, dict) else {}, entry)
+        return _validate_resolved_runtime(merged, target_name)
+
+    if is_json_suffix:
+        raise ColabApiError(f"Runtime info file not found: {candidate_path}")
+
+    norm_name = rest_client._normalize_runtime_name(raw_spec)
+    fetched = rest_client.get_runtime(norm_name)
+    return _validate_resolved_runtime(fetched, norm_name)
+
+
 def run_colab_rest_training(
     *,
     bundle_path: Path,
@@ -2690,6 +2942,8 @@ def run_colab_rest_training(
     quota_project: Optional[str] = None,
     api_base_url: str = COLAB_API_BASE,
     runtime_name: Optional[str] = None,
+    existing_runtime: Optional[str] = None,
+    existing_runtime_accelerator_filter: Optional[str] = None,
     runtime_id: Optional[str] = None,
     keep_runtime: bool = False,
     run_remote_tests: bool = False,
@@ -2705,6 +2959,14 @@ def run_colab_rest_training(
     """Provision/connect to a Colab runtime via REST API, train remotely, and download outputs."""
     if not run_remote_tests and not (config_path and str(config_path).strip()):
         raise ValueError("config_path is required when run_remote_tests is False.")
+    existing_spec = existing_runtime.strip() if isinstance(existing_runtime, str) else ""
+    legacy_runtime_name = runtime_name.strip() if isinstance(runtime_name, str) else ""
+    if existing_runtime is not None and not existing_spec:
+        raise ValueError("existing_runtime must not be empty.")
+    if existing_spec and legacy_runtime_name:
+        raise ValueError("Cannot specify both existing_runtime and runtime_name.")
+    target_existing_runtime = existing_spec or legacy_runtime_name or None
+
     stage = format_training_stages(stage)
     norm_mount = normalize_drive_mount_method(drive_mount_method)
     norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
@@ -2733,24 +2995,20 @@ def run_colab_rest_training(
     jupyter: Optional[ColabJupyterClient] = None
 
     effective_variant = "GPU"
-    if runtime_name and runtime_name.strip():
-        print(f"Connecting to existing Colab runtime: {runtime_name.strip()}")
-        runtime = rest_client.get_runtime(runtime_name.strip())
-        rt_var = str((runtime.get("runtimeSpec") or {}).get("variant") or "").strip().upper()
-        if rt_var.startswith("VARIANT_"):
-            effective_variant = rt_var[len("VARIANT_") :]
-        elif rt_var:
-            effective_variant = rt_var
+    if target_existing_runtime is not None:
+        print(f"Connecting to existing Colab runtime: {target_existing_runtime}")
+        runtime = resolve_existing_runtime(
+            rest_client,
+            target_existing_runtime,
+            accelerator_filter=existing_runtime_accelerator_filter,
+        )
+        effective_variant = _extract_runtime_variant(runtime)
     else:
         spec_key = rest_client.select_runtime_spec(
             accelerator=accelerator,
             high_mem=high_mem,
         )
-        rt_var = str(spec_key.get("variant") or "").strip().upper()
-        if rt_var.startswith("VARIANT_"):
-            effective_variant = rt_var[len("VARIANT_") :]
-        elif rt_var:
-            effective_variant = rt_var
+        effective_variant = _extract_runtime_variant({"runtimeSpec": spec_key})
         runtime = provision_runtime_with_wait(
             rest_client,
             spec_key,
@@ -2761,7 +3019,11 @@ def run_colab_rest_training(
         created_by_us = True
 
     active_runtime_name = str(runtime.get("name") or "")
-    print(f"Active Colab runtime: {active_runtime_name}")
+    active_accel = _extract_runtime_accelerator(runtime)
+    if active_accel:
+        print(f"Active Colab runtime: {active_runtime_name} ({effective_variant} / {active_accel})")
+    else:
+        print(f"Active Colab runtime: {active_runtime_name}")
 
     try:
         jupyter = ColabJupyterClient(rest_client=rest_client, runtime=runtime)
@@ -2843,6 +3105,11 @@ def run_colab_rest_training(
                     f"WARNING: Failed to delete Colab runtime '{active_runtime_name}': {exc}",
                     file=sys.stderr,
                 )
+        elif not created_by_us and active_runtime_name:
+            print(
+                f"Keeping externally managed Colab runtime alive: {active_runtime_name} "
+                f"(release via vision_training/colab_runtime_manager.py release {active_runtime_name})"
+            )
 
 
 def run_local_training(
@@ -2885,6 +3152,30 @@ def run_local_training(
     print("Running local training:", " ".join(cmd))
     completed = subprocess.run(cmd, cwd=str(repo_root), check=False)
     return int(completed.returncode)
+
+
+class _TrackExplicitAction(argparse.Action):
+    """Argparse action that stores the option value and records explicit CLI usage."""
+
+    def __init__(
+        self,
+        option_strings: List[str],
+        dest: str,
+        explicit_dest: str,
+        **kwargs: Any,
+    ) -> None:
+        self.explicit_dest = explicit_dest
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self.explicit_dest, True)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -2940,12 +3231,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--accelerator",
+        action=_TrackExplicitAction,
+        explicit_dest="accelerator_explicit",
         default="T4",
         help=(
             "Colab accelerator name matching --list-specs: "
             "T4, L4, G4, A100, H100 (GPU), V5E1, V6E1 (TPU), NONE (CPU), or AUTO (default: T4)."
         ),
     )
+    parser.set_defaults(accelerator_explicit=False)
     parser.add_argument(
         "--high-mem",
         action="store_true",
@@ -2970,6 +3264,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--api-base-url",
         default=COLAB_API_BASE,
         help=f"Colab REST API base URL (default: {COLAB_API_BASE}).",
+    )
+    parser.add_argument(
+        "--existing-runtime",
+        default=None,
+        help=(
+            "Reuse an existing pre-allocated Colab runtime without provisioning or auto-releasing it. "
+            "Accepts a resource name (runtimes/<id>), bare runtime ID (<id>), path to a JSON file "
+            "saved by vision_training/colab_runtime_manager.py (acquire/list --out-file), or 'auto' "
+            "to select the unique active runtime (filtered by --accelerator only when explicitly passed)."
+        ),
     )
     parser.add_argument(
         "--runtime-name",
@@ -3087,6 +3391,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
+    if args.existing_runtime is not None and not args.existing_runtime.strip():
+        print("ERROR: --existing-runtime must not be empty.", file=sys.stderr)
+        return 1
+    if args.runtime_name is not None and not args.runtime_name.strip():
+        print("ERROR: --runtime-name must not be empty.", file=sys.stderr)
+        return 1
+    if args.existing_runtime and args.runtime_name:
+        print(
+            "ERROR: Cannot specify both --existing-runtime and --runtime-name. "
+            "Pass only one of them.",
+            file=sys.stderr,
+        )
+        return 1
+    if (args.existing_runtime or args.runtime_name) and not args.package_only and args.target != "colab":
+        print(
+            "ERROR: --existing-runtime and --runtime-name require --target colab.",
+            file=sys.stderr,
+        )
+        return 1
+
     if args.run_remote_tests and not args.package_only and args.target != "colab":
         print(
             "ERROR: --run-remote-tests requires --target colab.",
@@ -3202,6 +3526,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.target == "colab":
+        existing_runtime_accel_filter: Optional[str] = None
+        if getattr(args, "accelerator_explicit", False):
+            accel_up = str(args.accelerator or "").strip().upper()
+            if accel_up and accel_up not in ("AUTO", "ANY"):
+                existing_runtime_accel_filter = accel_up
         try:
             return run_colab_rest_training(
                 bundle_path=bundle_path,
@@ -3217,6 +3546,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 quota_project=args.quota_project,
                 api_base_url=args.api_base_url,
                 runtime_name=args.runtime_name,
+                existing_runtime=args.existing_runtime,
+                existing_runtime_accelerator_filter=existing_runtime_accel_filter,
                 runtime_id=args.runtime_id,
                 keep_runtime=args.keep_runtime,
                 run_remote_tests=args.run_remote_tests,

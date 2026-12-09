@@ -9,7 +9,8 @@
 ```text
 vision_training/
 ├── README.md                        # 本说明文档（目录结构、性能剖析与优化路线、参数详解及清洗工具）
-├── start_training.py                # 统一训练启动器（本地 / Colab REST API 自动打包与调度）
+├── start_training.py                # 统一训练启动器（本地 / Colab REST API 自动打包、调度与 --existing-runtime 复用）
+├── colab_runtime_manager.py         # Colab 算力生命周期管理工具（specs / acquire / list / get / release）
 ├── train_cnn.py                     # PyTorch 训练与 ONNX (opset 13) 导出主脚本
 ├── infer_screenshot.py              # 本地 ONNX 截图推理验证工具（detector / hybrid / locator）
 ├── clean_dataset.py                 # 数据集清洗工具（视觉相似度去重与逆时针 90° 横置增强）
@@ -29,6 +30,7 @@ vision_training/
 │   ├── __init__.py
 │   ├── test_cnn_pipeline.py         # 数据集扫描、模型前向/导出、包结构集成测试
 │   ├── test_clean_dataset.py        # 数据清洗、相似度计算与左旋增强测试
+│   ├── test_colab_runtime_manager.py # Colab 算力管理 CLI（acquire/list/get/release/specs）模拟测试
 │   └── test_start_training.py       # 打包逻辑、参数透传、rclone 与 Colab REST API 模拟测试
 ├── data_set/                        # 本地真实切片与整桌背景目录（图片默认 gitignored，保留 .gitkeep）
 │   └── table/                       # 整桌无标注窗口原图（scan_tile_dataset 会忽略此目录）
@@ -222,7 +224,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 > **代码与数据分离设计**：
 > `build_training_bundle()` 生成的 `vision_training/build/mahjong_cnn_bundle.zip` 仅包含训练代码、`configs/`、`test/` 与样本图（**不包含**根目录 `mahjongsoul_advisor.py` 与 `data_set/` 图片，也不含本地敏感凭据）。训练图片建议提前打包上传至 Google Drive 的 `data_set.zip`，通过 `--drive-mount-method rclone` 拉取至云端本地 SSD 训练，结束后将 `outputs/` 回传 Drive 并下载回本地。
 
-#### 完整 CLI 参数列表（共 25 个选项）
+#### 完整 CLI 参数列表（共 27 个选项）
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -233,15 +235,16 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 | `--build-dir <dir>` | `vision_training/build` | 打包输出目录（存放 `mahjong_cnn_bundle.zip`） |
 | `--output-dir <dir>` | `vision_training/outputs` | 训练结果本地保存目录 |
 | `--package-only` | `False` | 仅打包生成 `mahjong_cnn_bundle.zip`，不执行实际训练 |
-| `--accelerator <spec>` | `T4` | Colab 加速器规格：GPU（`T4`、`L4`、`G4`、`A100`、`H100`）、TPU（`V5E1`、`V6E1`）、CPU（`NONE`）或自动选型（`AUTO`：按 `T4 > L4 > G4 > A100 > H100 > V6E1 > V5E1` 顺序探测可用配额） |
+| `--accelerator <spec>` | `T4` | Colab 加速器规格：GPU（`T4`、`L4`、`G4`、`A100`、`H100`）、TPU（`V5E1`、`V6E1`）、CPU（`NONE`）或自动选型（`AUTO`：按 `L4 > T4 > G4 > A100 > H100 > V5E1 > V6E1` 顺序探测可用配额） |
 | `--high-mem` | `False` | 申请高内存（High-RAM）Colab 运行时 |
 | `--access-token <str>` | `None` | 手动传入 Google OAuth2 Access Token |
 | `--token-file <path>` | `None` | 包含 Access Token 的文本文件（或配合 `GOOGLE_OAUTH_ACCESS_TOKEN` / ADC / `gcloud auth print-access-token`） |
 | `--quota-project <id>` | `None` | GCP Quota Project ID（与 `--token-file` / ADC 配合使用） |
 | `--api-base-url <url>` | Colab 官方 API | 自定义 Colab API Endpoint（调试或代理用） |
-| `--runtime-name <name>` | `None` | 复用或指定已有的 Colab 运行时名称 |
-| `--runtime-id <id>` | `None` | 复用已有运行时 ID（如 `projects/.../locations/.../runtimes/...`） |
-| `--keep-runtime` | `False` | 训练完成后保留 Colab 运行时不主动释放 |
+| `--existing-runtime <target>` | `None` | 复用由 `colab_runtime_manager.py` 预分配的 Colab 实例：支持 `runtimes/<id>`、裸 `<id>`、`--out-file` 导出的 JSON 文件（单对象或 1 元素数组）或 `auto`（自动匹配唯一活跃实例；仅在显式传非 `AUTO` 的 `--accelerator` 时按型号过滤）。不新申请卡且无论训练成败**绝不自动释放**；与 `--runtime-name` 互斥且不可用于 `--target local` |
+| `--runtime-name <name>` | `None` | 向后兼容参数：复用已有 Colab 运行时名称（行为同 `--existing-runtime`，不新申请也不自动释放；不可与 `--existing-runtime` 同时传入） |
+| `--runtime-id <id>` | `None` | 新建 Colab 运行时可选指定的 RFC-1034 `runtimeId` |
+| `--keep-runtime` | `False` | 训练完成后保留新申请的 Colab 运行时不主动释放 |
 | `--list-specs` | `False` | 查询当前账号在 Colab 上实际可用的 GPU/TPU 规格并退出（无需 `--config`） |
 | `--run-remote-tests` | `False` | 在云端训练开始前先运行 `vision_training/test` 单元测试 |
 | `--timeout <sec>` | `7200.0` | 单次远程等待超时时间（秒） |
@@ -279,6 +282,60 @@ python vision_training/start_training.py --target local --config vision_training
 #### Colab 网页端手动训练 (`colab_train_cnn.ipynb`)
 
 如果不使用 REST API 命令行调度，也可在 Google Colab 网页打开 [colab_train_cnn.ipynb](colab_train_cnn.ipynb)，挂载 Google Drive 后直接依次执行 Cell（挂载 Drive -> 配置依赖与解压数据集 -> 运行 `train_cnn.py` -> 回传 ONNX 与日志）。
+
+---
+
+### 4.4 `colab_runtime_manager.py` — Colab 算力管理与 `--existing-runtime` 复用工作流
+
+当需要在稀缺加速器（如 `V5E1`、`V6E1`、`A100`）上进行多轮训练、调参或排障时，可使用独立 CLI 工具 `vision_training/colab_runtime_manager.py` 将“申请/持有算力”与“执行训练”解耦：先申请并保留实例，再通过 `start_training.py --existing-runtime` 反复复用，最后按需显式释放。
+
+所有子命令均支持与 `start_training.py` 一致的认证与端点参数：`--access-token`、`--token-file`、`--quota-project`、`--api-base-url`。
+
+| 子命令（别名） | 核心参数与用途 |
+| :--- | :--- |
+| `specs`（`list-specs`） | `[--json]` — 查询当前账号可用的 Colab 运行时规格 |
+| `acquire`（`create`） | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 30]`、`[--wait-retries 50]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--json]` — 复用与 `start_training.py` 相同的选型与缺货等待重试逻辑申请实例，**保持存活直至显式 `release`** |
+| `list`（`ls`） | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；支持表格、JSON 数组或逐行 `runtimes/<id>`（`--names-only`） |
+| `get`（`inspect`） | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--json]` — 查询单个实例的状态与连接信息 |
+| `release`（`delete`） | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--json]` — 释放指定实例或全部匹配实例（目标参数与 `--all` 互斥） |
+
+#### 典型预分配 + 复用训练示例
+
+```bash
+# 1. 查询可用规格与当前活跃实例
+.venv/bin/python vision_training/colab_runtime_manager.py specs
+.venv/bin/python vision_training/colab_runtime_manager.py list
+
+# 2. 申请并保留一台 V5E1 实例，将标准化元数据保存到仓库外临时文件（勿提交到 git）
+.venv/bin/python vision_training/colab_runtime_manager.py acquire \
+  --accelerator V5E1 \
+  --wait-interval 30 --wait-retries 50 \
+  --out-file /tmp/colab_runtime.json
+
+# 3. 查看该实例状态
+.venv/bin/python vision_training/colab_runtime_manager.py get /tmp/colab_runtime.json
+
+# 4. 在已有实例上运行训练（支持 runtimes/<id>、裸 ID、JSON 文件或 auto）
+.venv/bin/python vision_training/start_training.py \
+  --config vision_training/configs/smoke.json \
+  --stage tile \
+  --drive-mount-method rclone \
+  --existing-runtime /tmp/colab_runtime.json
+
+# 或直接按资源名 / auto 连接唯一活跃实例（未显式传 --accelerator 时不会按默认 T4 过滤）
+.venv/bin/python vision_training/start_training.py \
+  --config vision_training/configs/full.json \
+  --stage locator \
+  --drive-mount-method rclone \
+  --existing-runtime auto
+
+# 5. 全部训练完成后显式释放算力（避免配额持续消耗）
+.venv/bin/python vision_training/colab_runtime_manager.py release /tmp/colab_runtime.json
+# 或批量释放全部活跃实例：
+.venv/bin/python vision_training/colab_runtime_manager.py release --all
+```
+
+> **生命周期契约**：使用 `--existing-runtime`（或向后兼容的 `--runtime-name`）时，`start_training.py` **绝不会新申请实例**，且无论训练成功或失败都**绝不会删除/释放该实例**——仅关闭本次临时 Jupyter session，并打印 `Keeping externally managed Colab runtime alive: <name> (release via vision_training/colab_runtime_manager.py release <name>)`。请务必在不再需要算力时通过 `colab_runtime_manager.py release` 手动释放，并确保 `--out-file` 生成的 JSON 不落入 Git 仓库。
 
 ---
 
@@ -389,6 +446,9 @@ python vision_training/start_training.py --target local --config vision_training
 ```powershell
 # 运行数据清洗与横置增强工具单元测试
 .venv\Scripts\python.exe -m unittest -v vision_training/test/test_clean_dataset.py
+
+# 运行 Colab 算力管理 CLI 单元测试
+.venv\Scripts\python.exe -m unittest -v vision_training/test/test_colab_runtime_manager.py
 
 # 运行 start_training（打包逻辑 / 参数传递 / rclone / Colab API Mock）测试
 .venv\Scripts\python.exe -m unittest -v vision_training/test/test_start_training.py

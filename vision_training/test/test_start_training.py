@@ -252,6 +252,8 @@ class _MockColabState:
         self.create_runtime_responses: list[tuple[int, dict]] = []
         self.op_outcomes: list[dict] = []
         self.op_counter = 0
+        self.listed_runtimes: list[dict] | None = None
+        self.runtime_details: dict[str, dict] = {}
         self.specs_payload = [
             {
                 "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
@@ -329,6 +331,9 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 return
 
             if parsed.path == "/v1beta/runtimes":
+                if state.listed_runtimes is not None:
+                    self._send_json(200, {"runtimes": state.listed_runtimes})
+                    return
                 self._send_json(
                     200,
                     {
@@ -352,20 +357,24 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 rt_name = parsed.path[len("/v1beta/") :]
                 tok = state.refreshed_token if state.require_token_refresh_once else state.proxy_token
                 state.proxy_token = tok
-                self._send_json(
-                    200,
-                    {
-                        "name": rt_name,
-                        "connectionInfo": {
-                            "url": f"http://127.0.0.1:{self.server.server_port}",
-                            "proxyWsUrl": f"ws://127.0.0.1:{state.ws_port}",
-                            "token": tok,
-                            "expireTime": (
-                                datetime.now(timezone.utc) + timedelta(hours=1)
-                            ).isoformat().replace("+00:00", "Z"),
-                        },
+                payload: dict = {
+                    "name": rt_name,
+                    "connectionInfo": {
+                        "url": f"http://127.0.0.1:{self.server.server_port}",
+                        "proxyWsUrl": f"ws://127.0.0.1:{state.ws_port}",
+                        "token": tok,
+                        "expireTime": (
+                            datetime.now(timezone.utc) + timedelta(hours=1)
+                        ).isoformat().replace("+00:00", "Z"),
                     },
-                )
+                }
+                override = state.runtime_details.get(rt_name)
+                if isinstance(override, dict):
+                    payload.update(override)
+                    if override.get("_omit_connection_info"):
+                        payload.pop("connectionInfo", None)
+                        payload.pop("_omit_connection_info", None)
+                self._send_json(200, payload)
                 return
 
             if parsed.path == "/v1/operations/op-123:wait":
@@ -2642,6 +2651,619 @@ class TestColabRestApiLauncher(unittest.TestCase):
             with self.assertRaises(start_training.ColabApiError) as ctx:
                 same_client.get_subscription()
             self.assertEqual(ctx.exception.status_code, 401)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_extract_runtime_variant_variants_and_inference(self) -> None:
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"runtimeSpec": {"variant": "VARIANT_TPU", "accelerator": "V5E1"}}
+            ),
+            "TPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"runtimeSpec": {"key": {"variant": "VARIANT_TPU", "accelerator": "V6E1"}}}
+            ),
+            "TPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"spec": {"accelerator": "V5E1"}}
+            ),
+            "TPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"key": {"accelerator": "V6E1"}}
+            ),
+            "TPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"runtimeSpec": {"accelerator": "NONE"}}
+            ),
+            "CPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"spec": {"variant": "VARIANT_CPU", "accelerator": "NONE"}}
+            ),
+            "CPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"runtimeSpec": {"accelerator": "V100"}}
+            ),
+            "GPU",
+        )
+        self.assertEqual(
+            start_training._extract_runtime_variant(
+                {"variant": "VARIANT_UNSPECIFIED", "accelerator": "V5E1"}
+            ),
+            "TPU",
+        )
+        self.assertEqual(start_training._extract_runtime_variant({}), "GPU")
+
+    def test_existing_runtime_cli_validation_and_explicit_accelerator_tracking(self) -> None:
+        default_args = start_training.parse_args([])
+        self.assertIsNone(default_args.existing_runtime)
+        self.assertEqual(default_args.accelerator, "T4")
+        self.assertFalse(default_args.accelerator_explicit)
+
+        explicit_t4 = start_training.parse_args(["--accelerator", "T4", "--existing-runtime", "auto"])
+        self.assertEqual(explicit_t4.accelerator, "T4")
+        self.assertTrue(explicit_t4.accelerator_explicit)
+        self.assertEqual(explicit_t4.existing_runtime, "auto")
+
+        explicit_v5e1 = start_training.parse_args(["--accelerator=V5E1"])
+        self.assertEqual(explicit_v5e1.accelerator, "V5E1")
+        self.assertTrue(explicit_v5e1.accelerator_explicit)
+
+        # Conflicting --existing-runtime + --runtime-name fails fast
+        err_conflict = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_conflict):
+            rc_conflict = start_training.main(
+                ["--existing-runtime", "runtimes/r-1", "--runtime-name", "runtimes/r-2"]
+            )
+        self.assertEqual(rc_conflict, 1)
+        self.assertIn("--existing-runtime", err_conflict.getvalue())
+        self.assertIn("--runtime-name", err_conflict.getvalue())
+
+        # Empty --existing-runtime fails fast
+        err_empty = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_empty):
+            rc_empty = start_training.main(["--existing-runtime", "   "])
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("--existing-runtime", err_empty.getvalue())
+
+        # --existing-runtime or --runtime-name with --target local fails fast (when not --package-only)
+        for bad_args in (
+            ["--target", "local", "--existing-runtime", "runtimes/r-1"],
+            ["--target", "local", "--runtime-name", "runtimes/r-1"],
+        ):
+            err_local = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_local):
+                rc_local = start_training.main(bad_args)
+            self.assertEqual(rc_local, 1)
+            self.assertIn("--target colab", err_local.getvalue())
+
+        # Direct call to run_colab_rest_training with both existing_runtime and runtime_name raises ValueError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            with self.assertRaises(ValueError):
+                start_training.run_colab_rest_training(
+                    bundle_path=tmp / "b.zip",
+                    build_dir=tmp / "build",
+                    output_dir=tmp / "out",
+                    config_path="vision_training/configs/smoke.json",
+                    stage="tile",
+                    runtime_name="runtimes/r-1",
+                    existing_runtime="runtimes/r-2",
+                )
+
+            # --package-only with --target local and --existing-runtime is still allowed
+            data_dir = tmp / "data_set"
+            (data_dir / "1m").mkdir(parents=True)
+            (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                rc_pkg = start_training.main(
+                    [
+                        "--target",
+                        "local",
+                        "--package-only",
+                        "--existing-runtime",
+                        "runtimes/r-1",
+                        "--config",
+                        "vision_training/configs/smoke.json",
+                        "--data-dir",
+                        str(data_dir),
+                        "--build-dir",
+                        str(tmp / "build_pkg"),
+                    ]
+                )
+            self.assertEqual(rc_pkg, 0)
+
+    def test_existing_runtime_name_and_bare_id_tpu_success_and_failure_never_deleted(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="TPU existing ok\n")
+        state = _MockColabState(ws.port)
+        state.runtime_details["runtimes/r-123"] = {
+            "runtimeSpec": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
+        }
+        state.runtime_details["runtimes/r-bare"] = {
+            "spec": {"key": {"accelerator": "V5E1", "shape": "SHAPE_STANDARD"}},
+        }
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                build_dir = tmp / "build"
+                out_dir = tmp / "outputs"
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    # 1) Full resource name runtimes/r-123 on success
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                "runtimes/r-123",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(build_dir),
+                                "--output-dir",
+                                str(out_dir),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
+                    self.assertEqual(state.created_runtimes, [])
+                    self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+                    self.assertFalse(any(p == "/v1beta/runtimespecs" for _, p, _ in state.calls))
+                    self.assertEqual(state.deleted_runtimes, [])
+                    self.assertEqual(state.deleted_sessions, ["sess-1"])
+                    self.assertIn(
+                        "Keeping externally managed Colab runtime alive: runtimes/r-123 "
+                        "(release via vision_training/colab_runtime_manager.py release runtimes/r-123)",
+                        out_buf.getvalue(),
+                    )
+                    self.assertTrue((out_dir / "tile_cnn.onnx").is_file())
+
+                    # 2) Bare runtime ID r-bare on execution failure: STILL never deletes runtime!
+                    state.calls.clear()
+                    state.deleted_runtimes.clear()
+                    state.deleted_sessions.clear()
+                    ws.fail_execution = True
+                    out_fail = io.StringIO()
+                    err_fail = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_fail), mock.patch.object(sys, "stderr", err_fail):
+                        rc_fail = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                "r-bare",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(build_dir),
+                                "--output-dir",
+                                str(out_dir),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc_fail, 1)
+                    self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
+                    self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+                    self.assertFalse(any(p == "/v1beta/runtimespecs" for _, p, _ in state.calls))
+                    self.assertEqual(state.deleted_runtimes, [])
+                    self.assertEqual(state.deleted_sessions, ["sess-1"])
+                    self.assertIn(
+                        "Keeping externally managed Colab runtime alive: runtimes/r-bare "
+                        "(release via vision_training/colab_runtime_manager.py release runtimes/r-bare)",
+                        out_fail.getvalue(),
+                    )
+
+                    # 3) Legacy --runtime-name also never deletes on failure and logs keep message
+                    state.deleted_runtimes.clear()
+                    state.deleted_sessions.clear()
+                    out_legacy = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_legacy), mock.patch.object(sys, "stderr", io.StringIO()):
+                        with self.assertRaises(start_training.ColabApiError):
+                            start_training.run_colab_rest_training(
+                                bundle_path=build_dir / "mahjong_cnn_bundle.zip",
+                                build_dir=build_dir,
+                                output_dir=out_dir,
+                                config_path="vision_training/configs/smoke.json",
+                                stage="tile",
+                                access_token="tok-ok",
+                                api_base_url=f"http://127.0.0.1:{srv.server_port}",
+                                runtime_name="runtimes/r-123",
+                                keep_runtime=False,
+                            )
+                    self.assertEqual(state.deleted_runtimes, [])
+                    self.assertEqual(state.deleted_sessions, ["sess-1"])
+                    self.assertIn("Keeping externally managed Colab runtime alive: runtimes/r-123", out_legacy.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_resolve_existing_runtime_json_file_variants_and_errors(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1")
+        state = _MockColabState(ws.port)
+        state.runtime_details["runtimes/r-json-1"] = {
+            "runtimeSpec": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
+        }
+        state.runtime_details["runtimes/r-json-2"] = {}
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            client = start_training.ColabRestClient(
+                access_token="tok-ok",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+
+                # 1) Single dict JSON with "name" (as emitted by colab_runtime_manager.py acquire --out-file)
+                single_dict_file = tmp / "acquired.json"
+                single_dict_file.write_text(
+                    json.dumps(
+                        {
+                            "name": "runtimes/r-json-1",
+                            "runtime_id": "r-json-1",
+                            "variant": "TPU",
+                            "accelerator": "V5E1",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rt1 = start_training.resolve_existing_runtime(client, str(single_dict_file))
+                self.assertEqual(rt1["name"], "runtimes/r-json-1")
+                self.assertIn("connectionInfo", rt1)
+                self.assertEqual(start_training._extract_runtime_variant(rt1), "TPU")
+
+                # 2) Single dict JSON with "runtime_id" fallback and fallback metadata preservation
+                rid_only_file = tmp / "rid_only.json"
+                rid_only_file.write_text(
+                    json.dumps({"runtime_id": "r-json-2", "variant": "TPU", "accelerator": "V6E1"}),
+                    encoding="utf-8",
+                )
+                rt2 = start_training.resolve_existing_runtime(client, str(rid_only_file))
+                self.assertEqual(rt2["name"], "runtimes/r-json-2")
+                self.assertEqual(start_training._extract_runtime_variant(rt2), "TPU")
+
+                # 3) 1-element list JSON (as emitted by colab_runtime_manager.py list --out-file)
+                one_list_file = tmp / "list_one.json"
+                one_list_file.write_text(
+                    json.dumps([{"name": "runtimes/r-json-1", "accelerator": "V5E1"}]),
+                    encoding="utf-8",
+                )
+                rt3 = start_training.resolve_existing_runtime(client, str(one_list_file))
+                self.assertEqual(rt3["name"], "runtimes/r-json-1")
+
+                # 4) Wrapper dict {"runtimes": [...]} with 1 entry
+                wrapper_one_file = tmp / "wrapper_one.json"
+                wrapper_one_file.write_text(
+                    json.dumps({"runtimes": [{"name": "runtimes/r-json-1", "accelerator": "V5E1"}]}),
+                    encoding="utf-8",
+                )
+                rt4 = start_training.resolve_existing_runtime(client, str(wrapper_one_file))
+                self.assertEqual(rt4["name"], "runtimes/r-json-1")
+
+                # 5) Empty list JSON -> ColabApiError
+                empty_list_file = tmp / "list_empty.json"
+                empty_list_file.write_text("[]", encoding="utf-8")
+                with self.assertRaises(start_training.ColabApiError) as empty_ctx:
+                    start_training.resolve_existing_runtime(client, str(empty_list_file))
+                self.assertIn("0 runtimes", str(empty_ctx.exception))
+
+                # 6) Multi-element list JSON -> ColabApiError listing candidates
+                multi_list_file = tmp / "list_multi.json"
+                multi_list_file.write_text(
+                    json.dumps(
+                        [
+                            {"name": "runtimes/r-a", "accelerator": "T4", "variant": "GPU"},
+                            {"name": "runtimes/r-b", "accelerator": "V5E1", "variant": "TPU"},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(start_training.ColabApiError) as multi_ctx:
+                    start_training.resolve_existing_runtime(client, str(multi_list_file))
+                self.assertIn("runtimes/r-a", str(multi_ctx.exception))
+                self.assertIn("runtimes/r-b", str(multi_ctx.exception))
+                self.assertIn("V5E1", str(multi_ctx.exception))
+                self.assertIn("--existing-runtime", str(multi_ctx.exception))
+
+                # 7) Wrapper dict {"runtimes": [rt1, rt2]} -> ColabApiError listing candidates
+                wrapper_multi_file = tmp / "wrapper_multi.json"
+                wrapper_multi_file.write_text(
+                    json.dumps(
+                        {
+                            "runtimes": [
+                                {"name": "runtimes/r-x", "accelerator": "L4"},
+                                {"name": "runtimes/r-y", "accelerator": "A100"},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(start_training.ColabApiError) as wmulti_ctx:
+                    start_training.resolve_existing_runtime(client, str(wrapper_multi_file))
+                self.assertIn("runtimes/r-x", str(wmulti_ctx.exception))
+                self.assertIn("runtimes/r-y", str(wmulti_ctx.exception))
+
+                # 8) Missing .json file -> ColabApiError("Runtime info file not found: ...")
+                missing_json = tmp / "missing_runtime.json"
+                with self.assertRaises(start_training.ColabApiError) as missing_ctx:
+                    start_training.resolve_existing_runtime(client, str(missing_json))
+                self.assertIn("Runtime info file not found:", str(missing_ctx.exception))
+
+                # 8b) Runtime missing connectionInfo -> ColabApiError
+                state.runtime_details["runtimes/r-no-conn"] = {"_omit_connection_info": True}
+                with self.assertRaises(start_training.ColabApiError) as noconn_ctx:
+                    start_training.resolve_existing_runtime(client, "runtimes/r-no-conn")
+                self.assertIn("connectionInfo", str(noconn_ctx.exception))
+
+                # 9) End-to-end via main() with --existing-runtime <file.json>
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                state.calls.clear()
+                state.deleted_runtimes.clear()
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    out_buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_buf):
+                        rc = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                str(single_dict_file),
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(tmp / "build_json"),
+                                "--output-dir",
+                                str(tmp / "out_json"),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                self.assertEqual(rc, 0)
+                self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
+                self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+                self.assertEqual(state.deleted_runtimes, [])
+                self.assertIn("Keeping externally managed Colab runtime alive: runtimes/r-json-1", out_buf.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            ws.close()
+
+    def test_existing_runtime_auto_selection_filtering_and_errors(self) -> None:
+        ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Auto existing ok\n")
+        state = _MockColabState(ws.port)
+        state.runtime_details["runtimes/r-tpu"] = {
+            "runtimeSpec": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
+        }
+        state.runtime_details["runtimes/r-gpu"] = {
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+        }
+        srv = _make_mock_colab_server(state)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            client = start_training.ColabRestClient(
+                access_token="tok-ok",
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+            )
+
+            # 1) 0 active runtimes -> actionable error advising colab_runtime_manager.py acquire
+            state.listed_runtimes = []
+            with self.assertRaises(start_training.ColabApiError) as zero_ctx:
+                start_training.resolve_existing_runtime(client, "auto")
+            self.assertIn("colab_runtime_manager.py acquire", str(zero_ctx.exception))
+            self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+
+            # 2) Single active V5E1 TPU runtime (lacking connectionInfo in list_runtimes):
+            #    --existing-runtime auto WITHOUT explicit --accelerator must NOT filter by default "T4"!
+            state.listed_runtimes = [
+                {
+                    "name": "runtimes/r-tpu",
+                    "runtimeSpec": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
+                }
+            ]
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                data_dir = tmp / "data_set"
+                (data_dir / "1m").mkdir(parents=True)
+                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+
+                with mock.patch.object(
+                    start_training.ColabJupyterClient,
+                    "_ws_channels_url",
+                    lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
+                ):
+                    state.calls.clear()
+                    state.deleted_runtimes.clear()
+                    out_auto = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_auto):
+                        rc_auto = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                "AUTO",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(tmp / "build_auto"),
+                                "--output-dir",
+                                str(tmp / "out_auto"),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc_auto, 0)
+                    self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
+                    self.assertTrue(any(m == "GET" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+                    self.assertTrue(any(m == "GET" and p == "/v1beta/runtimes/r-tpu" for m, p, _ in state.calls))
+                    self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+                    self.assertEqual(state.deleted_runtimes, [])
+                    self.assertIn("Keeping externally managed Colab runtime alive: runtimes/r-tpu", out_auto.getvalue())
+
+                    # 3) Explicit --accelerator T4 with only V5E1 active -> 0 matches error (does NOT provision!)
+                    state.calls.clear()
+                    err_mismatch = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_mismatch), mock.patch.object(sys, "stdout", io.StringIO()):
+                        rc_mismatch = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                "auto",
+                                "--accelerator",
+                                "T4",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(tmp / "build_mismatch"),
+                                "--output-dir",
+                                str(tmp / "out_mismatch"),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc_mismatch, 1)
+                    self.assertIn("accelerator=T4", err_mismatch.getvalue())
+                    self.assertIn("colab_runtime_manager.py acquire --accelerator T4", err_mismatch.getvalue())
+                    self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+
+                    # 4) Multiple active runtimes (T4 + V5E1):
+                    #    a) Without explicit --accelerator -> ambiguous error listing both
+                    state.listed_runtimes = [
+                        {
+                            "name": "runtimes/r-gpu",
+                            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4"},
+                        },
+                        {
+                            "name": "runtimes/r-tpu",
+                            "runtimeSpec": {"variant": "VARIANT_TPU", "accelerator": "V5E1"},
+                        },
+                    ]
+                    with self.assertRaises(start_training.ColabApiError) as ambig_ctx:
+                        start_training.resolve_existing_runtime(client, "auto")
+                    self.assertIn("runtimes/r-gpu", str(ambig_ctx.exception))
+                    self.assertIn("T4", str(ambig_ctx.exception))
+                    self.assertIn("runtimes/r-tpu", str(ambig_ctx.exception))
+                    self.assertIn("V5E1", str(ambig_ctx.exception))
+
+                    #    b) With explicit --accelerator V5E1 -> selects the unique V5E1 runtime!
+                    state.calls.clear()
+                    state.deleted_runtimes.clear()
+                    out_v5e1 = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_v5e1):
+                        rc_v5e1 = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                "auto",
+                                "--accelerator",
+                                "v5e1",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(tmp / "build_v5e1"),
+                                "--output-dir",
+                                str(tmp / "out_v5e1"),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc_v5e1, 0)
+                    self.assertIn("RUNTIME_VARIANT = 'TPU'", ws.received_code)
+                    self.assertTrue(any(m == "GET" and p == "/v1beta/runtimes/r-tpu" for m, p, _ in state.calls))
+                    self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
+                    self.assertEqual(state.deleted_runtimes, [])
+                    self.assertIn("Keeping externally managed Colab runtime alive: runtimes/r-tpu", out_v5e1.getvalue())
+
+                    #    c) Explicit --accelerator AUTO does NOT filter, so 2 runtimes still raise ambiguous error
+                    err_auto_acc = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_auto_acc), mock.patch.object(sys, "stdout", io.StringIO()):
+                        rc_auto_acc = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/smoke.json",
+                                "--stage",
+                                "tile",
+                                "--existing-runtime",
+                                "auto",
+                                "--accelerator",
+                                "AUTO",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(tmp / "build_auto_acc"),
+                                "--output-dir",
+                                str(tmp / "out_auto_acc"),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc_auto_acc, 1)
+                    self.assertIn("runtimes/r-gpu", err_auto_acc.getvalue())
+                    self.assertIn("runtimes/r-tpu", err_auto_acc.getvalue())
         finally:
             srv.shutdown()
             srv.server_close()
