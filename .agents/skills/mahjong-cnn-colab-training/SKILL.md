@@ -124,13 +124,13 @@ description: >-
 
 `vision_training/colab_runtime_manager.py` 用于独立管理 Google Colab GPU/TPU 运行时生命周期（先抢卡保留、随时查询、供多次训练复用、按需释放）。全部子命令均共享认证与 API 参数：`--access-token`、`--token-file`、`--quota-project`、`--api-base-url`（默认复用与 `start_training.py` 相同的 ADC / `gcloud` / 环境变量 / MCP 凭据解析链）。
 
-1. **查询可用硬件规格（`specs` / 别名 `list-specs`）**：
+1. **查询可用硬件规格（`specs`）**：
    ```bash
    .venv/bin/python vision_training/colab_runtime_manager.py specs
    .venv/bin/python vision_training/colab_runtime_manager.py specs --json
    ```
-2. **申请并保留常驻实例（`acquire` / 别名 `create`，默认后台守护进程）**：
-   - 复用与 `start_training.py` 相同的规格选择与缺货/超时等待重试逻辑（默认 `--wait-interval 30`、`--wait-retries 50`、`--wait-timeout 300`）。
+2. **申请并保留常驻实例（`acquire`，默认后台守护进程）**：
+   - 复用与 `start_training.py` 相同的规格选择与缺货/超时等待重试逻辑（默认 `--wait-interval 3`、`--wait-retries 99` 即共 100 次尝试、`--wait-timeout 300`）。
    - **默认行为（后台守护进程 + 文件日志）**：执行 `acquire` 启动后会自动转为脱离终端的后台守护进程继续抢卡，并将完整日志写入 `<state-dir>/logs/<job_id>.log`（默认 `vision_training/outputs/runtime_manager/logs/<job_id>.log`，已在 `.gitignore` 忽略范围内；也可用 `--log-file` 指定路径），分配成功后**保持实例持续存活**，直到用户显式执行 `release`。
    - 传入 `--foreground` 可切回前台同步阻塞模式；传入 `--json` 时标准输出仅打印纯 JSON（后台模式输出任务元数据含 `job_id`/`pid`/`log_file`，前台模式输出标准化运行时信息并将进度重定向到 `stderr`）。
    ```bash
@@ -139,22 +139,22 @@ description: >-
      --accelerator <T4|L4|G4|A100|H100|V5E1|V6E1|NONE|AUTO> \
      [--high-mem] \
      [--runtime-id <id>] \
-     [--wait-interval 30] [--wait-retries 50] [--wait-timeout 300] \
+     [--wait-interval 3] [--wait-retries 99] [--wait-timeout 300] \
      [--log-file <scratch_dir>/acquire.log] \
      [--state-dir <state_dir>] \
      --out-file <scratch_dir>/colab_runtime.json \
      [--json]
 
-   # 查询后台抢卡任务状态与日志路径（acquire-status / 别名 jobs, status）
-   .venv/bin/python vision_training/colab_runtime_manager.py acquire-status [--running-only] [--json]
-   .venv/bin/python vision_training/colab_runtime_manager.py acquire-status <job_id> [--json]
+   # 查询后台抢卡任务状态与日志路径（STATUS 列会同时显示状态与尝试进度，如 running (2/100)）
+   .venv/bin/python vision_training/colab_runtime_manager.py status [--running-only] [--json]
+   .venv/bin/python vision_training/colab_runtime_manager.py status <job_id> [--json]
 
-   # 停止正在等待/重试的后台抢卡进程（acquire --stop 或独立子命令 stop-acquire / stop / cancel-acquire）
+   # 停止正在等待/重试的后台抢卡进程（stop 子命令或 acquire --stop）
+   .venv/bin/python vision_training/colab_runtime_manager.py stop [<job_id>...] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--json]
    .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop [--job-id <job_id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--json]
-   .venv/bin/python vision_training/colab_runtime_manager.py stop-acquire [<job_id>...] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--json]
    ```
-   - 说明：`acquire --stop` 仅中止仍在等待/重试的后台申请进程（不会释放已经成功分配的实例；已分配实例仍需用 `release` 释放）。若当前存在多个运行中抢卡任务且未指定 `--job-id` / `--accelerator` / `--all`，会列出候选任务并报错提示。
-3. **列出当前活跃实例（`list` / 别名 `ls`）**：
+   - 说明：`stop`（或 `acquire --stop`）仅中止仍在等待/重试的后台申请进程（不会释放已经成功分配的实例；已分配实例仍需用 `release` 释放）。若当前存在多个运行中抢卡任务且未指定 `<job_id>` / `--accelerator` / `--all`，会列出候选任务并报错提示。
+3. **列出当前活跃实例（`list`）**：
    ```bash
    # 人类可读表格
    .venv/bin/python vision_training/colab_runtime_manager.py list
@@ -166,12 +166,12 @@ description: >-
    # 仅输出规范资源名（每行一个 runtimes/<id>，可直接传给 start_training.py --existing-runtime）
    .venv/bin/python vision_training/colab_runtime_manager.py list --names-only
    ```
-4. **查看单个实例详情（`get` / 别名 `inspect`）**：
+4. **查看单个实例详情（`get`）**：
    - 支持完整资源名（`runtimes/<id>`）、裸 ID（`<id>`）或 `acquire`/`list --out-file` 导出的 JSON 文件：
    ```bash
    .venv/bin/python vision_training/colab_runtime_manager.py get <runtimes/<id>|<id>|<scratch_dir>/colab_runtime.json> [--json]
    ```
-5. **释放实例（`release` / 别名 `delete`）**：
+5. **释放实例（`release`）**：
    ```bash
    # 释放单个或多个实例（支持 runtimes/<id>、裸 ID 或 --out-file 导出的 JSON 文件）
    .venv/bin/python vision_training/colab_runtime_manager.py release <runtimes/<id>|<id>|<scratch_dir>/colab_runtime.json> [...] [--wait-timeout 120] [--json]
@@ -242,7 +242,7 @@ set -o pipefail
 ### 执行与等待注意事项
 
 1. 后台执行时按配置合理设置 `NotificationTimeoutSeconds`（如 `smoke.json` 设 `180`、`full.json` 设 `600`），**禁止轮询**，等待系统唤醒。
-2. **资源缺货/分配超时处理**：`start_training.py`（模式 A）与 `colab_runtime_manager.py acquire` 均内置加速卡等待重试（默认 `--wait-interval 30` 秒、`--wait-retries 50` 次；传 `--wait-retries 0` 可关闭）。若耗尽重试后仍报 `CreateAssignment: generic::resource_exhausted` 或 `context deadline exceeded`，先通过 `colab_runtime_manager.py list` 核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
+2. **资源缺货/分配超时处理**：`start_training.py`（模式 A）与 `colab_runtime_manager.py acquire` 均内置加速卡等待重试（默认 `--wait-interval 3` 秒、`--wait-retries 99` 次即共 100 次尝试；传 `--wait-retries 0` 可关闭）。若耗尽重试后仍报 `CreateAssignment: generic::resource_exhausted` 或 `context deadline exceeded`，先通过 `colab_runtime_manager.py list` 核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
 
 ---
 

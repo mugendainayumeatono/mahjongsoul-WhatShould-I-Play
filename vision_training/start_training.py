@@ -73,8 +73,8 @@ TOKEN_REFRESH_MARGIN_SECONDS = 300
 DEFAULT_RCLONE_REMOTE = "gdrive"
 DEFAULT_DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"
 DEFAULT_DRIVE_PROJECT_DIR = "/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"
-DEFAULT_ACCELERATOR_WAIT_INTERVAL = 30.0
-DEFAULT_ACCELERATOR_WAIT_RETRIES = 50
+DEFAULT_ACCELERATOR_WAIT_INTERVAL = 3.0
+DEFAULT_ACCELERATOR_WAIT_RETRIES = 99  # 1 initial attempt + 99 retries = 100 total attempts
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 _AUTO_ACCELERATOR_PRIORITY = ("L4", "T4", "G4", "A100", "H100", "V5E1", "V6E1")
@@ -2631,6 +2631,7 @@ def provision_runtime_with_wait(
     wait_interval: float = DEFAULT_ACCELERATOR_WAIT_INTERVAL,
     wait_retries: int = DEFAULT_ACCELERATOR_WAIT_RETRIES,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    on_attempt: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, Any]:
     """Provision a Colab runtime, waiting and retrying if the requested accelerator is unavailable or times out."""
     if isinstance(wait_retries, bool) or not isinstance(wait_retries, int) or wait_retries < 0:
@@ -2643,8 +2644,12 @@ def provision_runtime_with_wait(
     accel = spec_key.get("accelerator")
     shape = spec_key.get("shape")
     interval_display = f"{wait_interval:g}"
+    total_attempts = wait_retries + 1
 
-    for retry_idx in range(wait_retries + 1):
+    for retry_idx in range(total_attempts):
+        attempt = retry_idx + 1
+        if on_attempt is not None:
+            on_attempt(attempt, total_attempts)
         if retry_idx == 0:
             print(
                 f"Provisioning Colab runtime ({variant} / {accel} / {shape})...",
@@ -3321,7 +3326,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=DEFAULT_ACCELERATOR_WAIT_RETRIES,
         help=(
             "Maximum retries waiting for Colab accelerator allocation "
-            f"(0 disables retries; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES})."
+            f"(0 disables retries; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES}, "
+            f"i.e. {DEFAULT_ACCELERATOR_WAIT_RETRIES + 1} total attempts)."
         ),
     )
     parser.add_argument(

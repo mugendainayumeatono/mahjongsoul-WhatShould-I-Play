@@ -2334,8 +2334,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
 
     def test_wait_cli_defaults_validation_and_error_classification(self) -> None:
         default_args = start_training.parse_args([])
-        self.assertEqual(default_args.wait_interval, 30.0)
-        self.assertEqual(default_args.wait_retries, 50)
+        self.assertEqual(default_args.wait_interval, 3.0)
+        self.assertEqual(default_args.wait_retries, 99)
 
         custom_args = start_training.parse_args(["--wait-interval", "12.5", "--wait-retries", "0"])
         self.assertEqual(custom_args.wait_interval, 12.5)
@@ -2477,6 +2477,25 @@ class TestColabRestApiLauncher(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             ws.close()
+
+    def test_provision_runtime_with_wait_on_attempt_callback(self) -> None:
+        mock_client = mock.Mock()
+        mock_client.create_runtime.side_effect = [
+            start_training.ColabApiError("CreateAssignment: generic::resource_exhausted", status_code=429),
+            start_training.ColabApiError("Operation 'op' failed: context deadline exceeded", status_code=4),
+            {"name": "runtimes/rt-cb-1", "state": "RUNNING"},
+        ]
+        attempts: list[tuple[int, int]] = []
+        runtime = start_training.provision_runtime_with_wait(
+            mock_client,
+            {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"},
+            wait_interval=0.0,
+            wait_retries=2,
+            sleep_fn=lambda _secs: None,
+            on_attempt=lambda attempt, total: attempts.append((attempt, total)),
+        )
+        self.assertEqual(runtime["name"], "runtimes/rt-cb-1")
+        self.assertEqual(attempts, [(1, 3), (2, 3), (3, 3)])
 
     def test_provision_wait_exhausted_and_non_retryable_exit_behavior(self) -> None:
         ws = _LoopbackKernelWsServer("proxy-tok-1")

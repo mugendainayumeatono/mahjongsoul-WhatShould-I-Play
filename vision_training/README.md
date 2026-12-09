@@ -248,8 +248,8 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 | `--list-specs` | `False` | 查询当前账号在 Colab 上实际可用的 GPU/TPU 规格并退出（无需 `--config`） |
 | `--run-remote-tests` | `False` | 在云端训练开始前先运行 `vision_training/test` 单元测试 |
 | `--timeout <sec>` | `7200.0` | 单次远程等待超时时间（秒） |
-| `--wait-interval <sec>` | `30.0` | 算力配额不足或待命时的重试间隔（秒） |
-| `--wait-retries <int>` | `50` | 最大等待重试次数（设 `0` 则失败不重试） |
+| `--wait-interval <sec>` | `3.0` | 算力配额不足或待命时的重试间隔（秒） |
+| `--wait-retries <int>` | `99` | 最大等待重试次数（默认 `99` 即共 100 次尝试；设 `0` 则失败不重试） |
 | `--drive-mount-method <m>` | `none` | 云端数据集获取与结果回传方式：`none`（不挂载，仅靠本地包）、`drive_mount`（尝试官方 Drive 挂载）、`rclone`（推荐：通过本地导出的 `rclone.conf` 直接与 Google Drive 高速同步 `data_set.zip` 与 `outputs/`） |
 | `--rclone-remote <name>` | `gdrive` | `rclone.conf` 中的 Remote 名称 |
 | `--rclone-config <path>` | `None` | 指定 `rclone.conf` 路径（不传时按标准环境变量/默认路径自动查找） |
@@ -291,15 +291,15 @@ python vision_training/start_training.py --target local --config vision_training
 
 所有子命令均支持与 `start_training.py` 一致的认证与端点参数：`--access-token`、`--token-file`、`--quota-project`、`--api-base-url`。
 
-| 子命令（别名） | 核心参数与用途 |
+| 子命令 | 核心参数与用途 |
 | :--- | :--- |
-| `specs`（`list-specs`） | `[--json]` — 查询当前账号可用的 Colab 运行时规格 |
-| `acquire`（`create`） | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 30]`、`[--wait-retries 50]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--log-file <path>]`、`[--state-dir <dir>]`、`[--foreground]`、`[--json]` — 默认启动后台守护进程并将抢卡日志写入文件（默认 `vision_training/outputs/runtime_manager/logs/<job_id>.log`），复用与 `start_training.py` 相同的选型与缺货等待重试逻辑，**成功分配后保持实例存活直至显式 `release`**；也可搭配 `--stop [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5]` 直接停止正在申请中的后台进程 |
-| `stop-acquire`（`stop` / `cancel-acquire`） | `[<job_id>...] [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]` — 主动停止仍在排队/重试中的后台抢卡守护进程（优先 `SIGTERM` 优雅退出，超时后强制终止并更新状态与日志） |
-| `acquire-status`（`jobs` / `status`） | `[<job_id>] [--accelerator <TYPE>] [--running-only] [--state-dir <dir>] [--json]` — 查看后台抢卡任务状态、PID、已分配实例与日志文件路径 |
-| `list`（`ls`） | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；支持表格、JSON 数组或逐行 `runtimes/<id>`（`--names-only`） |
-| `get`（`inspect`） | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--json]` — 查询单个实例的状态与连接信息 |
-| `release`（`delete`） | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--json]` — 释放指定实例或全部匹配实例（目标参数与 `--all` 互斥） |
+| `specs` | `[--json]` — 查询当前账号可用的 Colab 运行时规格 |
+| `acquire` | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 3]`、`[--wait-retries 99]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--log-file <path>]`、`[--state-dir <dir>]`、`[--foreground]`、`[--json]` — 默认启动后台守护进程并将抢卡日志写入文件（默认 `vision_training/outputs/runtime_manager/logs/<job_id>.log`），复用与 `start_training.py` 相同的选型与缺货等待重试逻辑，**成功分配后保持实例存活直至显式 `release`**；也可搭配 `--stop [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5]` 直接停止正在申请中的后台进程 |
+| `stop` | `[<job_id>...] [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]` — 主动停止仍在排队/重试中的后台抢卡守护进程（优先 `SIGTERM` 优雅退出，超时后强制终止并更新状态与日志） |
+| `status` | `[<job_id>] [--accelerator <TYPE>] [--running-only] [--state-dir <dir>] [--json]` — 查看后台抢卡任务状态（`STATUS` 列含当前尝试次数/总尝试次数，如 `running (2/100)`）、PID、已分配实例与日志文件路径 |
+| `list` | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；支持表格、JSON 数组或逐行 `runtimes/<id>`（`--names-only`） |
+| `get` | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--json]` — 查询单个实例的状态与连接信息 |
+| `release` | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--json]` — 释放指定实例或全部匹配实例（目标参数与 `--all` 互斥） |
 
 #### 典型预分配 + 复用训练示例
 
@@ -311,14 +311,14 @@ python vision_training/start_training.py --target local --config vision_training
 # 2. 申请并保留一台 V5E1 实例（默认自动转为后台守护进程，日志落盘到默认目录或 --log-file）
 .venv/bin/python vision_training/colab_runtime_manager.py acquire \
   --accelerator V5E1 \
-  --wait-interval 30 --wait-retries 50 \
+  --wait-interval 3 --wait-retries 99 \
   --log-file /tmp/colab_acquire_v5e1.log \
   --out-file /tmp/colab_runtime.json
 
 # 2b. 查看后台申请进度/日志，或按需中途停止申请（两种写法等效）
-.venv/bin/python vision_training/colab_runtime_manager.py acquire-status
-.venv/bin/python vision_training/colab_runtime_manager.py acquire --stop --job-id <job_id>
-# 或: .venv/bin/python vision_training/colab_runtime_manager.py stop-acquire --all
+.venv/bin/python vision_training/colab_runtime_manager.py status
+.venv/bin/python vision_training/colab_runtime_manager.py stop <job_id>
+# 或: .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop --all
 # （若需前台同步阻塞执行，可追加 --foreground）
 
 # 3. 查看该实例状态

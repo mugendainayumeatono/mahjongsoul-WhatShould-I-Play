@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, TextIO, Tuple
+from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 import uuid
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -169,8 +169,40 @@ def _is_pid_alive(pid: Any) -> bool:
     return True
 
 
+def _resolve_attempt_counts(record: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+    """Return (current_attempt, total_attempts) from a job record, falling back to wait_retries."""
+    raw_total = record.get("total_attempts")
+    total_attempts: Optional[int] = None
+    if not isinstance(raw_total, bool) and isinstance(raw_total, int) and raw_total > 0:
+        total_attempts = raw_total
+    else:
+        raw_retries = record.get("wait_retries")
+        if not isinstance(raw_retries, bool) and isinstance(raw_retries, int) and raw_retries >= 0:
+            total_attempts = raw_retries + 1
+
+    if total_attempts is None:
+        return None, None
+
+    raw_current = record.get("current_attempt")
+    if not isinstance(raw_current, bool) and isinstance(raw_current, int) and raw_current >= 0:
+        current_attempt = raw_current
+    else:
+        current_attempt = 0
+
+    return current_attempt, total_attempts
+
+
+def _format_job_status_display(record: Dict[str, Any]) -> str:
+    """Format daemon status with attempt progress (e.g. 'running (2/51)') when available."""
+    base = str(record.get("effective_status") or record.get("status") or "-").strip() or "-"
+    current_attempt, total_attempts = _resolve_attempt_counts(record)
+    if total_attempts is not None and current_attempt is not None:
+        return f"{base} ({current_attempt}/{total_attempts})"
+    return base
+
+
 def _refresh_job_record(job_file: Path) -> Optional[Dict[str, Any]]:
-    """Load a job record and enrich it with live process state (`alive`, `effective_status`)."""
+    """Load a job record and enrich it with live process state (`alive`, `effective_status`, `status_display`)."""
     record = _read_job_record(job_file)
     if record is None:
         return None
@@ -196,6 +228,11 @@ def _refresh_job_record(job_file: Path) -> Optional[Dict[str, Any]]:
     enriched["alive"] = alive
     enriched["effective_status"] = effective_status
     enriched["state_file"] = str(job_file)
+    current_attempt, total_attempts = _resolve_attempt_counts(enriched)
+    if total_attempts is not None:
+        enriched["total_attempts"] = total_attempts
+        enriched["current_attempt"] = current_attempt if current_attempt is not None else 0
+    enriched["status_display"] = _format_job_status_display(enriched)
     return enriched
 
 
@@ -642,6 +679,7 @@ def _run_acquire_core(
     *,
     stop_event: Optional[threading.Event] = None,
     redirect_stdout_to_stderr: bool = False,
+    on_attempt: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[Dict[str, Any], Optional[Path]]:
     """Run spec selection, wait/retry provisioning, normalization, and optional --out-file write."""
     if stop_event is not None and stop_event.is_set():
@@ -687,6 +725,7 @@ def _run_acquire_core(
             wait_interval=args.wait_interval,
             wait_retries=args.wait_retries,
             sleep_fn=sleep_fn,
+            on_attempt=on_attempt,
         )
 
     record = normalize_runtime_record(runtime, fallback_spec=spec_key)
@@ -793,12 +832,20 @@ def _run_acquire_daemon_worker(args: argparse.Namespace) -> int:
 
     existing = _read_job_record(job_file) or {}
     now = _utc_now_iso()
+    existing_attempt = existing.get("current_attempt")
+    initial_attempt = (
+        existing_attempt
+        if (not isinstance(existing_attempt, bool) and isinstance(existing_attempt, int) and existing_attempt >= 0)
+        else 0
+    )
     running_record = {
         **existing,
         "job_id": job_id,
         "pid": os.getpid(),
         "pgid": pgid,
         "status": "running",
+        "current_attempt": initial_attempt,
+        "total_attempts": int(args.wait_retries) + 1,
         "accelerator": str(args.accelerator or existing.get("accelerator") or "").strip(),
         "high_mem": bool(args.high_mem),
         "runtime_id": args.runtime_id.strip() if args.runtime_id and args.runtime_id.strip() else None,
@@ -815,15 +862,28 @@ def _run_acquire_daemon_worker(args: argparse.Namespace) -> int:
     }
     _write_json_atomic(job_file, running_record)
 
+    def _on_attempt(attempt: int, total_attempts: int) -> None:
+        if stop_event.is_set():
+            raise _AcquireStoppedError("Acquisition stopped before attempt.")
+        running_record["current_attempt"] = int(attempt)
+        running_record["total_attempts"] = int(total_attempts)
+        running_record["updated_at"] = _utc_now_iso()
+        _write_json_atomic(job_file, running_record)
+
     print(
         f"[START {now}] Acquire daemon started: job_id={job_id} pid={os.getpid()} "
         f"accelerator={running_record['accelerator']} wait_interval={args.wait_interval:g}s "
-        f"wait_retries={args.wait_retries}",
+        f"wait_retries={args.wait_retries} total_attempts={running_record['total_attempts']}",
         flush=True,
     )
 
     try:
-        record, saved_path = _run_acquire_core(args, stop_event=stop_event, redirect_stdout_to_stderr=False)
+        record, saved_path = _run_acquire_core(
+            args,
+            stop_event=stop_event,
+            redirect_stdout_to_stderr=False,
+            on_attempt=_on_attempt,
+        )
         done_now = _utc_now_iso()
         print(f"[SUCCEEDED {done_now}] Acquired runtime {record.get('name') or '?'}", flush=True)
         print(
@@ -886,7 +946,7 @@ def _format_daemon_launch_summary(record: Dict[str, Any]) -> str:
         "Started background Colab runtime acquisition daemon:",
         f"  job_id:        {job_id}",
         f"  pid:           {record.get('pid') or '?'}",
-        f"  status:        {record.get('effective_status') or record.get('status') or '?'}",
+        f"  status:        {_format_job_status_display(record)}",
         f"  accelerator:   {record.get('accelerator') or '?'}",
         f"  wait_interval: {record.get('wait_interval')}s",
         f"  wait_retries:  {record.get('wait_retries')}",
@@ -902,9 +962,9 @@ def _format_daemon_launch_summary(record: Dict[str, Any]) -> str:
             "  Tail acquisition log:",
             f"    tail -f {log_file}",
             "  Check acquisition status:",
-            f"    .venv/bin/python vision_training/colab_runtime_manager.py acquire-status {job_id}",
+            f"    .venv/bin/python vision_training/colab_runtime_manager.py status {job_id}",
             "  Stop acquisition:",
-            f"    .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop --job-id {job_id}",
+            f"    .venv/bin/python vision_training/colab_runtime_manager.py stop {job_id}",
         ]
     )
     return "\n".join(lines)
@@ -942,6 +1002,8 @@ def _spawn_acquire_daemon(args: argparse.Namespace) -> int:
         "pid": None,
         "pgid": None,
         "status": "starting",
+        "current_attempt": 0,
+        "total_attempts": int(args.wait_retries) + 1,
         "accelerator": accelerator,
         "high_mem": bool(args.high_mem),
         "runtime_id": runtime_id,
@@ -1396,7 +1458,7 @@ def _format_job_detail(record: Dict[str, Any]) -> str:
         "Acquire Daemon Job:",
         f"  job_id:      {record.get('job_id') or '?'}",
         f"  pid:         {record.get('pid') or '-'}",
-        f"  status:      {record.get('effective_status') or record.get('status') or '?'}",
+        f"  status:      {_format_job_status_display(record)}",
         f"  alive:       {bool(record.get('alive'))}",
         f"  accelerator: {record.get('accelerator') or '?'}",
         f"  runtime:     {runtime_name}",
@@ -1425,7 +1487,7 @@ def _format_jobs_table(records: List[Dict[str, Any]]) -> str:
             (
                 str(rec.get("job_id") or "-"),
                 str(rec.get("pid") or "-"),
-                str(rec.get("effective_status") or rec.get("status") or "-"),
+                _format_job_status_display(rec),
                 str(rec.get("accelerator") or "-"),
                 str(rt.get("name") or "-"),
                 str(rec.get("log_file") or "-"),
@@ -1673,16 +1735,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Manage persistent Google Colab compute runtimes "
-            "(acquire, stop-acquire, acquire-status, list, get, release, specs)."
+            "(acquire, stop, status, list, get, release, specs)."
         ),
         parents=[root_auth_parent],
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # acquire (alias: create)
+    # acquire
     p_acquire = subparsers.add_parser(
         "acquire",
-        aliases=["create"],
         parents=[sub_auth_parent],
         help=(
             "Acquire a persistent Colab runtime (spawns a background daemon with file logging by default) "
@@ -1730,7 +1791,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ACCELERATOR_WAIT_RETRIES,
         help=(
             "Maximum retries waiting for Colab accelerator allocation "
-            f"(0 disables retries; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES})."
+            f"(0 disables retries; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES}, "
+            f"i.e. {DEFAULT_ACCELERATOR_WAIT_RETRIES + 1} total attempts)."
         ),
     )
     p_acquire.add_argument(
@@ -1795,10 +1857,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_acquire.set_defaults(handler=cmd_acquire)
 
-    # stop-acquire (aliases: stop, cancel-acquire)
+    # stop
     p_stop = subparsers.add_parser(
-        "stop-acquire",
-        aliases=["stop", "cancel-acquire"],
+        "stop",
         parents=[sub_auth_parent],
         help="Stop one or more running background Colab runtime acquisition daemons.",
     )
@@ -1840,10 +1901,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stop.set_defaults(handler=cmd_stop_acquire)
 
-    # acquire-status (aliases: jobs, status)
+    # status
     p_job_status = subparsers.add_parser(
-        "acquire-status",
-        aliases=["jobs", "status"],
+        "status",
         parents=[sub_auth_parent],
         help="Inspect status and log paths of background Colab runtime acquisition jobs.",
     )
@@ -1875,10 +1935,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_job_status.set_defaults(handler=cmd_acquire_status)
 
-    # list (alias: ls)
+    # list
     p_list = subparsers.add_parser(
         "list",
-        aliases=["ls"],
         parents=[sub_auth_parent],
         help="List currently active Colab runtimes.",
     )
@@ -1910,10 +1969,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_list.set_defaults(handler=cmd_list)
 
-    # get (alias: inspect)
+    # get
     p_get = subparsers.add_parser(
         "get",
-        aliases=["inspect"],
         parents=[sub_auth_parent],
         help="Inspect a single Colab runtime by resource name, bare ID, or JSON file.",
     )
@@ -1928,10 +1986,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_get.set_defaults(handler=cmd_get)
 
-    # release (alias: delete)
+    # release
     p_release = subparsers.add_parser(
         "release",
-        aliases=["delete"],
         parents=[sub_auth_parent],
         help="Release (delete) one or more Colab runtimes.",
     )
@@ -1968,10 +2025,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_release.set_defaults(handler=cmd_release)
 
-    # specs (alias: list-specs)
+    # specs
     p_specs = subparsers.add_parser(
         "specs",
-        aliases=["list-specs"],
         parents=[sub_auth_parent],
         help="Query available Google Colab runtime specifications.",
     )

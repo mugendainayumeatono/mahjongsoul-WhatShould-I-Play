@@ -708,11 +708,11 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertTrue(saved["has_connection_info"])
             self.assertNotIn("secret-proxy-token", out_file.read_text(encoding="utf-8"))
 
-            # Verify `create` alias also works and preserves spec via fallback_spec when response omits runtimeSpec
+            # Verify acquire preserves spec via fallback_spec when response omits runtimeSpec
             self.state.op_outcomes = [{"omit_spec": True}]
             rc2, out2, err2 = self._run_cli(
                 [
-                    "create",
+                    "acquire",
                     "--foreground",
                     "--accelerator",
                     "V5E1",
@@ -922,7 +922,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         self.assertEqual(json.loads(out_empty_j), [])
 
         rc_empty_n, out_empty_n, _ = self._run_cli(
-            ["ls", "--names-only", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["list", "--names-only", "--access-token", "tok-ok", "--api-base-url", self.base_url]
         )
         self.assertEqual(rc_empty_n, 0)
         self.assertEqual(out_empty_n, "")
@@ -1069,7 +1069,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
 
         # 2) Bare ID via `inspect` alias with `--json`
         rc2, out2, err2 = self._run_cli(
-            ["inspect", "rt-tpu-2", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["get", "rt-tpu-2", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
         )
         self.assertEqual(rc2, 0, msg=err2)
         parsed2 = json.loads(out2)
@@ -1162,7 +1162,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         # Single target via `delete` alias in human mode
         self.state.deleted_runtimes.clear()
         rc_del, out_del, err_del = self._run_cli(
-            ["delete", "runtimes/rt-solo", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["release", "runtimes/rt-solo", "--access-token", "tok-ok", "--api-base-url", self.base_url]
         )
         self.assertEqual(rc_del, 0, msg=err_del)
         self.assertEqual(self.state.deleted_runtimes, ["runtimes/rt-solo"])
@@ -1323,7 +1323,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
                 self.assertIn("ERROR:", err)
                 self.assertEqual(self.state.calls, [], msg=f"Should not call network for cmd={cmd}")
 
-    def test_specs_human_and_json_and_alias(self) -> None:
+    def test_specs_human_and_json(self) -> None:
         rc1, out1, err1 = self._run_cli(
             ["specs", "--access-token", "tok-ok", "--api-base-url", self.base_url]
         )
@@ -1334,7 +1334,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
         self.assertIn("T4", out1)
 
         rc2, out2, err2 = self._run_cli(
-            ["list-specs", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["specs", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
         )
         self.assertEqual(rc2, 0, msg=err2)
         parsed = json.loads(out2)
@@ -1663,7 +1663,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             while time.monotonic() < deadline:
                 rc_st, out_st, err_st = self._run_cli(
                     [
-                        "acquire-status",
+                        "status",
                         job_id,
                         "--state-dir",
                         str(state_dir),
@@ -1678,11 +1678,26 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
 
             self.assertIsNotNone(status_rec)
             self.assertEqual(status_rec["effective_status"], "succeeded", msg=str(status_rec))
+            self.assertEqual(status_rec["current_attempt"], 2)
+            self.assertEqual(status_rec["total_attempts"], 6)
+            self.assertEqual(status_rec["status_display"], "succeeded (2/6)")
             self.assertFalse(status_rec["alive"])
             self.assertEqual(status_rec["runtime"]["name"], "runtimes/rt-created-1")
             self.assertEqual(status_rec["runtime"]["variant"], "TPU")
             self.assertEqual(status_rec["runtime"]["accelerator"], "V5E1")
             self.assertEqual(self.state.deleted_runtimes, [])
+
+            # Human-readable table & detail outputs show `succeeded (2/6)` in STATUS / status
+            rc_tbl, out_tbl, err_tbl = self._run_cli(
+                ["status", "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_tbl, 0, msg=err_tbl)
+            self.assertIn("succeeded (2/6)", out_tbl)
+            rc_det, out_det, err_det = self._run_cli(
+                ["status", job_id, "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_det, 0, msg=err_det)
+            self.assertIn("succeeded (2/6)", out_det)
 
             # Log file contains start, retry, and succeeded records without token
             self.assertTrue(log_file.is_file())
@@ -1739,18 +1754,37 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             )
             self.assertEqual(rc1, 0, msg=err1)
             self.assertIn("Started background Colab runtime acquisition daemon:", out1)
-            self.assertIn("acquire --stop --job-id", out1)
+            self.assertIn("colab_runtime_manager.py status ", out1)
+            self.assertIn("colab_runtime_manager.py stop ", out1)
 
-            rc_list1, out_list1, _ = self._run_cli(
-                ["acquire-status", "--running-only", "--state-dir", str(state_dir), "--json"]
-            )
-            self.assertEqual(rc_list1, 0)
-            running_jobs = json.loads(out_list1)
+            # Poll briefly until attempt 1 has started, then verify human table displays running (<n>/51)
+            deadline_run = time.monotonic() + 3.0
+            running_jobs: list[dict] = []
+            while time.monotonic() < deadline_run:
+                rc_list1, out_list1, _ = self._run_cli(
+                    ["status", "--running-only", "--state-dir", str(state_dir), "--json"]
+                )
+                self.assertEqual(rc_list1, 0)
+                running_jobs = json.loads(out_list1)
+                if running_jobs and int(running_jobs[0].get("current_attempt") or 0) >= 1:
+                    break
+                time.sleep(0.05)
+
             self.assertEqual(len(running_jobs), 1)
             job1_id = running_jobs[0]["job_id"]
             job1_pid = running_jobs[0]["pid"]
             job1_log = Path(running_jobs[0]["log_file"])
+            job1_attempt = running_jobs[0]["current_attempt"]
+            self.assertGreaterEqual(job1_attempt, 1)
+            self.assertEqual(running_jobs[0]["total_attempts"], 51)
+            self.assertEqual(running_jobs[0]["status_display"], f"running ({job1_attempt}/51)")
             self.assertTrue(crm._is_pid_alive(job1_pid))
+
+            rc_tbl_run, out_tbl_run, err_tbl_run = self._run_cli(
+                ["status", "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_tbl_run, 0, msg=err_tbl_run)
+            self.assertIn(f"running ({job1_attempt}/51)", out_tbl_run)
 
             # 2) Stop single running job via `acquire --stop` without needing --job-id
             rc_stop1, out_stop1, err_stop1 = self._run_cli(
@@ -1771,15 +1805,26 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertEqual(self.state.deleted_runtimes, [])
 
             rc_st1, out_st1, _ = self._run_cli(
-                ["acquire-status", job1_id, "--state-dir", str(state_dir), "--json"]
+                ["status", job1_id, "--state-dir", str(state_dir), "--json"]
             )
             self.assertEqual(rc_st1, 0)
-            self.assertEqual(json.loads(out_st1)["effective_status"], "stopped")
+            st1_rec = json.loads(out_st1)
+            self.assertEqual(st1_rec["effective_status"], "stopped")
+            stopped_attempt = st1_rec["current_attempt"]
+            self.assertGreaterEqual(stopped_attempt, 1)
+            self.assertEqual(st1_rec["total_attempts"], 51)
+            self.assertEqual(st1_rec["status_display"], f"stopped ({stopped_attempt}/51)")
             self.assertIn("[STOPPED ", job1_log.read_text(encoding="utf-8"))
+
+            rc_tbl_stop, out_tbl_stop, _ = self._run_cli(
+                ["status", "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_tbl_stop, 0)
+            self.assertIn(f"stopped ({stopped_attempt}/51)", out_tbl_stop)
 
             # Stopping an already-stopped job explicitly via stop-acquire reports already_stopped & exits 0
             rc_again, out_again, err_again = self._run_cli(
-                ["stop-acquire", job1_id, "--state-dir", str(state_dir), "--json"]
+                ["stop", job1_id, "--state-dir", str(state_dir), "--json"]
             )
             self.assertEqual(rc_again, 0, msg=err_again)
             again_payload = json.loads(out_again)
@@ -1854,7 +1899,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertIn(job_a, out_all)
 
             # Stopping when 0 jobs running returns exit 0 cleanly
-            rc_none, out_none, _ = self._run_cli(["stop-acquire", "--state-dir", str(state_dir)])
+            rc_none, out_none, _ = self._run_cli(["stop", "--state-dir", str(state_dir)])
             self.assertEqual(rc_none, 0)
             self.assertIn("No running acquire daemon jobs found", out_none)
 
@@ -1891,7 +1936,7 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             rec = None
             while time.monotonic() < deadline:
                 rc_st, out_st, _ = self._run_cli(
-                    ["acquire-status", job_id, "--state-dir", str(state_dir), "--json"]
+                    ["status", job_id, "--state-dir", str(state_dir), "--json"]
                 )
                 self.assertEqual(rc_st, 0)
                 rec = json.loads(out_st)
@@ -1901,11 +1946,20 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
 
             self.assertIsNotNone(rec)
             self.assertEqual(rec["effective_status"], "failed", msg=str(rec))
+            self.assertEqual(rec["current_attempt"], 1)
+            self.assertEqual(rec["total_attempts"], 6)
+            self.assertEqual(rec["status_display"], "failed (1/6)")
             self.assertFalse(rec["alive"])
             self.assertIn("HTTP 403", rec["error"])
             log_text = Path(rec["log_file"]).read_text(encoding="utf-8")
             self.assertIn("[ERROR ", log_text)
             self.assertIn("HTTP 403", log_text)
+
+            rc_tbl_fail, out_tbl_fail, _ = self._run_cli(
+                ["status", "--state-dir", str(state_dir)]
+            )
+            self.assertEqual(rc_tbl_fail, 0)
+            self.assertIn("failed (1/6)", out_tbl_fail)
 
     def test_acquire_stop_and_daemon_flag_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1922,10 +1976,10 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
                 ["acquire", "--stop", "--job-id", "does-not-exist", "--state-dir", str(state_dir)],
                 ["acquire", "--accelerator", "T4", "--all", "--state-dir", str(state_dir)],
                 ["acquire", "--accelerator", "T4", "--job-id", "j1", "--state-dir", str(state_dir)],
-                ["stop-acquire", "--all", "j1", "--state-dir", str(state_dir)],
-                ["stop-acquire", "j1", "--accelerator", "T4", "--state-dir", str(state_dir)],
-                ["stop-acquire", "--stop-timeout", "-1", "--state-dir", str(state_dir)],
-                ["acquire-status", "missing-job", "--state-dir", str(state_dir)],
+                ["stop", "--all", "j1", "--state-dir", str(state_dir)],
+                ["stop", "j1", "--accelerator", "T4", "--state-dir", str(state_dir)],
+                ["stop", "--stop-timeout", "-1", "--state-dir", str(state_dir)],
+                ["status", "missing-job", "--state-dir", str(state_dir)],
             )
             for argv in bad_cases:
                 rc, _, err = self._run_cli(argv)
@@ -1960,9 +2014,109 @@ class TestColabRuntimeManagerCLI(unittest.TestCase):
             self.assertIn("Provisioning Colab runtime", fg_log_text)
             self.assertIn("runtimes/rt-created-1", fg_log_text)
 
-            rc_empty, out_empty, _ = self._run_cli(["acquire-status", "--state-dir", str(state_dir)])
+            rc_empty, out_empty, _ = self._run_cli(["status", "--state-dir", str(state_dir)])
             self.assertEqual(rc_empty, 0)
             self.assertIn("No acquire daemon jobs found.", out_empty)
+
+    def test_refresh_job_record_legacy_attempt_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            job_file = Path(tmpdir) / "jobs" / "legacy_job.json"
+            job_file.parent.mkdir(parents=True)
+            job_file.write_text(
+                json.dumps(
+                    {
+                        "job_id": "legacy_job",
+                        "pid": 999999999,
+                        "status": "stopped",
+                        "accelerator": "V5E1",
+                        "wait_retries": 10,
+                        "log_file": str(Path(tmpdir) / "legacy.log"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            refreshed = crm._refresh_job_record(job_file)
+            self.assertIsNotNone(refreshed)
+            self.assertEqual(refreshed["current_attempt"], 0)
+            self.assertEqual(refreshed["total_attempts"], 11)
+            self.assertEqual(refreshed["status_display"], "stopped (0/11)")
+            table = crm._format_jobs_table([refreshed])
+            self.assertIn("stopped (0/11)", table)
+
+    def test_subcommands_are_single_name_with_no_aliases(self) -> None:
+        parser = crm.build_parser()
+        subparsers_actions = [
+            action for action in parser._actions if getattr(action, "choices", None) is not None
+        ]
+        self.assertEqual(len(subparsers_actions), 1)
+        self.assertEqual(
+            set(subparsers_actions[0].choices.keys()),
+            {"acquire", "stop", "status", "list", "get", "release", "specs"},
+        )
+        removed_aliases = (
+            "create",
+            "stop-acquire",
+            "cancel-acquire",
+            "acquire-status",
+            "jobs",
+            "ls",
+            "inspect",
+            "delete",
+            "list-specs",
+        )
+        for alias in removed_aliases:
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    crm.parse_args([alias])
+            self.assertNotEqual(ctx.exception.code, 0, msg=f"Removed alias {alias!r} should fail")
+
+    def test_acquire_default_wait_interval_and_100_total_attempts(self) -> None:
+        parsed = crm.parse_args(["acquire", "--accelerator", "V5E1"])
+        self.assertEqual(parsed.wait_interval, 3.0)
+        self.assertEqual(parsed.wait_retries, 99)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir) / "rm_state"
+            self.addCleanup(self._cleanup_state_daemons, state_dir)
+
+            rc, out, err = self._run_cli(
+                [
+                    "acquire",
+                    "--accelerator",
+                    "V5E1",
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                    "--access-token",
+                    "tok-defaults",
+                    "--api-base-url",
+                    self.base_url,
+                ]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            launch_info = json.loads(out)
+            self.assertEqual(launch_info["wait_interval"], 3.0)
+            self.assertEqual(launch_info["wait_retries"], 99)
+            self.assertEqual(launch_info["total_attempts"], 100)
+            job_id = launch_info["job_id"]
+
+            deadline = time.monotonic() + 10.0
+            rec = None
+            while time.monotonic() < deadline:
+                rc_st, out_st, _ = self._run_cli(
+                    ["status", job_id, "--state-dir", str(state_dir), "--json"]
+                )
+                self.assertEqual(rc_st, 0)
+                rec = json.loads(out_st)
+                if rec["effective_status"] in ("succeeded", "failed", "stopped", "exited"):
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["effective_status"], "succeeded", msg=str(rec))
+            self.assertEqual(rec["current_attempt"], 1)
+            self.assertEqual(rec["total_attempts"], 100)
+            self.assertEqual(rec["status_display"], "succeeded (1/100)")
 
 
 if __name__ == "__main__":
