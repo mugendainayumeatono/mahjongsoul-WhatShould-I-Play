@@ -23,6 +23,75 @@ def _make_divisible(val: float, divisor: int = 8) -> int:
     return rounded
 
 
+def _make_batchnorm2d(num_features: int):
+    """Build an `nn.BatchNorm2d` that also maintains running stats on `torch_tpu`.
+
+    In Colab's `torch_tpu` (`PrivateUse1` TPU backend), C++ `F.batch_norm(..., training=True)`
+    leaves `running_mean` and `running_var` frozen at their initial 0/1 values while still
+    recording their tensor version counters for backward. On `device.type == "tpu"` during
+    training, we explicitly update `running_mean`/`running_var` in float32 under `no_grad`
+    (matching PyTorch's unbiased EMA) and invoke `F.batch_norm` with `None` running buffers
+    so backward never trips an in-place version mismatch. All other devices (`cpu`, `cuda`,
+    `xla`) and `eval()` / ONNX export delegate directly to `nn.BatchNorm2d.forward`.
+    """
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class _TpuSafeBatchNorm2d(nn.BatchNorm2d):
+        def forward(self, input: torch.Tensor) -> torch.Tensor:
+            if (
+                input.device.type == "tpu"
+                and self.training
+                and self.track_running_stats
+                and self.running_mean is not None
+                and self.running_var is not None
+            ):
+                self._check_input_dim(input)
+                n_elem = int(input.shape[0]) * int(input.shape[2]) * int(input.shape[3])
+                if n_elem > 1:
+                    with torch.no_grad():
+                        xf = input.detach().float()
+                        b_mean = xf.mean(dim=(0, 2, 3))
+                        b_var = xf.var(dim=(0, 2, 3), unbiased=True)
+                        if self.momentum is None:
+                            if self.num_batches_tracked is not None:
+                                self.num_batches_tracked.add_(1)
+                                eaf = 1.0 / float(self.num_batches_tracked.item())
+                            else:
+                                eaf = 0.1
+                        else:
+                            if self.num_batches_tracked is not None:
+                                self.num_batches_tracked.add_(1)
+                            eaf = float(self.momentum)
+                        self.running_mean.mul_(1.0 - eaf).add_(b_mean, alpha=eaf)
+                        self.running_var.mul_(1.0 - eaf).add_(b_var, alpha=eaf)
+                return F.batch_norm(
+                    input,
+                    None,
+                    None,
+                    self.weight,
+                    self.bias,
+                    True,
+                    0.0,
+                    self.eps,
+                )
+            return super().forward(input)
+
+    return _TpuSafeBatchNorm2d(num_features)
+
+
+def _masked_smooth_l1_sum(torch_mod, pred, target, mask):
+    """Static-shape masked Smooth-L1 (`beta=1.0`) sum compatible with `torch_tpu`.
+
+    `torch_tpu` lacks `aten::smooth_l1_loss.out`, so we express Huber/Smooth-L1 (`beta=1.0`)
+    via elementary tensor ops (`where`, `abs`, `*`, `-`, `sum`) with identical forward/grad.
+    """
+    diff = (pred - target) * mask
+    abs_diff = diff.abs()
+    return torch_mod.where(abs_diff < 1.0, 0.5 * diff * diff, abs_diff - 0.5).sum()
+
+
 def create_tile_cnn(
     num_classes: int = len(CLASSIFIER_CLASSES),
     width_mult: float = 1.0,
@@ -36,7 +105,7 @@ def create_tile_cnn(
         def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
             super().__init__(
                 nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False),
-                nn.BatchNorm2d(out_ch),
+                _make_batchnorm2d(out_ch),
                 nn.ReLU(inplace=True),
             )
 
@@ -46,16 +115,16 @@ def create_tile_cnn(
             self.conv1 = nn.Conv2d(
                 in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False
             )
-            self.bn1 = nn.BatchNorm2d(out_ch)
+            self.bn1 = _make_batchnorm2d(out_ch)
             self.relu = nn.ReLU(inplace=True)
             self.conv2 = nn.Conv2d(
                 out_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False
             )
-            self.bn2 = nn.BatchNorm2d(out_ch)
+            self.bn2 = _make_batchnorm2d(out_ch)
             if stride != 1 or in_ch != out_ch:
                 self.shortcut: nn.Module = nn.Sequential(
                     nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
-                    nn.BatchNorm2d(out_ch),
+                    _make_batchnorm2d(out_ch),
                 )
             else:
                 self.shortcut = nn.Identity()
@@ -137,16 +206,16 @@ def create_detector_cnn(
             self.conv1 = nn.Conv2d(
                 in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False
             )
-            self.bn1 = nn.BatchNorm2d(out_ch)
+            self.bn1 = _make_batchnorm2d(out_ch)
             self.relu = nn.ReLU(inplace=True)
             self.conv2 = nn.Conv2d(
                 out_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False
             )
-            self.bn2 = nn.BatchNorm2d(out_ch)
+            self.bn2 = _make_batchnorm2d(out_ch)
             if stride != 1 or in_ch != out_ch:
                 self.shortcut: nn.Module = nn.Sequential(
                     nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
-                    nn.BatchNorm2d(out_ch),
+                    _make_batchnorm2d(out_ch),
                 )
             else:
                 self.shortcut = nn.Identity()
@@ -170,10 +239,10 @@ def create_detector_cnn(
             # 640 -> 320
             self.stem = nn.Sequential(
                 nn.Conv2d(3, bc, kernel_size=3, stride=2, padding=1, bias=False),
-                nn.BatchNorm2d(bc),
+                _make_batchnorm2d(bc),
                 nn.ReLU(inplace=True),
                 nn.Conv2d(bc, bc, kernel_size=3, stride=1, padding=1, bias=False),
-                nn.BatchNorm2d(bc),
+                _make_batchnorm2d(bc),
                 nn.ReLU(inplace=True),
             )
             # C2 (s=4, 160), C3 (s=8, 80), C4 (s=16, 40), C5 (s=32, 20)
@@ -191,17 +260,17 @@ def create_detector_cnn(
 
             self.smooth4 = nn.Sequential(
                 nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(fpn_ch),
+                _make_batchnorm2d(fpn_ch),
                 nn.ReLU(inplace=True),
             )
             self.smooth3 = nn.Sequential(
                 nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(fpn_ch),
+                _make_batchnorm2d(fpn_ch),
                 nn.ReLU(inplace=True),
             )
             self.smooth2 = nn.Sequential(
                 nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(fpn_ch),
+                _make_batchnorm2d(fpn_ch),
                 nn.ReLU(inplace=True),
             )
 
@@ -275,16 +344,16 @@ def create_locator_cnn(
             self.conv1 = nn.Conv2d(
                 in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False
             )
-            self.bn1 = nn.BatchNorm2d(out_ch)
+            self.bn1 = _make_batchnorm2d(out_ch)
             self.relu = nn.ReLU(inplace=True)
             self.conv2 = nn.Conv2d(
                 out_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False
             )
-            self.bn2 = nn.BatchNorm2d(out_ch)
+            self.bn2 = _make_batchnorm2d(out_ch)
             if stride != 1 or in_ch != out_ch:
                 self.shortcut: nn.Module = nn.Sequential(
                     nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
-                    nn.BatchNorm2d(out_ch),
+                    _make_batchnorm2d(out_ch),
                 )
             else:
                 self.shortcut = nn.Identity()
@@ -308,10 +377,10 @@ def create_locator_cnn(
             # 640 -> 320
             self.stem = nn.Sequential(
                 nn.Conv2d(3, bc, kernel_size=3, stride=2, padding=1, bias=False),
-                nn.BatchNorm2d(bc),
+                _make_batchnorm2d(bc),
                 nn.ReLU(inplace=True),
                 nn.Conv2d(bc, bc, kernel_size=3, stride=1, padding=1, bias=False),
-                nn.BatchNorm2d(bc),
+                _make_batchnorm2d(bc),
                 nn.ReLU(inplace=True),
             )
             # C2 (s=4, 160), C3 (s=8, 80), C4 (s=16, 40), C5 (s=32, 20)
@@ -329,17 +398,17 @@ def create_locator_cnn(
 
             self.smooth4 = nn.Sequential(
                 nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(fpn_ch),
+                _make_batchnorm2d(fpn_ch),
                 nn.ReLU(inplace=True),
             )
             self.smooth3 = nn.Sequential(
                 nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(fpn_ch),
+                _make_batchnorm2d(fpn_ch),
                 nn.ReLU(inplace=True),
             )
             self.smooth2 = nn.Sequential(
                 nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(fpn_ch),
+                _make_batchnorm2d(fpn_ch),
                 nn.ReLU(inplace=True),
             )
 
@@ -472,10 +541,8 @@ def create_detector_loss(
                 # 2. Static-shape Masked Smooth-L1 on box_f32 (avoids XLA host sync & recompiles)
                 pos_count = pos_mask.sum()
                 mask_4 = pos_mask.expand_as(box_f32)
-                box_loss = F.smooth_l1_loss(
-                    box_f32 * mask_4,
-                    target_box * mask_4,
-                    reduction="sum",
+                box_loss = _masked_smooth_l1_sum(
+                    torch, box_f32, target_box, mask_4
                 ) / (pos_count.clamp(min=1.0) * 4.0)
 
                 # 3. Static-shape Masked CrossEntropy on cls_f32
@@ -578,10 +645,8 @@ def create_locator_loss(
                 # 2. Static-shape Masked Smooth-L1 on box_f32 (avoids XLA host sync & recompiles)
                 pos_count = pos_mask.sum()
                 mask_4 = pos_mask.expand_as(box_f32)
-                box_loss = F.smooth_l1_loss(
-                    box_f32 * mask_4,
-                    target_box * mask_4,
-                    reduction="sum",
+                box_loss = _masked_smooth_l1_sum(
+                    torch, box_f32, target_box, mask_4
                 ) / (pos_count.clamp(min=1.0) * 4.0)
 
                 total = self.hm_weight * hm_loss + self.box_weight * box_loss

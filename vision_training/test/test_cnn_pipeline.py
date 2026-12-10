@@ -598,6 +598,8 @@ class TestPackagingAndNotebook(unittest.TestCase):
         preset_names = (
             "smoke.json",
             "full.json",
+            "custom_all_5epochs.json",
+            "custom_all_10epochs.json",
             "custom_tile_70epochs.json",
             "custom_both_100epochs.json",
         )
@@ -1463,6 +1465,109 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             bx, bt = board_ds_restored[0]
             self.assertEqual(tuple(bx.shape), (3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE))
             self.assertIn("heatmap", bt)
+
+    def test_accelerator_device_forward_backward_and_batchnorm_stats(self) -> None:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from vision_training import train_cnn
+        from vision_training.cnn.models import (
+            MahjongDetectorCNN,
+            MahjongDetectorLoss,
+            MahjongLocatorCNN,
+            MahjongLocatorLoss,
+            MahjongTileCNN,
+            _masked_smooth_l1_sum,
+        )
+
+        # Verify masked Smooth-L1 helper matches F.smooth_l1_loss value and gradients
+        torch.manual_seed(123)
+        pred = torch.randn(2, 4, 8, 8, dtype=torch.float32, requires_grad=True)
+        targ = torch.randn(2, 4, 8, 8, dtype=torch.float32) * 2.5
+        mask = (torch.rand(2, 1, 8, 8) > 0.5).float().expand_as(pred)
+        pred_ref = pred.detach().clone().requires_grad_(True)
+        ours = _masked_smooth_l1_sum(torch, pred, targ, mask)
+        ref = F.smooth_l1_loss(pred_ref * mask, targ * mask, reduction="sum")
+        self.assertAlmostEqual(float(ours.item()), float(ref.item()), places=5)
+        ours.backward()
+        ref.backward()
+        self.assertLess(float((pred.grad - pred_ref.grad).abs().max().item()), 1e-5)
+
+        device, _backend = train_cnn._resolve_device_with_backend("auto")
+        if train_cnn._is_tpu_device(device):
+            from torch.utils.data import DataLoader, TensorDataset
+
+            dl_kw = train_cnn._dataloader_kwargs_for_device(device, 1)
+            self.assertEqual(dl_kw.get("multiprocessing_context"), "spawn")
+            if getattr(device, "type", "") == "tpu":
+                self.assertEqual(os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD"), "0")
+            tiny_dl = DataLoader(TensorDataset(torch.arange(4, dtype=torch.float32)), batch_size=2, num_workers=1, **dl_kw)
+            self.assertEqual(len(list(tiny_dl)), 2)
+
+        # 1) Tile classifier on resolved accelerator updates BatchNorm running stats
+        tile_model = MahjongTileCNN(num_classes=len(CLASSIFIER_CLASSES)).to(device)
+        bn_layers = [m for m in tile_model.modules() if isinstance(m, nn.BatchNorm2d)]
+        self.assertGreater(len(bn_layers), 0)
+        tile_opt = torch.optim.AdamW(tile_model.parameters(), lr=1e-3)
+        tile_model.train()
+        for _ in range(2):
+            tx = (torch.randn(4, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, device=device) * 2.0 + 1.0)
+            ty = torch.tensor([0, 1, 2, 37], dtype=torch.long, device=device)
+            tile_opt.zero_grad(set_to_none=True)
+            with train_cnn._autocast_ctx(device, (device.type == "cuda") or train_cnn._is_tpu_device(device)):
+                tlogits = tile_model(tx)
+            tloss = F.cross_entropy(tlogits.float(), ty)
+            tloss.backward()
+            torch.nn.utils.clip_grad_norm_(tile_model.parameters(), 5.0)
+            train_cnn._step_optimizer(tile_opt, device)
+
+        first_bn = bn_layers[0]
+        rm_cpu = first_bn.running_mean.detach().float().cpu()
+        rv_cpu = first_bn.running_var.detach().float().cpu()
+        self.assertGreater(float(rm_cpu.abs().max().item()), 1e-4)
+        self.assertGreater(float((rv_cpu - 1.0).abs().max().item()), 1e-4)
+
+        tile_model.eval()
+        with torch.no_grad():
+            eval_out = tile_model(torch.randn(2, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, device=device)).float().cpu()
+        self.assertTrue(torch.isfinite(eval_out).all().item())
+
+        # 2) Detector & Locator forward + loss + backward on resolved accelerator
+        fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE
+        boxes = np.array([[40.0, 50.0, 80.0, 110.0], [200.0, 220.0, 240.0, 280.0]], dtype=np.float32)
+        cls_ids = np.array([1, 15], dtype=np.int64)
+        np_t = encode_centernet_targets(boxes, cls_ids)
+        targets_dev = {
+            k: torch.from_numpy(v).unsqueeze(0).repeat(2, *([1] * v.ndim)).to(device)
+            for k, v in np_t.items()
+        }
+        board_x = torch.randn(2, 3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE, device=device)
+
+        det_model = MahjongDetectorCNN(num_classes=len(TILE_CLASSES), base_channels=32).to(device)
+        det_crit = MahjongDetectorLoss().to(device)
+        det_opt = torch.optim.AdamW(det_model.parameters(), lr=1e-3)
+        det_opt.zero_grad(set_to_none=True)
+        with train_cnn._autocast_ctx(device, (device.type == "cuda") or train_cnn._is_tpu_device(device)):
+            det_preds = det_model(board_x)
+        det_loss, _ = det_crit.compute_loss_components(det_preds, targets_dev)
+        det_loss.backward()
+        train_cnn._step_optimizer(det_opt, device)
+        self.assertTrue(torch.isfinite(det_loss.detach().float().cpu()).item())
+
+        loc_model = MahjongLocatorCNN(
+            base_channels=LOCATOR_BASE_CHANNELS,
+            fpn_channels=LOCATOR_FPN_CHANNELS,
+        ).to(device)
+        loc_crit = MahjongLocatorLoss().to(device)
+        loc_opt = torch.optim.AdamW(loc_model.parameters(), lr=1e-3)
+        loc_opt.zero_grad(set_to_none=True)
+        with train_cnn._autocast_ctx(device, (device.type == "cuda") or train_cnn._is_tpu_device(device)):
+            loc_preds = loc_model(board_x)
+        self.assertEqual(tuple(loc_preds[0].shape), (2, 1, fm, fm))
+        loc_loss, _ = loc_crit.compute_loss_components(loc_preds, targets_dev)
+        loc_loss.backward()
+        train_cnn._step_optimizer(loc_opt, device)
+        self.assertTrue(torch.isfinite(loc_loss.detach().float().cpu()).item())
 
 
 if __name__ == "__main__":

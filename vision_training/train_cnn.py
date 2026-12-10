@@ -191,6 +191,15 @@ def _is_xla_device(device) -> bool:
     return getattr(device, "type", "") == "xla"
 
 
+def _dataloader_kwargs_for_device(device, num_workers: int) -> Dict[str, Any]:
+    """Return DataLoader kwargs and isolate spawned CPU workers from TPU `/dev/accel0`."""
+    if num_workers > 0 and _is_tpu_device(device):
+        if getattr(device, "type", "") == "tpu":
+            os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+        return {"multiprocessing_context": "spawn"}
+    return {}
+
+
 def _xla_sync() -> None:
     try:
         torch_xla = importlib.import_module("torch_xla")
@@ -576,7 +585,7 @@ def _train_tile_stage(
     )
 
     pin_mem = device.type == "cuda"
-    dl_kwargs = {"multiprocessing_context": "spawn"} if (num_workers > 0 and _is_tpu_device(device)) else {}
+    dl_kwargs = _dataloader_kwargs_for_device(device, num_workers)
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -777,7 +786,7 @@ def _train_detector_stage(
     )
 
     pin_mem = device.type == "cuda"
-    dl_kwargs = {"multiprocessing_context": "spawn"} if (num_workers > 0 and _is_tpu_device(device)) else {}
+    dl_kwargs = _dataloader_kwargs_for_device(device, num_workers)
     train_ds = build_synthetic_board_torch_dataset(
         train_samples,
         num_samples=boards_per_epoch,
@@ -995,7 +1004,7 @@ def train_tile_locator(
     )
 
     pin_mem = device.type == "cuda"
-    dl_kwargs = {"multiprocessing_context": "spawn"} if (num_workers > 0 and _is_tpu_device(device)) else {}
+    dl_kwargs = _dataloader_kwargs_for_device(device, num_workers)
     train_ds = build_synthetic_board_torch_dataset(
         train_samples,
         num_samples=boards_per_epoch,
