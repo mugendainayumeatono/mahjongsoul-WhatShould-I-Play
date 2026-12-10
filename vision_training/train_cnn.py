@@ -47,6 +47,7 @@ from vision_training.cnn.constants import (
     TILE_CLASSES,
     TILE_INPUT_SIZE,
     TILE_TRAINING_PARAMS,
+    VALID_TRAINING_PRECISIONS,
     VALID_TRAINING_STAGES,
     format_training_stages,
     parse_training_stages,
@@ -342,34 +343,314 @@ def _make_grad_scaler(use_scaler: bool):
     return torch.cuda.amp.GradScaler(enabled=True)
 
 
-def _autocast_ctx(device, use_amp: bool):
+def _cuda_supports_bf16(torch_mod) -> Tuple[bool, str]:
+    """Return whether CUDA supports native (non-emulated) BF16 hardware execution."""
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    is_bf16_fn = getattr(cuda_mod, "is_bf16_supported", None) if cuda_mod is not None else None
+    if not callable(is_bf16_fn):
+        return False, "torch.cuda.is_bf16_supported is unavailable"
+
+    supported = False
+    try:
+        sig = inspect.signature(is_bf16_fn)
+        if "including_emulation" in sig.parameters:
+            supported = bool(is_bf16_fn(including_emulation=False))
+        else:
+            supported = bool(is_bf16_fn())
+    except (TypeError, ValueError):
+        supported = bool(is_bf16_fn())
+
+    dev_name = ""
+    try:
+        get_name = getattr(cuda_mod, "get_device_name", None)
+        if callable(get_name):
+            name_val = str(get_name(0) or "").strip()
+            if name_val:
+                dev_name = f" ({name_val})"
+    except Exception:
+        pass
+
+    if not supported:
+        return (
+            False,
+            f"CUDA device{dev_name} does not support native BF16 "
+            "(requires Ampere/SM>=8.0 or newer, e.g. L4/A100/H100)",
+        )
+    return True, f"native CUDA BF16 supported{dev_name}"
+
+
+def _build_autocast_context(torch_mod, device, amp_dtype):
+    """Build a strict PyTorch autocast context manager without silent fallback."""
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+
+    dev_type = getattr(device, "type", "cpu")
+    amp_mod = getattr(torch_mod, "amp", None)
+    autocast_fn = getattr(amp_mod, "autocast", None) if amp_mod is not None else None
+    if autocast_fn is not None:
+        return autocast_fn(device_type=dev_type, dtype=amp_dtype, enabled=True)
+    if dev_type == "cuda":
+        cuda_amp = getattr(getattr(torch_mod, "cuda", None), "amp", None)
+        cuda_autocast = getattr(cuda_amp, "autocast", None) if cuda_amp is not None else None
+        if cuda_autocast is not None:
+            return cuda_autocast(dtype=amp_dtype, enabled=True)
+    raise RuntimeError(
+        f"PyTorch autocast API is unavailable for device_type={dev_type!r} and dtype={amp_dtype}."
+    )
+
+
+def _probe_autocast_dtype(torch_mod, device, amp_dtype) -> Tuple[bool, str]:
+    """Verify via a tiny conv2d probe that autocast actively lowers dtype on `device`."""
+    dev_type = getattr(device, "type", "cpu")
+    amp_mod = getattr(torch_mod, "amp", None)
+    if getattr(amp_mod, "autocast", None) is not None:
+        is_avail = getattr(getattr(amp_mod, "autocast_mode", None), "is_autocast_available", None)
+        if callable(is_avail):
+            try:
+                if not is_avail(dev_type):
+                    return False, f"torch.amp.autocast is unavailable for device type '{dev_type}'"
+            except Exception as exc:
+                return False, f"torch.amp.autocast_mode.is_autocast_available('{dev_type}') failed: {exc}"
+
+    try:
+        with torch_mod.no_grad():
+            x = torch_mod.ones((1, 1, 3, 3), device=device, dtype=torch_mod.float32)
+            w = torch_mod.ones((1, 1, 3, 3), device=device, dtype=torch_mod.float32)
+            with _build_autocast_context(torch_mod, device, amp_dtype):
+                out = torch_mod.nn.functional.conv2d(x, w)
+        if _is_xla_device(device):
+            _xla_sync()
+    except Exception as exc:
+        return False, f"autocast probe failed on device '{device}' with dtype={amp_dtype}: {exc}"
+
+    if getattr(out, "dtype", None) != amp_dtype:
+        return (
+            False,
+            f"autocast on device '{device}' with dtype={amp_dtype} did not lower conv2d dtype "
+            f"(got {getattr(out, 'dtype', None)}); refusing silent fallback",
+        )
+
+    try:
+        is_finite = bool(torch_mod.isfinite(out).all().item())
+    except Exception as exc:
+        return False, f"autocast probe finiteness check failed on device '{device}': {exc}"
+    if not is_finite:
+        return False, f"autocast probe produced non-finite output on device '{device}' with dtype={amp_dtype}"
+
+    return True, f"verified conv2d autocast ({dev_type}, {amp_dtype})"
+
+
+def _resolve_training_precision(
+    device,
+    precision_arg: str,
+    device_backend: str = "",
+) -> Dict[str, Any]:
+    """Resolve and strictly verify training numeric precision with zero silent fallback."""
+    requested = str(precision_arg or "").strip().lower()
+    if requested not in VALID_TRAINING_PRECISIONS:
+        raise ValueError(
+            "Training parameter 'precision' must be one of "
+            f"{', '.join(VALID_TRAINING_PRECISIONS)} (got {precision_arg!r})."
+        )
+
+    dev_type = getattr(device, "type", "cpu")
+    backend_label = device_backend or dev_type
+
+    def _make_info(
+        effective: str,
+        use_amp: bool,
+        amp_dtype: Any,
+        amp_dtype_name: Optional[str],
+        use_scaler: bool,
+        reason: str,
+    ) -> Dict[str, Any]:
+        return {
+            "requested": requested,
+            "effective": effective,
+            "use_amp": use_amp,
+            "amp_dtype": amp_dtype,
+            "amp_dtype_name": amp_dtype_name,
+            "use_scaler": use_scaler,
+            "autocast_device_type": dev_type if use_amp else None,
+            "reason": reason,
+        }
+
+    if requested == "fp32":
+        return _make_info("fp32", False, None, None, False, f"explicit fp32 on {backend_label}")
+
+    if requested == "auto" and dev_type == "cpu":
+        return _make_info("fp32", False, None, None, False, "auto precision selects fp32 on cpu")
+
+    import torch
+
+    if dev_type == "cuda":
+        if requested == "bf16":
+            bf16_hw, hw_msg = _cuda_supports_bf16(torch)
+            if not bf16_hw:
+                raise RuntimeError(
+                    f"Requested precision 'bf16' is not supported on device '{device}' ({backend_label}): "
+                    f"{hw_msg}. Refusing silent fallback; use 'fp16', 'fp32', or 'auto'."
+                )
+            ok, probe_msg = _probe_autocast_dtype(torch, device, torch.bfloat16)
+            if not ok:
+                raise RuntimeError(
+                    f"Requested precision 'bf16' failed verification on device '{device}' ({backend_label}): "
+                    f"{probe_msg}. Refusing silent fallback."
+                )
+            return _make_info(
+                "bf16",
+                True,
+                torch.bfloat16,
+                "bfloat16",
+                False,
+                f"explicit bf16 ({hw_msg}; {probe_msg}; GradScaler disabled)",
+            )
+
+        if requested == "fp16":
+            ok, probe_msg = _probe_autocast_dtype(torch, device, torch.float16)
+            if not ok:
+                raise RuntimeError(
+                    f"Requested precision 'fp16' failed verification on device '{device}' ({backend_label}): "
+                    f"{probe_msg}. Refusing silent fallback."
+                )
+            return _make_info(
+                "fp16",
+                True,
+                torch.float16,
+                "float16",
+                True,
+                f"explicit fp16 ({probe_msg}; GradScaler enabled)",
+            )
+
+        # requested == "auto" on CUDA: prefer native BF16 (Ampere+), else FP16 (e.g. T4)
+        bf16_hw, hw_msg = _cuda_supports_bf16(torch)
+        if bf16_hw:
+            ok_bf16, probe_bf16 = _probe_autocast_dtype(torch, device, torch.bfloat16)
+            if not ok_bf16:
+                raise RuntimeError(
+                    f"Auto precision selected 'bf16' on BF16-capable CUDA device '{device}' ({backend_label}), "
+                    f"but verification failed: {probe_bf16}. Refusing silent fallback."
+                )
+            return _make_info(
+                "bf16",
+                True,
+                torch.bfloat16,
+                "bfloat16",
+                False,
+                f"auto selected bf16 ({hw_msg}; {probe_bf16}; GradScaler disabled)",
+            )
+
+        ok_fp16, probe_fp16 = _probe_autocast_dtype(torch, device, torch.float16)
+        if not ok_fp16:
+            raise RuntimeError(
+                f"Auto precision could not verify CUDA AMP on device '{device}' ({backend_label}) "
+                f"(bf16: {hw_msg}; fp16: {probe_fp16}). Refusing silent fallback to fp32; "
+                "explicitly set precision='fp32' to run without AMP."
+            )
+        return _make_info(
+            "fp16",
+            True,
+            torch.float16,
+            "float16",
+            True,
+            f"auto selected fp16 ({hw_msg}; {probe_fp16}; GradScaler enabled)",
+        )
+
+    if _is_tpu_device(device):
+        if requested == "fp16":
+            raise RuntimeError(
+                f"Requested precision 'fp16' is not supported on TPU/XLA device '{device}' ({backend_label}). "
+                "Refusing silent fallback; use 'bf16', 'fp32', or 'auto'."
+            )
+        ok, probe_msg = _probe_autocast_dtype(torch, device, torch.bfloat16)
+        if not ok:
+            raise RuntimeError(
+                f"Precision '{requested}' requires verified BF16 autocast on TPU device '{device}' "
+                f"({backend_label}), but verification failed: {probe_msg}. Refusing silent fallback to fp32; "
+                "explicitly set precision='fp32' to run without BF16."
+            )
+        mode_label = "explicit bf16" if requested == "bf16" else "auto selected bf16"
+        return _make_info(
+            "bf16",
+            True,
+            torch.bfloat16,
+            "bfloat16",
+            False,
+            f"{mode_label} on {backend_label} ({probe_msg}; GradScaler disabled)",
+        )
+
+    if dev_type == "cpu":
+        if requested == "fp16":
+            raise RuntimeError(
+                "Requested precision 'fp16' is not supported on CPU (AMP FP16 + GradScaler requires CUDA). "
+                "Refusing silent fallback; use 'fp32', 'bf16', or 'auto'."
+            )
+        ok, probe_msg = _probe_autocast_dtype(torch, device, torch.bfloat16)
+        if not ok:
+            raise RuntimeError(
+                f"Requested precision 'bf16' is not supported on CPU: {probe_msg}. "
+                "Refusing silent fallback; use 'fp32' or 'auto'."
+            )
+        return _make_info(
+            "bf16",
+            True,
+            torch.bfloat16,
+            "bfloat16",
+            False,
+            f"explicit bf16 on cpu ({probe_msg}; GradScaler disabled)",
+        )
+
+    if requested == "auto":
+        return _make_info("fp32", False, None, None, False, f"auto precision selects fp32 on {backend_label}")
+    if requested == "bf16":
+        ok, probe_msg = _probe_autocast_dtype(torch, device, torch.bfloat16)
+        if not ok:
+            raise RuntimeError(
+                f"Requested precision 'bf16' is not supported on device '{device}' ({backend_label}): "
+                f"{probe_msg}. Refusing silent fallback."
+            )
+        return _make_info(
+            "bf16",
+            True,
+            torch.bfloat16,
+            "bfloat16",
+            False,
+            f"explicit bf16 on {backend_label} ({probe_msg}; GradScaler disabled)",
+        )
+    raise RuntimeError(
+        f"Requested precision '{requested}' is not supported on device '{device}' ({backend_label}). "
+        "Refusing silent fallback."
+    )
+
+
+def _precision_summary_dict(precision_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a JSON-serializable summary of resolved precision metadata."""
+    return {
+        "requested": precision_info["requested"],
+        "effective": precision_info["effective"],
+        "use_amp": bool(precision_info["use_amp"]),
+        "amp_dtype": precision_info["amp_dtype_name"],
+        "use_scaler": bool(precision_info["use_scaler"]),
+        "autocast_device_type": precision_info["autocast_device_type"],
+        "reason": precision_info["reason"],
+    }
+
+
+def _autocast_ctx(device, use_amp: bool, amp_dtype=None):
     if not use_amp:
         return contextlib.nullcontext()
     import torch
 
-    dev_type = getattr(device, "type", "cpu")
-    if dev_type == "cuda":
-        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
-            return torch.amp.autocast(device_type="cuda", enabled=True)
-        return torch.cuda.amp.autocast(enabled=True)
+    if amp_dtype is None:
+        resolved = _resolve_training_precision(device, "auto")
+        if not resolved["use_amp"] or resolved["amp_dtype"] is None:
+            raise RuntimeError(
+                f"AMP autocast requested on device '{device}', but resolved precision is "
+                f"'{resolved['effective']}' without an autocast dtype."
+            )
+        amp_dtype = resolved["amp_dtype"]
 
-    if _is_tpu_device(device):
-        amp_mod = getattr(torch, "amp", None)
-        autocast_fn = getattr(amp_mod, "autocast", None) if amp_mod is not None else None
-        if autocast_fn is not None:
-            is_avail = getattr(getattr(amp_mod, "autocast_mode", None), "is_autocast_available", None)
-            if callable(is_avail):
-                try:
-                    if not is_avail(dev_type):
-                        return contextlib.nullcontext()
-                except Exception:
-                    return contextlib.nullcontext()
-            try:
-                return autocast_fn(device_type=dev_type, dtype=torch.bfloat16, enabled=True)
-            except (RuntimeError, ValueError, TypeError):
-                return contextlib.nullcontext()
-
-    return contextlib.nullcontext()
+    return _build_autocast_context(torch, device, amp_dtype)
 
 
 def _save_labels_json(output_dir: Path) -> Path:
@@ -567,14 +848,20 @@ def _train_tile_stage(
     device,
     num_workers: int,
     export_onnx: bool,
+    precision_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader
 
+    resolved_prec = (
+        precision_info
+        if precision_info is not None
+        else _resolve_training_precision(device, "auto")
+    )
     print(
         f"\n=== Stage 1: Tile Classifier ({len(train_samples)} train, {len(val_samples)} val, "
-        f"epochs={epochs}, batch_size={batch_size}, device={device}) ==="
+        f"epochs={epochs}, batch_size={batch_size}, device={device}, precision={resolved_prec['effective']}) ==="
     )
 
     train_ds = build_tile_torch_dataset(
@@ -618,8 +905,9 @@ def _train_tile_stage(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
     )
-    use_scaler = device.type == "cuda"
-    use_amp = (device.type == "cuda") or _is_tpu_device(device)
+    use_scaler = bool(resolved_prec["use_scaler"])
+    use_amp = bool(resolved_prec["use_amp"])
+    amp_dtype = resolved_prec["amp_dtype"]
     scaler = _make_grad_scaler(use_scaler)
 
     best_val_acc = -1.0
@@ -643,7 +931,7 @@ def _train_tile_stage(
             y_batch = y_batch.to(device, non_blocking=pin_mem)
             optimizer.zero_grad(set_to_none=True)
 
-            with _autocast_ctx(device, use_amp):
+            with _autocast_ctx(device, use_amp, amp_dtype):
                 logits = model(x_batch)
             loss = criterion(logits.float(), y_batch)
 
@@ -678,7 +966,7 @@ def _train_tile_stage(
             for x_batch, y_batch in val_loader:
                 x_batch = x_batch.to(device, non_blocking=pin_mem)
                 y_batch = y_batch.to(device, non_blocking=pin_mem)
-                with _autocast_ctx(device, use_amp):
+                with _autocast_ctx(device, use_amp, amp_dtype):
                     logits = model(x_batch)
                 loss = criterion(logits.float(), y_batch)
                 bs = int(y_batch.size(0))
@@ -731,6 +1019,7 @@ def _train_tile_stage(
                     "epoch": epoch,
                     "val_acc": val_acc,
                     "val_loss": val_loss,
+                    "precision": resolved_prec["effective"],
                     "from_scratch": True,
                 },
                 ckpt_path,
@@ -776,13 +1065,20 @@ def _train_detector_stage(
     device,
     num_workers: int,
     export_onnx: bool,
+    precision_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     import torch
     from torch.utils.data import DataLoader
 
+    resolved_prec = (
+        precision_info
+        if precision_info is not None
+        else _resolve_training_precision(device, "auto")
+    )
     print(
         f"\n=== Stage 2: Board Detector (train_boards={boards_per_epoch}/epoch, "
-        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, device={device}) ==="
+        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, "
+        f"device={device}, precision={resolved_prec['effective']}) ==="
     )
 
     pin_mem = device.type == "cuda"
@@ -826,8 +1122,9 @@ def _train_detector_stage(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
     )
-    use_scaler = device.type == "cuda"
-    use_amp = (device.type == "cuda") or _is_tpu_device(device)
+    use_scaler = bool(resolved_prec["use_scaler"])
+    use_amp = bool(resolved_prec["use_amp"])
+    amp_dtype = resolved_prec["amp_dtype"]
     scaler = _make_grad_scaler(use_scaler)
 
     best_val_loss = float("inf")
@@ -853,7 +1150,7 @@ def _train_detector_stage(
             targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
             optimizer.zero_grad(set_to_none=True)
 
-            with _autocast_ctx(device, use_amp):
+            with _autocast_ctx(device, use_amp, amp_dtype):
                 preds = model(x_batch)
             loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
 
@@ -892,7 +1189,7 @@ def _train_detector_stage(
             for x_batch, targets in val_loader:
                 x_batch = x_batch.to(device, non_blocking=pin_mem)
                 targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
-                with _autocast_ctx(device, use_amp):
+                with _autocast_ctx(device, use_amp, amp_dtype):
                     preds = model(x_batch)
                 loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
                 bs = int(x_batch.size(0))
@@ -949,6 +1246,7 @@ def _train_detector_stage(
                     "stride": DETECTOR_STRIDE,
                     "epoch": epoch,
                     "val_loss": val_loss,
+                    "precision": resolved_prec["effective"],
                     "from_scratch": True,
                 },
                 ckpt_path,
@@ -993,14 +1291,21 @@ def train_tile_locator(
     device,
     num_workers: int,
     export_onnx: bool,
+    precision_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Train the class-agnostic 640x640 MahjongLocatorCNN from scratch and optionally export ONNX."""
     import torch
     from torch.utils.data import DataLoader
 
+    resolved_prec = (
+        precision_info
+        if precision_info is not None
+        else _resolve_training_precision(device, "auto")
+    )
     print(
         f"\n=== Stage 3: Tile Locator (train_boards={boards_per_epoch}/epoch, "
-        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, device={device}) ==="
+        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, "
+        f"device={device}, precision={resolved_prec['effective']}) ==="
     )
 
     pin_mem = device.type == "cuda"
@@ -1047,8 +1352,9 @@ def train_tile_locator(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, epochs), eta_min=lr * 0.01
     )
-    use_scaler = device.type == "cuda"
-    use_amp = (device.type == "cuda") or _is_tpu_device(device)
+    use_scaler = bool(resolved_prec["use_scaler"])
+    use_amp = bool(resolved_prec["use_amp"])
+    amp_dtype = resolved_prec["amp_dtype"]
     scaler = _make_grad_scaler(use_scaler)
 
     best_val_loss = float("inf")
@@ -1073,7 +1379,7 @@ def train_tile_locator(
             targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
             optimizer.zero_grad(set_to_none=True)
 
-            with _autocast_ctx(device, use_amp):
+            with _autocast_ctx(device, use_amp, amp_dtype):
                 preds = model(x_batch)
             loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
 
@@ -1110,7 +1416,7 @@ def train_tile_locator(
             for x_batch, targets in val_loader:
                 x_batch = x_batch.to(device, non_blocking=pin_mem)
                 targets_dev = {k: v.to(device, non_blocking=pin_mem) for k, v in targets.items()}
-                with _autocast_ctx(device, use_amp):
+                with _autocast_ctx(device, use_amp, amp_dtype):
                     preds = model(x_batch)
                 loss, loss_parts = criterion.compute_loss_components(preds, targets_dev)
                 bs = int(x_batch.size(0))
@@ -1162,6 +1468,7 @@ def train_tile_locator(
                     "output_names": list(LOCATOR_OUTPUT_NAMES),
                     "epoch": epoch,
                     "val_loss": val_loss,
+                    "precision": resolved_prec["effective"],
                     "from_scratch": True,
                 },
                 ckpt_path,
@@ -1551,6 +1858,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config).")
     parser.add_argument("--device", default=None, help="Compute device ('auto', 'cuda', 'tpu', 'xla', 'cpu'; overrides config).")
     parser.add_argument(
+        "--precision",
+        default=None,
+        help=(
+            "Training numeric precision ('auto', 'bf16', 'fp16', 'fp32'; overrides config). "
+            "Unsupported device/precision combinations fail fast without silent fallback."
+        ),
+    )
+    parser.add_argument(
         "--num-workers",
         type=int,
         default=None,
@@ -1596,16 +1911,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     seed = int(training_params["seed"])
     lr = float(training_params["lr"])
     device_name = str(training_params["device"])
+    precision_name = str(training_params["precision"])
     num_workers = int(training_params["num_workers"])
     export_onnx = bool(training_params["export_onnx"])
 
     data_dir = Path(args.data_dir)
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    device, device_backend = _resolve_device_with_backend(device_name)
+    try:
+        device, device_backend = _resolve_device_with_backend(device_name)
+        precision_info = _resolve_training_precision(
+            device,
+            precision_name,
+            device_backend=device_backend,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     _seed_everything(seed, device=device)
-    print(f"Using device={device} (backend={device_backend}), stages={','.join(selected_stages)}")
+    print(
+        f"Using device={device} (backend={device_backend}), "
+        f"precision={precision_info['effective']} "
+        f"(requested={precision_info['requested']}, "
+        f"amp={precision_info['use_amp']}, "
+        f"amp_dtype={precision_info['amp_dtype_name'] or 'none'}, "
+        f"grad_scaler={precision_info['use_scaler']}, "
+        f"reason={precision_info['reason']}), "
+        f"stages={','.join(selected_stages)}"
+    )
 
     samples = scan_tile_dataset(data_dir)
     if not samples:
@@ -1642,6 +1977,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             device=device,
             num_workers=num_workers,
             export_onnx=export_onnx,
+            precision_info=precision_info,
         )
 
     if "detector" in selected_stages:
@@ -1658,6 +1994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             device=device,
             num_workers=num_workers,
             export_onnx=export_onnx,
+            precision_info=precision_info,
         )
 
     if "locator" in selected_stages:
@@ -1674,6 +2011,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             device=device,
             num_workers=num_workers,
             export_onnx=export_onnx,
+            precision_info=precision_info,
         )
 
     curves_path = _plot_training_curves(output_dir, tile_res, det_res, locator_res)
@@ -1693,6 +2031,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "training_params": training_params,
         "device": str(device),
         "device_backend": device_backend,
+        "precision": precision_info["effective"],
+        "precision_requested": precision_info["requested"],
+        "precision_info": _precision_summary_dict(precision_info),
         "seed": seed,
         "data_dir": str(data_dir),
         "output_dir": str(output_dir),

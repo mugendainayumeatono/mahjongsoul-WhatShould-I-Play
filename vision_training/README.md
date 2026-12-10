@@ -150,7 +150,7 @@ vision_training/
 
 ### 4.1 JSON 训练配置（`vision_training/configs/`）
 
-`train_cnn.py` **没有内置默认超参数**，运行训练时必须通过 `--config` 指定 JSON 配置文件（可通过 CLI 参数单项覆盖）。配置文件必须包含且仅允许以下 **13 个键**（定义于 [cnn/constants.py](cnn/constants.py) `ALLOWED_CONFIG_KEYS`）：
+`train_cnn.py` **没有内置默认超参数**，运行训练时必须通过 `--config` 指定 JSON 配置文件（可通过 CLI 参数单项覆盖）。配置文件必须包含且仅允许以下 **14 个键**（定义于 [cnn/constants.py](cnn/constants.py) `ALLOWED_CONFIG_KEYS`）：
 
 | 键名 | 类型/范围 | 说明 |
 | :--- | :--- | :--- |
@@ -164,7 +164,8 @@ vision_training/
 | `locator_batch_size` | `int >= 1` | `locator` 训练 batch size |
 | `lr` | `float > 0` | AdamW 初始学习率 |
 | `seed` | `int >= 0` | 随机种子（保证数据集划分、增强与合成局可复现） |
-| `device` | `"auto"` / `"cuda"` / `"tpu"` / `"xla"` / `"cpu"` | 训练设备（支持 NVIDIA GPU 与 Google Cloud TPU XLA） |
+| `device` | `"auto"` / `"cuda"` / `"tpu"` / `"xla"` / `"cpu"` | 训练设备（支持 NVIDIA GPU 与 Google Cloud TPU `torch_tpu` / `torch_xla`） |
+| `precision` | `"auto"` / `"bf16"` / `"fp16"` / `"fp32"` | 训练数值精度：`auto`（CUDA Ampere+ 选 `bf16` 且关闭 `GradScaler`，T4 等旧卡选 `fp16` + `GradScaler`，TPU 强制校验 `bf16`，CPU 选 `fp32`）；显式指定不支持的精度或 autocast 校验失败时**立即报错退出，绝不静默降级** |
 | `num_workers` | `int >= 0` | PyTorch `DataLoader` 工作进程数（Windows 本地调试建议设 `0`） |
 | `export_onnx` | `bool` | 训练结束后是否导出 `.onnx` 并做数值一致性校验 |
 
@@ -195,7 +196,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 python vision_training/train_cnn.py --config vision_training/configs/custom_both_100epochs.json --stage locator --epochs-locator 60 --lr 0.0008
 ```
 
-完整 CLI 参数列表（共 19 个选项）：
+完整 CLI 参数列表（共 20 个选项）：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -215,6 +216,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 | `--lr <float>` | 取自 JSON | 覆盖 `lr` |
 | `--seed <int>` | 取自 JSON | 覆盖 `seed` |
 | `--device <dev>` | 取自 JSON | 覆盖 `device`（`auto` / `cuda` / `tpu` / `xla` / `cpu`） |
+| `--precision <p>` | 取自 JSON | 覆盖 `precision`（`auto` / `bf16` / `fp16` / `fp32`；不支持的设备/精度组合直接报错退出，不静默降级） |
 | `--num-workers <int>` | 取自 JSON | 覆盖 `num_workers` |
 | `--export-onnx` / `--no-onnx` | 取自 JSON | 覆盖 `export_onnx`（强制开启或关闭 ONNX 导出与数值校验） |
 

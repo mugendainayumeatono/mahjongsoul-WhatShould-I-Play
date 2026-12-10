@@ -2232,6 +2232,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         "lr": 0.001,
                         "seed": 42,
                         "device": "auto",
+                        "precision": "auto",
                         "num_workers": 0,
                         "export_onnx": True,
                     }
@@ -2241,6 +2242,15 @@ class TestColabRestApiLauncher(unittest.TestCase):
             start_training.validate_training_config(locator_cfg, stage="locator")
             with self.assertRaises(ValueError):
                 start_training.validate_training_config(locator_cfg, stage="all")
+
+            # Invalid precision in config fails fast before launching
+            bad_prec_cfg = tmp / "bad_precision.json"
+            bad_prec_payload = json.loads((VISION_DIR / "configs" / "smoke.json").read_text(encoding="utf-8"))
+            bad_prec_payload["precision"] = "fp8"
+            bad_prec_cfg.write_text(json.dumps(bad_prec_payload), encoding="utf-8")
+            with self.assertRaises(ValueError) as bad_prec_ctx:
+                start_training.validate_training_config(bad_prec_cfg, stage="all")
+            self.assertIn("precision", str(bad_prec_ctx.exception))
 
             # External custom config + comma-separated stage subset is normalized & patched into notebook
             custom_cfg = tmp / "custom_exp.json"

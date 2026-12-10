@@ -46,7 +46,7 @@ description: >-
 - *(注：`vision_training/configs/keepalive_detector_5epochs.json` 专用于 `colab_runtime_manager.py long-keepalive` 周期性保活，`export_onnx=false`，不用于正式模型训练与导出。)*
 - **用户单独指定 config 参数**：
   1. 先读取 `vision_training/configs/full.json` 与 `vision_training/configs/smoke.json` 作为参考基线，核对所选 `--stage` 必需的全部参数：
-     - **公共必需参数（所有 stage）**：`lr`（`> 0` 浮点数）、`seed`（整数）、`device`（非空字符串，通常 `"auto"`）、`num_workers`（`>= 0` 整数）、`export_onnx`（布尔值）。
+     - **公共必需参数（所有 stage）**：`lr`（`> 0` 浮点数）、`seed`（整数）、`device`（非空字符串，通常 `"auto"`）、`precision`（`"auto"` / `"bf16"` / `"fp16"` / `"fp32"`，通常 `"auto"`；不支持的精度组合直接报错退出，绝不静默降级）、`num_workers`（`>= 0` 整数）、`export_onnx`（布尔值）。
      - **单牌分类器必需参数（包含 `tile` 或 `all`）**：`epochs_tile`（`>= 1` 整数）、`batch_size`（`>= 1` 整数）。
      - **全盘检测器必需参数（包含 `detector` 或 `all`）**：`epochs_detector`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数）、`val_boards`（`>= 1` 整数）、`detector_batch_size`（`>= 1` 整数）。
      - **麻将牌定位器必需参数（包含 `locator` 或 `all`）**：`epochs_locator`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数，与检测器共用）、`val_boards`（`>= 1` 整数，与检测器共用）、`locator_batch_size`（`>= 1` 整数）。

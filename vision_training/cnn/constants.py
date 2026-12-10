@@ -47,11 +47,13 @@ DEFAULT_PAD_COLOR: Tuple[int, int, int] = (28, 38, 48)
 
 # Shared pure-Python training stage & config schema (zero torch/cv2/numpy deps)
 VALID_TRAINING_STAGES: Tuple[str, ...] = ("tile", "detector", "locator")
+VALID_TRAINING_PRECISIONS: Tuple[str, ...] = ("auto", "bf16", "fp16", "fp32")
 
 COMMON_TRAINING_PARAMS: Tuple[str, ...] = (
     "lr",
     "seed",
     "device",
+    "precision",
     "num_workers",
     "export_onnx",
 )
@@ -83,6 +85,7 @@ ALLOWED_CONFIG_KEYS: Tuple[str, ...] = (
     "lr",
     "seed",
     "device",
+    "precision",
     "num_workers",
     "export_onnx",
 )
@@ -249,6 +252,19 @@ def validate_training_config(
                     f"Training parameter 'device' must be a non-empty string (got {val!r})."
                 )
             normalized[key] = val.strip()
+        elif key == "precision":
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    "Training parameter 'precision' must be one of "
+                    f"{', '.join(VALID_TRAINING_PRECISIONS)} (got {val!r})."
+                )
+            norm_prec = val.strip().lower()
+            if norm_prec not in VALID_TRAINING_PRECISIONS:
+                raise ValueError(
+                    "Training parameter 'precision' must be one of "
+                    f"{', '.join(VALID_TRAINING_PRECISIONS)} (got {val!r})."
+                )
+            normalized[key] = norm_prec
         elif key == "export_onnx":
             if not isinstance(val, bool):
                 raise ValueError(

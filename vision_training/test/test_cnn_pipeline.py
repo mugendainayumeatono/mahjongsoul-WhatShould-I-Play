@@ -50,6 +50,7 @@ from vision_training.cnn.constants import (  # noqa: E402
     LOCATOR_STRIDE,
     TILE_CLASSES,
     TILE_INPUT_SIZE,
+    VALID_TRAINING_PRECISIONS,
     VALID_TRAINING_STAGES,
     format_training_stages,
     parse_training_stages,
@@ -568,18 +569,31 @@ class TestPackagingAndNotebook(unittest.TestCase):
             "lr": 0.001,
             "seed": 42,
             "device": "auto",
+            "precision": "BF16",
             "num_workers": 0,
             "export_onnx": True,
         }
         validated = validate_training_config(locator_only_cfg, stage="locator")
         self.assertEqual(validated["epochs_locator"], 10)
         self.assertEqual(validated["locator_batch_size"], 8)
+        self.assertEqual(validated["precision"], "bf16")
+        for valid_prec in VALID_TRAINING_PRECISIONS:
+            v_prec = validate_training_config({**locator_only_cfg, "precision": valid_prec}, stage="locator")
+            self.assertEqual(v_prec["precision"], valid_prec)
         with self.assertRaises(ValueError):
             validate_training_config(locator_only_cfg, stage="all")
         with self.assertRaises(ValueError):
             validate_training_config({**locator_only_cfg, "lr": float("nan")}, stage="locator")
         with self.assertRaises(ValueError):
             validate_training_config({**locator_only_cfg, "epochs_locator": True}, stage="locator")
+        for bad_prec in ("bfp", "fp8", "", "  ", 16, True):
+            with self.assertRaises(ValueError):
+                validate_training_config({**locator_only_cfg, "precision": bad_prec}, stage="locator")
+        no_prec_cfg = dict(locator_only_cfg)
+        del no_prec_cfg["precision"]
+        with self.assertRaises(ValueError) as no_prec_ctx:
+            validate_training_config(no_prec_cfg, stage="locator")
+        self.assertIn("precision", str(no_prec_ctx.exception))
 
     def test_train_cnn_config_loading_cli_override_and_missing_param_errors(self) -> None:
         from vision_training import train_cnn
@@ -602,6 +616,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
             "custom_all_10epochs.json",
             "custom_tile_70epochs.json",
             "custom_both_100epochs.json",
+            "keepalive_detector_5epochs.json",
         )
         for cfg_name in preset_names:
             cfg_path = VISION_DIR / "configs" / cfg_name
@@ -628,6 +643,8 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 "16",
                 "--lr",
                 "0.0005",
+                "--precision",
+                "bf16",
                 "--num-workers",
                 "4",
                 "--no-onnx",
@@ -638,6 +655,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
         self.assertEqual(overridden["epochs_locator"], 9)
         self.assertEqual(overridden["locator_batch_size"], 16)
         self.assertAlmostEqual(overridden["lr"], 0.0005)
+        self.assertEqual(overridden["precision"], "bf16")
         self.assertEqual(overridden["num_workers"], 4)
         self.assertFalse(overridden["export_onnx"])
         self.assertEqual(overridden["epochs_detector"], 3)
@@ -851,6 +869,11 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 summary = json.loads((out_dir / "training_summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(summary["stage"], expected_stage_str)
                 self.assertEqual(summary["stages"], expected_order)
+                self.assertEqual(summary["precision"], "fp32")
+                self.assertEqual(summary["precision_requested"], "auto")
+                self.assertEqual(summary["precision_info"]["effective"], "fp32")
+                self.assertFalse(summary["precision_info"]["use_amp"])
+                self.assertFalse(summary["precision_info"]["use_scaler"])
                 self.assertEqual(summary["tile_classifier"] is not None, "tile" in expected_order)
                 self.assertEqual(summary["board_detector"] is not None, "detector" in expected_order)
                 self.assertEqual(summary["tile_locator"] is not None, "locator" in expected_order)
@@ -1065,6 +1088,326 @@ class TestTpuBackendResolution(unittest.TestCase):
             sd = train_cnn._cpu_state_dict(fake_model)
         mock_sync.assert_called_once()
         self.assertTrue(sd["w"].moved_to_cpu)
+
+    def test_strict_precision_resolution_and_no_silent_fallback(self) -> None:
+        import contextlib
+        import io
+        from vision_training import train_cnn
+
+        def _make_fake_torch(
+            *,
+            native_bf16: bool = True,
+            emulated_bf16: bool = True,
+            device_name: str = "NVIDIA L4",
+            autocast_available: Optional[Dict[str, bool]] = None,
+            conv_output_dtype_override: Any = None,
+            raise_on_autocast: Optional[Exception] = None,
+            finite_output: bool = True,
+        ):
+            avail_map = autocast_available if autocast_available is not None else {
+                "cuda": True,
+                "tpu": True,
+                "xla": True,
+                "cpu": True,
+            }
+            active_dtype_stack: List[Any] = []
+
+            class _FakeTensor:
+                def __init__(self, dtype, device) -> None:
+                    self.dtype = dtype
+                    self.device = device
+
+                def all(self):
+                    return self
+
+                def item(self) -> bool:
+                    return finite_output
+
+            @contextlib.contextmanager
+            def _fake_autocast(device_type: str, dtype=None, enabled: bool = True):
+                if raise_on_autocast is not None and enabled:
+                    raise raise_on_autocast
+                if enabled:
+                    active_dtype_stack.append(dtype)
+                try:
+                    yield
+                finally:
+                    if enabled:
+                        active_dtype_stack.pop()
+
+            def _is_bf16_supported(including_emulation: bool = True) -> bool:
+                return emulated_bf16 if including_emulation else native_bf16
+
+            def _fake_conv2d(x, _w):
+                if conv_output_dtype_override is not None:
+                    out_dt = conv_output_dtype_override
+                elif active_dtype_stack:
+                    out_dt = active_dtype_stack[-1]
+                else:
+                    out_dt = x.dtype
+                return _FakeTensor(out_dt, x.device)
+
+            fake_torch = types.ModuleType("torch")
+            fake_torch.float32 = "torch.float32"
+            fake_torch.float16 = "torch.float16"
+            fake_torch.bfloat16 = "torch.bfloat16"
+            fake_torch.no_grad = contextlib.nullcontext
+            fake_torch.ones = lambda _shape, device=None, dtype=None: _FakeTensor(dtype, device)
+            fake_torch.isfinite = lambda t: t
+            fake_torch.nn = types.SimpleNamespace(functional=types.SimpleNamespace(conv2d=_fake_conv2d))
+            fake_torch.cuda = types.SimpleNamespace(
+                is_bf16_supported=_is_bf16_supported,
+                get_device_name=lambda _idx=0: device_name,
+            )
+            fake_torch.amp = types.SimpleNamespace(
+                autocast=_fake_autocast,
+                autocast_mode=types.SimpleNamespace(
+                    is_autocast_available=lambda dev_type: bool(avail_map.get(dev_type, False))
+                ),
+            )
+            return fake_torch
+
+        cuda_dev = types.SimpleNamespace(type="cuda")
+        tpu_dev = types.SimpleNamespace(type="tpu")
+        xla_dev = types.SimpleNamespace(type="xla")
+        cpu_dev = types.SimpleNamespace(type="cpu")
+
+        # 1) CUDA with native BF16 (e.g. L4/A100/H100)
+        fake_l4 = _make_fake_torch(native_bf16=True, emulated_bf16=True, device_name="NVIDIA L4")
+        with mock.patch.dict(sys.modules, {"torch": fake_l4}):
+            p_auto = train_cnn._resolve_training_precision(cuda_dev, "auto", "cuda")
+            self.assertEqual(p_auto["effective"], "bf16")
+            self.assertTrue(p_auto["use_amp"])
+            self.assertEqual(p_auto["amp_dtype"], fake_l4.bfloat16)
+            self.assertFalse(p_auto["use_scaler"])
+
+            p_bf16 = train_cnn._resolve_training_precision(cuda_dev, "bf16", "cuda")
+            self.assertEqual(p_bf16["effective"], "bf16")
+            self.assertFalse(p_bf16["use_scaler"])
+
+            p_fp16 = train_cnn._resolve_training_precision(cuda_dev, "fp16", "cuda")
+            self.assertEqual(p_fp16["effective"], "fp16")
+            self.assertTrue(p_fp16["use_scaler"])
+            self.assertEqual(p_fp16["amp_dtype"], fake_l4.float16)
+
+            p_fp32 = train_cnn._resolve_training_precision(cuda_dev, "fp32", "cuda")
+            self.assertEqual(p_fp32["effective"], "fp32")
+            self.assertFalse(p_fp32["use_amp"])
+            self.assertFalse(p_fp32["use_scaler"])
+
+        # 2) CUDA without native BF16 (e.g. T4 SM 7.5 where emulated=True, native=False)
+        fake_t4 = _make_fake_torch(native_bf16=False, emulated_bf16=True, device_name="Tesla T4")
+        with mock.patch.dict(sys.modules, {"torch": fake_t4}):
+            p_t4_auto = train_cnn._resolve_training_precision(cuda_dev, "auto", "cuda")
+            self.assertEqual(p_t4_auto["effective"], "fp16")
+            self.assertTrue(p_t4_auto["use_amp"])
+            self.assertTrue(p_t4_auto["use_scaler"])
+
+            with self.assertRaises(RuntimeError) as t4_bf16_err:
+                train_cnn._resolve_training_precision(cuda_dev, "bf16", "cuda")
+            self.assertIn("Tesla T4", str(t4_bf16_err.exception))
+            self.assertIn("Refusing silent fallback", str(t4_bf16_err.exception))
+
+        # 3) Silent no-op autocast (conv2d stays float32) MUST be rejected
+        fake_noop = _make_fake_torch(
+            native_bf16=True,
+            conv_output_dtype_override="torch.float32",
+        )
+        with mock.patch.dict(sys.modules, {"torch": fake_noop}):
+            for dev, backend, prec in (
+                (cuda_dev, "cuda", "bf16"),
+                (cuda_dev, "cuda", "fp16"),
+                (cuda_dev, "cuda", "auto"),
+                (tpu_dev, "torch_tpu", "bf16"),
+                (tpu_dev, "torch_tpu", "auto"),
+                (cpu_dev, "cpu", "bf16"),
+            ):
+                with self.assertRaises(RuntimeError) as noop_err:
+                    train_cnn._resolve_training_precision(dev, prec, backend)
+                self.assertIn("did not lower conv2d dtype", str(noop_err.exception))
+
+        # 4) TPU / XLA verified BF16 works; fp16 rejected; unavailable autocast rejected (no silent fp32 fallback)
+        fake_tpu_ok = _make_fake_torch()
+        with mock.patch.dict(sys.modules, {"torch": fake_tpu_ok}), mock.patch.object(train_cnn, "_xla_sync"):
+            for dev, backend in ((tpu_dev, "torch_tpu"), (xla_dev, "torch_xla")):
+                for prec in ("auto", "bf16"):
+                    p_tpu = train_cnn._resolve_training_precision(dev, prec, backend)
+                    self.assertEqual(p_tpu["effective"], "bf16")
+                    self.assertTrue(p_tpu["use_amp"])
+                    self.assertFalse(p_tpu["use_scaler"])
+                with self.assertRaises(RuntimeError) as tpu_fp16_err:
+                    train_cnn._resolve_training_precision(dev, "fp16", backend)
+                self.assertIn("not supported on TPU/XLA", str(tpu_fp16_err.exception))
+                p_tpu_fp32 = train_cnn._resolve_training_precision(dev, "fp32", backend)
+                self.assertEqual(p_tpu_fp32["effective"], "fp32")
+                self.assertFalse(p_tpu_fp32["use_amp"])
+
+        fake_tpu_no_amp = _make_fake_torch(autocast_available={"cuda": True, "tpu": False, "xla": False, "cpu": True})
+        with mock.patch.dict(sys.modules, {"torch": fake_tpu_no_amp}):
+            for dev, backend in ((tpu_dev, "torch_tpu"), (xla_dev, "torch_xla")):
+                for prec in ("bf16", "auto"):
+                    with self.assertRaises(RuntimeError) as no_amp_err:
+                        train_cnn._resolve_training_precision(dev, prec, backend)
+                    self.assertIn("Refusing silent fallback", str(no_amp_err.exception))
+
+        # 5) CPU: auto->fp32, fp32->fp32, fp16->error, bf16->verified or error
+        with mock.patch.dict(sys.modules, {"torch": fake_tpu_ok}):
+            self.assertEqual(train_cnn._resolve_training_precision(cpu_dev, "auto", "cpu")["effective"], "fp32")
+            p_cpu_bf16 = train_cnn._resolve_training_precision(cpu_dev, "bf16", "cpu")
+            self.assertEqual(p_cpu_bf16["effective"], "bf16")
+            self.assertTrue(p_cpu_bf16["use_amp"])
+            self.assertFalse(p_cpu_bf16["use_scaler"])
+            with self.assertRaises(RuntimeError):
+                train_cnn._resolve_training_precision(cpu_dev, "fp16", "cpu")
+
+        # 6) _autocast_ctx propagates errors (never silently degrades to nullcontext)
+        fake_broken = _make_fake_torch(raise_on_autocast=RuntimeError("boom autocast"))
+        with mock.patch.dict(sys.modules, {"torch": fake_broken}):
+            with self.assertRaises(RuntimeError) as ctx_err:
+                with train_cnn._autocast_ctx(tpu_dev, True, fake_broken.bfloat16):
+                    pass
+            self.assertIn("boom autocast", str(ctx_err.exception))
+
+        # 7) train_cnn.main() exits with code 1 and clear stderr when precision is unsupported on resolved device
+        smoke_cfg = VISION_DIR / "configs" / "smoke.json"
+        err_buf = io.StringIO()
+        with mock.patch.dict(sys.modules, {"torch": fake_t4}), mock.patch.object(
+            train_cnn, "_resolve_device_with_backend", return_value=(cuda_dev, "cuda")
+        ), mock.patch.object(sys, "stderr", err_buf):
+            rc = train_cnn.main(["--config", str(smoke_cfg), "--precision", "bf16"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing silent fallback", err_buf.getvalue())
+
+    def test_tpu_safe_batchnorm2d_casts_bf16_to_fp32_and_restores_dtype(self) -> None:
+        import contextlib
+        from vision_training.cnn import models as cnn_models
+
+        bn_calls: List[Dict[str, Any]] = []
+        autocast_disabled_calls: List[Tuple[str, bool]] = []
+
+        class _FakeTensor:
+            def __init__(self, dtype: str, dev_type: str, shape=(2, 4, 3, 3), val: float = 1.0) -> None:
+                self.dtype = dtype
+                self.device = types.SimpleNamespace(type=dev_type)
+                self.shape = shape
+                self.val = float(val)
+
+            def detach(self):
+                return self
+
+            def float(self):
+                return _FakeTensor("torch.float32", self.device.type, self.shape, self.val)
+
+            def to(self, dtype=None):
+                return _FakeTensor(dtype or self.dtype, self.device.type, self.shape, self.val)
+
+            def mean(self, dim=None):
+                return _FakeTensor(self.dtype, self.device.type, (self.shape[1],), 2.5)
+
+            def var(self, dim=None, unbiased=True):
+                return _FakeTensor(self.dtype, self.device.type, (self.shape[1],), 3.0)
+
+            def mul_(self, factor: float):
+                self.val *= float(factor)
+                return self
+
+            def add_(self, other, alpha: float = 1.0):
+                other_val = other.val if isinstance(other, _FakeTensor) else float(other)
+                self.val += other_val * float(alpha)
+                return self
+
+            def item(self) -> float:
+                return self.val
+
+        class _FakeBaseBN2d:
+            def __init__(self, num_features: int) -> None:
+                self.num_features = num_features
+                self.training = True
+                self.track_running_stats = True
+                self.momentum = 0.1
+                self.eps = 1e-5
+                self.running_mean = _FakeTensor("torch.float32", "tpu", (num_features,), 0.0)
+                self.running_var = _FakeTensor("torch.float32", "tpu", (num_features,), 1.0)
+                self.weight = _FakeTensor("torch.float32", "tpu", (num_features,), 1.0)
+                self.bias = _FakeTensor("torch.float32", "tpu", (num_features,), 0.0)
+                self.num_batches_tracked = _FakeTensor("torch.int64", "tpu", (), 0.0)
+
+            def _check_input_dim(self, _x) -> None:
+                pass
+
+            def forward(self, x):
+                bn_calls.append({"path": "super", "input_dtype": x.dtype, "dev": x.device.type})
+                return x
+
+        def _fake_f_batch_norm(inp, rm, rv, w, b, training, momentum, eps):
+            bn_calls.append(
+                {
+                    "path": "F.batch_norm",
+                    "input_dtype": inp.dtype,
+                    "rm_dtype": rm.dtype if rm is not None else None,
+                    "rv_dtype": rv.dtype if rv is not None else None,
+                    "w_dtype": w.dtype if w is not None else None,
+                    "b_dtype": b.dtype if b is not None else None,
+                    "training": training,
+                }
+            )
+            return _FakeTensor(inp.dtype, inp.device.type, inp.shape, 0.5)
+
+        @contextlib.contextmanager
+        def _fake_autocast(device_type: str, enabled: bool = True):
+            autocast_disabled_calls.append((device_type, enabled))
+            yield
+
+        fake_nn = types.ModuleType("torch.nn")
+        fake_nn.BatchNorm2d = _FakeBaseBN2d
+        fake_F = types.ModuleType("torch.nn.functional")
+        fake_F.batch_norm = _fake_f_batch_norm
+        fake_nn.functional = fake_F
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "torch.bfloat16"
+        fake_torch.float16 = "torch.float16"
+        fake_torch.float32 = "torch.float32"
+        fake_torch.Tensor = _FakeTensor
+        fake_torch.no_grad = contextlib.nullcontext
+        fake_torch.nn = fake_nn
+        fake_torch.amp = types.SimpleNamespace(
+            autocast=_fake_autocast,
+            autocast_mode=types.SimpleNamespace(is_autocast_available=lambda dev: dev == "tpu"),
+        )
+
+        with mock.patch.dict(
+            sys.modules,
+            {"torch": fake_torch, "torch.nn": fake_nn, "torch.nn.functional": fake_F},
+        ):
+            bn = cnn_models._make_batchnorm2d(4)
+            # 1) Training mode on TPU with bf16 input
+            out_tr = bn.forward(_FakeTensor("torch.bfloat16", "tpu"))
+            self.assertEqual(out_tr.dtype, "torch.bfloat16")
+            self.assertEqual(bn_calls[-1]["path"], "F.batch_norm")
+            self.assertEqual(bn_calls[-1]["input_dtype"], "torch.float32")
+            self.assertIsNone(bn_calls[-1]["rm_dtype"])
+            self.assertEqual(bn_calls[-1]["w_dtype"], "torch.float32")
+            self.assertTrue(bn_calls[-1]["training"])
+            self.assertAlmostEqual(bn.running_mean.val, 0.25, places=6)
+            self.assertAlmostEqual(bn.running_var.val, 1.2, places=6)
+            self.assertEqual(autocast_disabled_calls[-1], ("tpu", False))
+
+            # 2) Eval mode on TPU with bf16 input
+            bn.training = False
+            out_ev = bn.forward(_FakeTensor("torch.bfloat16", "tpu"))
+            self.assertEqual(out_ev.dtype, "torch.bfloat16")
+            self.assertEqual(bn_calls[-1]["path"], "F.batch_norm")
+            self.assertEqual(bn_calls[-1]["input_dtype"], "torch.float32")
+            self.assertEqual(bn_calls[-1]["rm_dtype"], "torch.float32")
+            self.assertEqual(bn_calls[-1]["rv_dtype"], "torch.float32")
+            self.assertFalse(bn_calls[-1]["training"])
+            self.assertEqual(autocast_disabled_calls[-1], ("tpu", False))
+
+            # 3) Non-TPU device delegates directly to super().forward
+            out_cpu = bn.forward(_FakeTensor("torch.float32", "cpu"))
+            self.assertEqual(out_cpu.dtype, "torch.float32")
+            self.assertEqual(bn_calls[-1]["path"], "super")
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
@@ -1493,7 +1836,10 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         ref.backward()
         self.assertLess(float((pred.grad - pred_ref.grad).abs().max().item()), 1e-5)
 
-        device, _backend = train_cnn._resolve_device_with_backend("auto")
+        device, backend = train_cnn._resolve_device_with_backend("auto")
+        prec_info = train_cnn._resolve_training_precision(device, "auto", backend)
+        use_amp = bool(prec_info["use_amp"])
+        amp_dtype = prec_info["amp_dtype"]
         if train_cnn._is_tpu_device(device):
             from torch.utils.data import DataLoader, TensorDataset
 
@@ -1514,7 +1860,7 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             tx = (torch.randn(4, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, device=device) * 2.0 + 1.0)
             ty = torch.tensor([0, 1, 2, 37], dtype=torch.long, device=device)
             tile_opt.zero_grad(set_to_none=True)
-            with train_cnn._autocast_ctx(device, (device.type == "cuda") or train_cnn._is_tpu_device(device)):
+            with train_cnn._autocast_ctx(device, use_amp, amp_dtype):
                 tlogits = tile_model(tx)
             tloss = F.cross_entropy(tlogits.float(), ty)
             tloss.backward()
@@ -1529,7 +1875,8 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
 
         tile_model.eval()
         with torch.no_grad():
-            eval_out = tile_model(torch.randn(2, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, device=device)).float().cpu()
+            with train_cnn._autocast_ctx(device, use_amp, amp_dtype):
+                eval_out = tile_model(torch.randn(2, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, device=device)).float().cpu()
         self.assertTrue(torch.isfinite(eval_out).all().item())
 
         # 2) Detector & Locator forward + loss + backward on resolved accelerator
@@ -1547,7 +1894,7 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         det_crit = MahjongDetectorLoss().to(device)
         det_opt = torch.optim.AdamW(det_model.parameters(), lr=1e-3)
         det_opt.zero_grad(set_to_none=True)
-        with train_cnn._autocast_ctx(device, (device.type == "cuda") or train_cnn._is_tpu_device(device)):
+        with train_cnn._autocast_ctx(device, use_amp, amp_dtype):
             det_preds = det_model(board_x)
         det_loss, _ = det_crit.compute_loss_components(det_preds, targets_dev)
         det_loss.backward()
@@ -1561,7 +1908,7 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         loc_crit = MahjongLocatorLoss().to(device)
         loc_opt = torch.optim.AdamW(loc_model.parameters(), lr=1e-3)
         loc_opt.zero_grad(set_to_none=True)
-        with train_cnn._autocast_ctx(device, (device.type == "cuda") or train_cnn._is_tpu_device(device)):
+        with train_cnn._autocast_ctx(device, use_amp, amp_dtype):
             loc_preds = loc_model(board_x)
         self.assertEqual(tuple(loc_preds[0].shape), (2, 1, fm, fm))
         loc_loss, _ = loc_crit.compute_loss_components(loc_preds, targets_dev)

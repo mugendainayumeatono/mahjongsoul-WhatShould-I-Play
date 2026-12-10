@@ -24,15 +24,18 @@ def _make_divisible(val: float, divisor: int = 8) -> int:
 
 
 def _make_batchnorm2d(num_features: int):
-    """Build an `nn.BatchNorm2d` that also maintains running stats on `torch_tpu`.
+    """Build an `nn.BatchNorm2d` that safely handles running stats and BF16/FP16 on `torch_tpu`.
 
     In Colab's `torch_tpu` (`PrivateUse1` TPU backend), C++ `F.batch_norm(..., training=True)`
     leaves `running_mean` and `running_var` frozen at their initial 0/1 values while still
-    recording their tensor version counters for backward. On `device.type == "tpu"` during
-    training, we explicitly update `running_mean`/`running_var` in float32 under `no_grad`
-    (matching PyTorch's unbiased EMA) and invoke `F.batch_norm` with `None` running buffers
-    so backward never trips an in-place version mismatch. All other devices (`cpu`, `cuda`,
-    `xla`) and `eval()` / ONNX export delegate directly to `nn.BatchNorm2d.forward`.
+    recording their tensor version counters for backward. Moreover, under BF16/FP16 autocast,
+    passing low-precision inputs alongside FP32 `weight`/`bias`/running stats can risk dtype
+    mismatch or variance instability on `torch_tpu`. On `device.type == "tpu"`, we explicitly
+    update `running_mean`/`running_var` in FP32 under `no_grad`, execute `F.batch_norm` in FP32
+    with autocast disabled when inputs are `bfloat16`/`float16` (casting the output back to
+    the input dtype to preserve downstream AMP precision), and pass `None` running buffers
+    during training so backward never trips an in-place version mismatch. All other devices
+    (`cpu`, `cuda`, `xla`) and CPU ONNX export delegate directly to `nn.BatchNorm2d.forward`.
     """
     import torch
     import torch.nn as nn
@@ -40,14 +43,19 @@ def _make_batchnorm2d(num_features: int):
 
     class _TpuSafeBatchNorm2d(nn.BatchNorm2d):
         def forward(self, input: torch.Tensor) -> torch.Tensor:
+            if input.device.type != "tpu":
+                return super().forward(input)
+
+            self._check_input_dim(input)
+            orig_dtype = input.dtype
+            low_prec = orig_dtype in (torch.bfloat16, torch.float16)
+
             if (
-                input.device.type == "tpu"
-                and self.training
+                self.training
                 and self.track_running_stats
                 and self.running_mean is not None
                 and self.running_var is not None
             ):
-                self._check_input_dim(input)
                 n_elem = int(input.shape[0]) * int(input.shape[2]) * int(input.shape[3])
                 if n_elem > 1:
                     with torch.no_grad():
@@ -64,8 +72,25 @@ def _make_batchnorm2d(num_features: int):
                             if self.num_batches_tracked is not None:
                                 self.num_batches_tracked.add_(1)
                             eaf = float(self.momentum)
-                        self.running_mean.mul_(1.0 - eaf).add_(b_mean, alpha=eaf)
-                        self.running_var.mul_(1.0 - eaf).add_(b_var, alpha=eaf)
+                        self.running_mean.mul_(1.0 - eaf).add_(
+                            b_mean.to(dtype=self.running_mean.dtype), alpha=eaf
+                        )
+                        self.running_var.mul_(1.0 - eaf).add_(
+                            b_var.to(dtype=self.running_var.dtype), alpha=eaf
+                        )
+                if low_prec:
+                    with _disable_autocast_ctx(torch, input.device.type):
+                        out = F.batch_norm(
+                            input.float(),
+                            None,
+                            None,
+                            self.weight.float() if self.weight is not None else None,
+                            self.bias.float() if self.bias is not None else None,
+                            True,
+                            0.0,
+                            self.eps,
+                        )
+                    return out.to(dtype=orig_dtype)
                 return F.batch_norm(
                     input,
                     None,
@@ -76,6 +101,27 @@ def _make_batchnorm2d(num_features: int):
                     0.0,
                     self.eps,
                 )
+
+            if low_prec:
+                rm = self.running_mean.float() if self.running_mean is not None else None
+                rv = self.running_var.float() if self.running_var is not None else None
+                w = self.weight.float() if self.weight is not None else None
+                b = self.bias.float() if self.bias is not None else None
+                bn_training = self.training or (rm is None and rv is None)
+                exp_avg = 0.0 if self.momentum is None else float(self.momentum)
+                with _disable_autocast_ctx(torch, input.device.type):
+                    out = F.batch_norm(
+                        input.float(),
+                        rm if (not self.training or self.track_running_stats) else None,
+                        rv if (not self.training or self.track_running_stats) else None,
+                        w,
+                        b,
+                        bn_training,
+                        exp_avg,
+                        self.eps,
+                    )
+                return out.to(dtype=orig_dtype)
+
             return super().forward(input)
 
     return _TpuSafeBatchNorm2d(num_features)
@@ -463,6 +509,11 @@ def _disable_autocast_ctx(torch_mod, device_type: str):
     amp_mod = getattr(torch_mod, "amp", None)
     autocast_fn = getattr(amp_mod, "autocast", None) if amp_mod is not None else None
     if autocast_fn is None:
+        if device_type == "cuda":
+            cuda_amp = getattr(getattr(torch_mod, "cuda", None), "amp", None)
+            cuda_autocast = getattr(cuda_amp, "autocast", None) if cuda_amp is not None else None
+            if cuda_autocast is not None:
+                return cuda_autocast(enabled=False)
         return contextlib.nullcontext()
     autocast_mode = getattr(amp_mod, "autocast_mode", None)
     is_avail = getattr(autocast_mode, "is_autocast_available", None)
