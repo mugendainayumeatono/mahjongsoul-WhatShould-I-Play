@@ -9,7 +9,8 @@ Supports:
   never importing torch/GPU/TPU libraries).
 - Long-term periodic detector training keep-alive (long-keepalive / cancel-long-keepalive) using
   an independent Git-tracked dataset (vision_training/keepalive_data_set/) with zero Google Drive
-  dependency and immediate kernel/session/subprocess-group cancellation.
+  dependency, pre-arming support before an accelerator runtime is acquired (auto-activates upon
+  successful acquisition), and immediate kernel/session/subprocess-group cancellation.
 - Listing and inspecting active runtimes enriched with per-runtime training & keep-alive status.
 - Explicitly releasing runtimes (release) and cleanly shutting down the daemon & releasing all
   daemon-managed runtimes (exit).
@@ -915,6 +916,7 @@ def enrich_runtime_records_with_status(
         else {}
     )
     long_ka_enabled = bool(long_ka.get("enabled"))
+    long_ka_armed = bool(long_ka.get("armed"))
     long_ka_runtime = str(long_ka.get("runtime_name") or "").strip()
     long_ka_training_active = bool(long_ka.get("training_active"))
 
@@ -962,7 +964,7 @@ def enrich_runtime_records_with_status(
     for rec in records:
         rt_name = str(rec.get("name") or "").strip()
         keepalive_managed = rt_name in managed_runtimes
-        rt_long_enabled = bool(long_ka_enabled and long_ka_runtime == rt_name)
+        rt_long_enabled = bool(long_ka_enabled and not long_ka_armed and long_ka_runtime == rt_name)
         is_keepalive_training = bool(long_ka_training_active and long_ka_runtime == rt_name)
         is_external_training = False
 
@@ -1183,14 +1185,36 @@ def format_runtime_detail(
     return "\n".join(lines)
 
 
-def format_runtime_table(records: List[Dict[str, Any]]) -> str:
+def format_runtime_table(
+    records: List[Dict[str, Any]],
+    *,
+    long_keepalive_armed: Optional[Dict[str, Any]] = None,
+) -> str:
     """Format a list of normalized runtime records as an aligned table with usage hints."""
     if not records:
-        return (
-            "No active Colab runtimes found.\n"
-            "Hint: allocate one with:\n"
-            "  .venv/bin/python vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>"
+        lines = ["No active Colab runtimes found."]
+        if isinstance(long_keepalive_armed, dict) and long_keepalive_armed.get("enabled") and long_keepalive_armed.get("armed"):
+            interval_val = long_keepalive_armed.get("interval")
+            interval_txt = f"interval={interval_val:g}s" if isinstance(interval_val, (int, float)) else ""
+            imm_txt = ", immediate" if long_keepalive_armed.get("immediate") else ""
+            detail_txt = f"; {interval_txt}{imm_txt}" if interval_txt else ("; immediate" if imm_txt else "")
+            lines.append(
+                f"Long-term keep-alive: armed (waiting for an acquired runtime{detail_txt})."
+            )
+        lines.extend(
+            [
+                "Hint: allocate one with:",
+                "  .venv/bin/python vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>",
+            ]
         )
+        if isinstance(long_keepalive_armed, dict) and long_keepalive_armed.get("enabled") and long_keepalive_armed.get("armed"):
+            lines.extend(
+                [
+                    "Cancel armed long-term keep-alive:",
+                    "  .venv/bin/python vision_training/colab_runtime_manager.py cancel-long-keepalive",
+                ]
+            )
+        return "\n".join(lines)
 
     headers = (
         "NAME",
@@ -1888,9 +1912,66 @@ def _run_acquire_core(
     return record, saved_path
 
 
+def _notify_live_daemon_register_runtime(
+    state_dir: Path,
+    raw_runtime: Dict[str, Any],
+    args: argparse.Namespace,
+) -> bool:
+    """Best-effort register a foreground-acquired runtime when a live daemon has armed long-keepalive.
+
+    Never spawns a new daemon. Returns True if an armed long-keepalive auto-activated.
+    """
+    daemon_info = _probe_live_daemon_info(state_dir, timeout=1.5)
+    if daemon_info is None:
+        return False
+    try:
+        h_code, health = _daemon_ipc_request(daemon_info, "GET", "/health", timeout=1.5)
+        long_ka = health.get("long_keepalive") if (h_code == 200 and isinstance(health, dict)) else None
+        if not (isinstance(long_ka, dict) and long_ka.get("enabled") and long_ka.get("armed")):
+            return False
+    except _DaemonIpcError:
+        return False
+    token_file = (
+        str(Path(args.token_file).expanduser().resolve())
+        if getattr(args, "token_file", None) and str(args.token_file).strip()
+        else None
+    )
+    access_token = (
+        args.access_token
+        if (getattr(args, "access_token", None) and str(args.access_token).strip())
+        else None
+    )
+    quota_project = (
+        str(args.quota_project).strip()
+        if getattr(args, "quota_project", None) and str(args.quota_project).strip()
+        else None
+    )
+    api_base_url = str(getattr(args, "api_base_url", None) or COLAB_API_BASE)
+    try:
+        code, payload = _daemon_ipc_request(
+            daemon_info,
+            "POST",
+            "/register-runtime",
+            body={
+                "runtime": raw_runtime,
+                "access_token": access_token,
+                "token_file": token_file,
+                "quota_project": quota_project,
+                "api_base_url": api_base_url,
+            },
+            timeout=10.0,
+        )
+        if code == 200 and isinstance(payload, dict):
+            return bool(payload.get("long_keepalive_auto_started"))
+    except _DaemonIpcError:
+        pass
+    return False
+
+
 def _run_acquire_foreground(args: argparse.Namespace) -> int:
     """Synchronously acquire a persistent Colab runtime in the foreground."""
     log_fh: Optional[TextIO] = None
+    state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
     try:
         if args.log_file:
             log_path = Path(args.log_file).expanduser().resolve()
@@ -1901,7 +1982,10 @@ def _run_acquire_foreground(args: argparse.Namespace) -> int:
             tee_err = _TeeStream(sys.stderr, log_fh)
             tee_out: TextIO = sys.stdout if args.json else _TeeStream(sys.stdout, log_fh)
             with contextlib.redirect_stdout(tee_out), contextlib.redirect_stderr(tee_err):
-                record, saved_path = _run_acquire_core(args, redirect_stdout_to_stderr=bool(args.json))
+                record, saved_path, raw_runtime, _ = _run_acquire_core_with_raw(
+                    args, redirect_stdout_to_stderr=bool(args.json)
+                )
+                lk_auto_started = _notify_live_daemon_register_runtime(state_dir, raw_runtime, args)
                 if args.json:
                     formatted = json.dumps(record, indent=2, ensure_ascii=False)
                     log_fh.write(formatted + "\n")
@@ -1916,8 +2000,16 @@ def _run_acquire_foreground(args: argparse.Namespace) -> int:
                             out_file=saved_path,
                         )
                     )
+                    if lk_auto_started:
+                        print(
+                            f"Auto-started armed long-term keep-alive on {record.get('name') or '?'} "
+                            "via singleton daemon."
+                        )
         else:
-            record, saved_path = _run_acquire_core(args, redirect_stdout_to_stderr=bool(args.json))
+            record, saved_path, raw_runtime, _ = _run_acquire_core_with_raw(
+                args, redirect_stdout_to_stderr=bool(args.json)
+            )
+            lk_auto_started = _notify_live_daemon_register_runtime(state_dir, raw_runtime, args)
             if args.json:
                 print(json.dumps(record, indent=2, ensure_ascii=False))
             else:
@@ -1929,6 +2021,11 @@ def _run_acquire_foreground(args: argparse.Namespace) -> int:
                         out_file=saved_path,
                     )
                 )
+                if lk_auto_started:
+                    print(
+                        f"Auto-started armed long-term keep-alive on {record.get('name') or '?'} "
+                        "via singleton daemon."
+                    )
         return 0
     except (ColabApiError, ValueError, OSError) as exc:
         err_line = f"ERROR: {exc}"
@@ -2035,11 +2132,13 @@ class _LongKeepAliveState:
     """Single-instance long-term periodic detector training keep-alive state."""
 
     enabled: bool = False
+    armed: bool = False
     runtime_name: Optional[str] = None
     interval: float = DEFAULT_LONG_KEEPALIVE_INTERVAL
     immediate: bool = False
     data_dir: Optional[str] = None
     config_path: Optional[str] = None
+    armed_at: Optional[str] = None
     started_at: Optional[str] = None
     next_run_at: Optional[str] = None
     last_run_started_at: Optional[str] = None
@@ -2060,11 +2159,13 @@ class _LongKeepAliveState:
         """Serialize strictly sanitized long-keepalive state (no tokens or thread handles)."""
         return {
             "enabled": bool(self.enabled),
+            "armed": bool(self.armed),
             "runtime_name": self.runtime_name,
             "interval": float(self.interval),
             "immediate": bool(self.immediate),
             "data_dir": self.data_dir,
             "config_path": self.config_path,
+            "armed_at": self.armed_at,
             "started_at": self.started_at,
             "next_run_at": self.next_run_at,
             "last_run_started_at": self.last_run_started_at,
@@ -2218,15 +2319,21 @@ class _SingletonRuntimeDaemon:
     # Managed Runtime Registry & Official-Mechanism Normal Keep-Alive
     # ------------------------------------------------------------------
 
-    def register_runtime(
+    def _register_runtime_internal(
         self,
         raw_runtime: Dict[str, Any],
         *,
         auth: _AuthConfig,
         rest_client: Optional[ColabRestClient] = None,
         fallback_spec: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """Register or update a Colab runtime for normal keep-alive (auth kept in RAM only)."""
+        trigger_armed_long_keepalive: bool = True,
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Register or update a Colab runtime for normal keep-alive (auth kept in RAM only).
+
+        Returns ``(sanitized_entry, long_keepalive_auto_started)``. If long-term keep-alive
+        was pre-armed and this registers a new runtime, atomically transitions it to active
+        on this runtime and starts its scheduler thread.
+        """
         record = normalize_runtime_record(raw_runtime, fallback_spec=fallback_spec)
         rt_name = str(record.get("name") or "").strip()
         if not rt_name:
@@ -2236,8 +2343,14 @@ class _SingletonRuntimeDaemon:
         expire_dt = _parse_runtime_expire_time(raw_runtime, record)
         now_mono = time.monotonic()
 
+        worker_to_start: Optional[threading.Thread] = None
+        activated_log_path: Optional[Path] = None
+        activated_interval = 0.0
+        activated_immediate = False
+
         with self._lock:
             existing = self._managed_runtimes.get(rt_name)
+            is_new_runtime = existing is None
             if existing is not None:
                 # Preserve non-empty spec fields if incoming payload omits them.
                 merged_rec = dict(existing.record)
@@ -2269,13 +2382,62 @@ class _SingletonRuntimeDaemon:
                 )
                 self._managed_runtimes[rt_name] = entry
 
+            # If long-term keep-alive was pre-armed, atomically bind & activate on this newly acquired runtime.
+            lk = self._long_keepalive
+            if (
+                trigger_armed_long_keepalive
+                and is_new_runtime
+                and not self._shutting_down
+                and lk.enabled
+                and lk.armed
+                and not lk.runtime_name
+            ):
+                worker_to_start, activated_log_path = self._activate_armed_long_keepalive_locked(rt_name)
+                activated_interval = float(lk.interval)
+                activated_immediate = bool(lk.immediate)
+
             self.persist_state()
             self._keepalive_wake_event.set()
+            sanitized_entry = entry.to_sanitized_dict()
             self._log(
                 f"Registered runtime {rt_name} ({entry.record.get('variant')}/{entry.record.get('accelerator')}) "
                 f"for normal keep-alive (interval={self.keepalive_interval:g}s)."
             )
-            return entry.to_sanitized_dict()
+
+        auto_started = worker_to_start is not None
+        if worker_to_start is not None:
+            if activated_log_path is not None:
+                self._append_long_keepalive_log(
+                    activated_log_path,
+                    f"Auto-activated pre-armed long-term keep-alive on newly acquired runtime {rt_name} "
+                    f"(interval={activated_interval:g}s, immediate={activated_immediate}).",
+                )
+            worker_to_start.start()
+            self._log(
+                f"Auto-activated pre-armed long-term keep-alive on newly acquired runtime {rt_name} "
+                f"(interval={activated_interval:g}s, immediate={activated_immediate})."
+            )
+
+        return sanitized_entry, auto_started
+
+    def register_runtime(
+        self,
+        raw_runtime: Dict[str, Any],
+        *,
+        auth: _AuthConfig,
+        rest_client: Optional[ColabRestClient] = None,
+        fallback_spec: Optional[Dict[str, Any]] = None,
+        trigger_armed_long_keepalive: bool = True,
+    ) -> Dict[str, Any]:
+        """Register or update a Colab runtime for normal keep-alive (auth kept in RAM only)."""
+        sanitized, _ = self._register_runtime_internal(
+            raw_runtime,
+            auth=auth,
+            rest_client=rest_client,
+            fallback_spec=fallback_spec,
+            trigger_armed_long_keepalive=trigger_armed_long_keepalive,
+        )
+        return sanitized
 
     def unregister_runtimes(self, runtime_names: List[str], *, close_sessions: bool = True) -> List[str]:
         """Untrack one or more runtimes (stopping long-keepalive & closing heartbeat sessions if needed)."""
@@ -2676,12 +2838,19 @@ class _SingletonRuntimeDaemon:
                         )
                         # Register acquired runtime into daemon keep-alive registry (daemon stays running!).
                         try:
-                            self.register_runtime(
+                            _, lk_auto_started = self._register_runtime_internal(
                                 raw_runtime,
                                 auth=auth,
                                 rest_client=rest_client,
                                 fallback_spec=record,
+                                trigger_armed_long_keepalive=True,
                             )
+                            if lk_auto_started:
+                                print(
+                                    f"[LONG-KEEPALIVE {_utc_now_iso()}] Auto-started pre-armed long-term "
+                                    f"keep-alive on {record.get('name') or '?'}",
+                                    flush=True,
+                                )
                         except Exception as reg_exc:
                             self._log(f"Warning: failed to register acquired runtime {record.get('name')}: {reg_exc}")
 
@@ -2842,10 +3011,50 @@ class _SingletonRuntimeDaemon:
     # Long-Term Periodic Detector Training Keep-Alive (Single-Instance)
     # ------------------------------------------------------------------
 
-    def start_long_keepalive(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        """Enable long-term periodic training keep-alive for a single Colab runtime.
+    def _activate_armed_long_keepalive_locked(self, runtime_name: str) -> Tuple[threading.Thread, Path]:
+        """Transition pre-armed ``self._long_keepalive`` to active on ``runtime_name``. Caller holds ``self._lock``."""
+        state = self._long_keepalive
+        cancel_event = threading.Event()
+        now_utc = _utc_now()
+        now_iso = now_utc.isoformat(timespec="seconds")
+        next_run_iso = (
+            now_iso
+            if state.immediate
+            else (now_utc + timedelta(seconds=state.interval)).isoformat(timespec="seconds")
+        )
+        lk_log_path = Path(str(state.log_file or _long_keepalive_log_path(self.state_dir)))
+        lk_log_path.parent.mkdir(parents=True, exist_ok=True)
 
-        目前只支持保活一个实例：若已有其他实例（或当前实例）启用了长期保活，将直接报错拒绝。
+        state.enabled = True
+        state.armed = False
+        state.runtime_name = runtime_name
+        state.started_at = now_iso
+        state.next_run_at = next_run_iso
+        state.last_run_status = "starting" if state.immediate else "scheduled"
+        state.last_error = None
+        state.training_active = False
+        state.training_session_id = None
+        state.training_kernel_id = None
+        state.log_file = str(lk_log_path)
+        state.cancel_event = cancel_event
+
+        worker = threading.Thread(
+            target=self._long_keepalive_worker,
+            args=(state, cancel_event),
+            name=f"long-keepalive-{runtime_name}",
+            daemon=True,
+        )
+        state.worker_thread = worker
+        return worker, lk_log_path
+
+    def start_long_keepalive(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Enable or pre-arm long-term periodic training keep-alive for a single Colab runtime.
+
+        When ``runtime_name`` is omitted (or ``arm=True``), puts long-term keep-alive into
+        pre-armed (standby) mode so it automatically activates once an accelerator runtime
+        is acquired and registered into the singleton daemon.
+
+        目前只支持保活一个实例：若已有其他实例（或当前实例/预位状态）启用了长期保活，将直接报错拒绝。
         TODO(multi-instance-long-keepalive): 扩展为多实例后，按 runtime_name 在
         Dict[str, _LongKeepAliveState] 中独立创建并启动各自的调度线程，解除单实例限制。
         """
@@ -2853,9 +3062,11 @@ class _SingletonRuntimeDaemon:
         raw_name = str(req.get("runtime_name") or "").strip()
         if not raw_name and isinstance(raw_runtime, dict):
             raw_name = str(raw_runtime.get("name") or "").strip()
-        if not raw_name:
-            raise ValueError("runtime_name is required.")
-        runtime_name = _normalize_canonical_runtime_name(raw_name)
+        arm_requested = bool(req.get("arm", False))
+        auto_bind_existing = bool(req.get("auto_bind_existing", False))
+        if raw_name and arm_requested:
+            raise ValueError("Cannot specify both runtime_name and arm=True.")
+        runtime_name = _normalize_canonical_runtime_name(raw_name) if raw_name else None
 
         interval = float(req.get("interval", DEFAULT_LONG_KEEPALIVE_INTERVAL))
         if not math.isfinite(interval) or interval <= 0:
@@ -2880,75 +3091,153 @@ class _SingletonRuntimeDaemon:
             api_base_url=str(req.get("api_base_url") or COLAB_API_BASE).strip() or COLAB_API_BASE,
         )
 
+        worker: Optional[threading.Thread] = None
+        lk_log_path = _long_keepalive_log_path(self.state_dir)
+        lk_log_path.parent.mkdir(parents=True, exist_ok=True)
+        bound_runtime_name: Optional[str] = None
+        snapshot: Dict[str, Any] = {}
+
         with self._lock:
             if self._shutting_down:
                 raise RuntimeError("Singleton daemon is shutting down.")
 
-            # 目前只支持保活一个实例：强制单实例限制。
+            # 目前只支持保活一个实例：强制单实例限制（含已预位状态）。
             if self._long_keepalive.enabled:
+                if self._long_keepalive.armed and not self._long_keepalive.runtime_name:
+                    raise _DaemonIpcError(
+                        "Long-term keep-alive is already armed and waiting for an acquired runtime "
+                        "(目前只支持保活一个实例 / only 1 runtime is currently supported). "
+                        "Run 'cancel-long-keepalive' first before re-enabling it.",
+                        status_code=409,
+                    )
                 current_rt = self._long_keepalive.runtime_name or "<unknown>"
+                target_desc = runtime_name or "an upcoming runtime"
                 raise _DaemonIpcError(
                     f"Long-term keep-alive is already enabled for {current_rt} "
                     f"(目前只支持保活一个实例 / only 1 runtime is currently supported). "
-                    f"Run 'cancel-long-keepalive' first before enabling it on {runtime_name}.",
+                    f"Run 'cancel-long-keepalive' first before enabling it on {target_desc}.",
                     status_code=409,
                 )
 
-            # Register/update target runtime in managed_runtimes for normal keep-alive too.
-            runtime_payload = (
-                dict(raw_runtime) if isinstance(raw_runtime, dict) else {"name": runtime_name}
-            )
-            if not runtime_payload.get("name"):
-                runtime_payload["name"] = runtime_name
-            self.register_runtime(runtime_payload, auth=auth)
+            if runtime_name is None and auto_bind_existing:
+                # Race guard: an acquire job may have finished right after CLI's list_runtimes() returned [].
+                managed_names = sorted(self._managed_runtimes.keys())
+                if len(managed_names) == 1:
+                    runtime_name = managed_names[0]
+                elif len(managed_names) > 1:
+                    raise _DaemonIpcError(
+                        f"Multiple managed Colab runtimes already exist ({len(managed_names)}): "
+                        f"{', '.join(managed_names)}. Specify a single runtime target explicitly "
+                        "or pass --arm to wait for the next newly acquired runtime "
+                        "(目前只支持保活一个实例).",
+                        status_code=409,
+                    )
 
-            cancel_event = threading.Event()
             now_utc = _utc_now()
             now_iso = now_utc.isoformat(timespec="seconds")
-            next_run_iso = (
-                now_iso
-                if immediate
-                else (now_utc + timedelta(seconds=interval)).isoformat(timespec="seconds")
-            )
-            lk_log_path = _long_keepalive_log_path(self.state_dir)
-            lk_log_path.parent.mkdir(parents=True, exist_ok=True)
 
-            self._long_keepalive = _LongKeepAliveState(
-                enabled=True,
-                runtime_name=runtime_name,
-                interval=interval,
-                immediate=immediate,
-                data_dir=data_dir,
-                config_path=config_path,
-                started_at=now_iso,
-                next_run_at=next_run_iso,
-                last_run_started_at=None,
-                last_run_finished_at=None,
-                last_run_status="scheduled" if not immediate else "starting",
-                last_error=None,
-                cycles_completed=0,
-                training_active=False,
-                training_session_id=None,
-                training_kernel_id=None,
-                log_file=str(lk_log_path),
-                cancel_event=cancel_event,
-            )
-            worker = threading.Thread(
-                target=self._long_keepalive_worker,
-                args=(self._long_keepalive, cancel_event),
-                name=f"long-keepalive-{runtime_name}",
-                daemon=True,
-            )
-            self._long_keepalive.worker_thread = worker
-            self.persist_state()
+            if runtime_name is None:
+                # Pre-arm (standby) mode: wait until a new runtime is acquired and registered.
+                self._long_keepalive = _LongKeepAliveState(
+                    enabled=True,
+                    armed=True,
+                    runtime_name=None,
+                    interval=interval,
+                    immediate=immediate,
+                    data_dir=data_dir,
+                    config_path=config_path,
+                    armed_at=now_iso,
+                    started_at=None,
+                    next_run_at=None,
+                    last_run_started_at=None,
+                    last_run_finished_at=None,
+                    last_run_status="armed",
+                    last_error=None,
+                    cycles_completed=0,
+                    training_active=False,
+                    training_session_id=None,
+                    training_kernel_id=None,
+                    log_file=str(lk_log_path),
+                    cancel_event=None,
+                    worker_thread=None,
+                )
+                self.persist_state()
+                snapshot = self._long_keepalive.to_sanitized_dict()
+            else:
+                # Register/update target runtime in managed_runtimes for normal keep-alive too
+                # (unless already bound from an in-daemon managed entry during race recovery).
+                if isinstance(raw_runtime, dict) or runtime_name not in self._managed_runtimes:
+                    runtime_payload = (
+                        dict(raw_runtime) if isinstance(raw_runtime, dict) else {"name": runtime_name}
+                    )
+                    if not runtime_payload.get("name"):
+                        runtime_payload["name"] = runtime_name
+                    self.register_runtime(
+                        runtime_payload,
+                        auth=auth,
+                        trigger_armed_long_keepalive=False,
+                    )
 
-        worker.start()
-        self._log(
-            f"Enabled long-term keep-alive on {runtime_name} "
-            f"(interval={interval:g}s, immediate={immediate}, config={config_path})."
-        )
+                cancel_event = threading.Event()
+                next_run_iso = (
+                    now_iso
+                    if immediate
+                    else (now_utc + timedelta(seconds=interval)).isoformat(timespec="seconds")
+                )
+
+                self._long_keepalive = _LongKeepAliveState(
+                    enabled=True,
+                    armed=False,
+                    runtime_name=runtime_name,
+                    interval=interval,
+                    immediate=immediate,
+                    data_dir=data_dir,
+                    config_path=config_path,
+                    armed_at=None,
+                    started_at=now_iso,
+                    next_run_at=next_run_iso,
+                    last_run_started_at=None,
+                    last_run_finished_at=None,
+                    last_run_status="scheduled" if not immediate else "starting",
+                    last_error=None,
+                    cycles_completed=0,
+                    training_active=False,
+                    training_session_id=None,
+                    training_kernel_id=None,
+                    log_file=str(lk_log_path),
+                    cancel_event=cancel_event,
+                )
+                worker = threading.Thread(
+                    target=self._long_keepalive_worker,
+                    args=(self._long_keepalive, cancel_event),
+                    name=f"long-keepalive-{runtime_name}",
+                    daemon=True,
+                )
+                self._long_keepalive.worker_thread = worker
+                self.persist_state()
+                bound_runtime_name = runtime_name
+                snapshot = self._long_keepalive.to_sanitized_dict()
+
+        if worker is not None and bound_runtime_name is not None:
+            worker.start()
+            self._log(
+                f"Enabled long-term keep-alive on {bound_runtime_name} "
+                f"(interval={interval:g}s, immediate={immediate}, config={config_path})."
+            )
+        else:
+            self._append_long_keepalive_log(
+                lk_log_path,
+                f"Long-term keep-alive armed and waiting for an acquired runtime "
+                f"(interval={interval:g}s, immediate={immediate}, "
+                f"config={config_path}, data_dir={data_dir}).",
+            )
+            self._log(
+                f"Armed long-term keep-alive waiting for an acquired runtime "
+                f"(interval={interval:g}s, immediate={immediate}, config={config_path})."
+            )
+
         return {
-            **self._long_keepalive.to_sanitized_dict(),
+            **snapshot,
             "daemon_pid": self.pid,
             "daemon_alive": True,
         }
@@ -2967,6 +3256,8 @@ class _SingletonRuntimeDaemon:
         cancel_event: threading.Event,
     ) -> None:
         """Scheduler loop for single-instance periodic detector training keep-alive."""
+        if cancel_event.is_set() or self._shutdown_event.is_set():
+            return
         runtime_name = str(state.runtime_name or "")
         log_path = Path(str(state.log_file or _long_keepalive_log_path(self.state_dir)))
         self._append_long_keepalive_log(
@@ -3230,9 +3521,9 @@ class _SingletonRuntimeDaemon:
                 return
 
     def cancel_long_keepalive(self, *, wait_timeout: float = 15.0) -> Dict[str, Any]:
-        """Cancel long-term keep-alive and IMMEDIATELY abort any active remote keep-alive training.
+        """Cancel active or pre-armed long-term keep-alive and IMMEDIATELY abort any active remote training.
 
-        目前只支持保活一个实例，因此无需指定 runtime 即可取消唯一的长期保活任务。
+        目前只支持保活一个实例，因此无需指定 runtime 即可取消唯一的长期保活任务（含预位状态）。
         TODO(multi-instance-long-keepalive): 多实例改造后，增加 runtime_name / cancel_all 参数，
         按目标实例查找并独立中断对应的 kernel 与 session。
         """
@@ -3244,6 +3535,7 @@ class _SingletonRuntimeDaemon:
                 return {
                     "cancelled": False,
                     "was_enabled": False,
+                    "was_armed": False,
                     "runtime_name": None,
                     "training_aborted": False,
                     "interrupted_kernel_id": None,
@@ -3253,7 +3545,9 @@ class _SingletonRuntimeDaemon:
                     "daemon_pid": self.pid,
                 }
 
+            was_armed = bool(state.armed and not state.runtime_name)
             target_runtime = state.runtime_name
+            log_path = Path(str(state.log_file or _long_keepalive_log_path(self.state_dir)))
             was_training = bool(
                 state.training_active or state.training_kernel_id or state.training_session_id
             )
@@ -3263,6 +3557,7 @@ class _SingletonRuntimeDaemon:
             cancel_ev = state.cancel_event
 
             state.enabled = False
+            state.armed = False
             state.next_run_at = None
             # Claim ownership of deleting training_session_id so worker's finally skips redundant DELETE.
             state.training_session_id = None
@@ -3294,6 +3589,7 @@ class _SingletonRuntimeDaemon:
 
         with self._lock:
             state.enabled = False
+            state.armed = False
             state.training_active = False
             state.training_session_id = None
             state.training_kernel_id = None
@@ -3306,14 +3602,22 @@ class _SingletonRuntimeDaemon:
                 state.cancel_event = None
             self.persist_state()
 
-        self._log(
-            f"Cancelled long-term keep-alive for {target_runtime} "
-            f"(training_aborted={was_training}, interrupted_kernel={interrupted_kid}, "
-            f"deleted_session={deleted_sid}, worker_stopped={worker_stopped})."
-        )
+        if was_armed:
+            self._append_long_keepalive_log(
+                log_path,
+                "Cancelled pre-armed long-term keep-alive before any runtime was acquired.",
+            )
+            self._log("Cancelled pre-armed long-term keep-alive (was waiting for an acquired runtime).")
+        else:
+            self._log(
+                f"Cancelled long-term keep-alive for {target_runtime} "
+                f"(training_aborted={was_training}, interrupted_kernel={interrupted_kid}, "
+                f"deleted_session={deleted_sid}, worker_stopped={worker_stopped})."
+            )
         return {
             "cancelled": True,
             "was_enabled": True,
+            "was_armed": was_armed,
             "runtime_name": target_runtime,
             "training_aborted": was_training,
             "interrupted_kernel_id": interrupted_kid,
@@ -3513,8 +3817,18 @@ class _SingletonRuntimeDaemon:
                             quota_project=str(body.get("quota_project")).strip() if body.get("quota_project") else None,
                             api_base_url=str(body.get("api_base_url") or COLAB_API_BASE).strip() or COLAB_API_BASE,
                         )
-                        reg = daemon.register_runtime(raw_rt, auth=auth)
-                        self._send_json(200, {"registered": reg})
+                        reg, lk_auto_started = daemon._register_runtime_internal(
+                            raw_rt,
+                            auth=auth,
+                            trigger_armed_long_keepalive=True,
+                        )
+                        self._send_json(
+                            200,
+                            {
+                                "registered": reg,
+                                "long_keepalive_auto_started": lk_auto_started,
+                            },
+                        )
                         return
 
                     if self.path == "/unregister-runtime":
@@ -4141,9 +4455,15 @@ def _format_daemon_status_header(daemon_status: Optional[Dict[str, Any]]) -> str
     active_jobs = daemon_status.get("active_acquire_jobs") or []
     long_ka = daemon_status.get("long_keepalive") or {}
     if long_ka.get("enabled"):
-        lk_rt = long_ka.get("runtime_name") or "?"
-        lk_state = "training" if long_ka.get("training_active") else "scheduled"
-        lk_desc = f"enabled ({lk_rt}, {lk_state}, cycles={long_ka.get('cycles_completed', 0)})"
+        if long_ka.get("armed") and not long_ka.get("runtime_name"):
+            lk_interval = long_ka.get("interval")
+            interval_part = f", interval={lk_interval:g}s" if isinstance(lk_interval, (int, float)) else ""
+            imm_part = ", immediate" if long_ka.get("immediate") else ""
+            lk_desc = f"armed (waiting for runtime{interval_part}{imm_part})"
+        else:
+            lk_rt = long_ka.get("runtime_name") or "?"
+            lk_state = "training" if long_ka.get("training_active") else "scheduled"
+            lk_desc = f"enabled ({lk_rt}, {lk_state}, cycles={long_ka.get('cycles_completed', 0)})"
     else:
         lk_desc = "off"
     return (
@@ -4282,7 +4602,14 @@ def cmd_list(args: argparse.Namespace) -> int:
                 if rec.get("name"):
                     print(rec["name"])
         else:
-            print(format_runtime_table(records))
+            armed_lk: Optional[Dict[str, Any]] = None
+            if not records:
+                daemon_status = _get_live_daemon_status(state_dir, query_http=True, timeout=1.5)
+                if isinstance(daemon_status, dict) and isinstance(daemon_status.get("long_keepalive"), dict):
+                    lk_info = daemon_status["long_keepalive"]
+                    if lk_info.get("enabled") and lk_info.get("armed"):
+                        armed_lk = lk_info
+            print(format_runtime_table(records, long_keepalive_armed=armed_lk))
             if saved_path is not None:
                 print(f"Saved {len(records)} runtime record(s) -> {saved_path}")
         return 0
@@ -4457,10 +4784,19 @@ def cmd_specs(args: argparse.Namespace) -> int:
 
 
 def cmd_long_keepalive(args: argparse.Namespace) -> int:
-    """Enable long-term periodic 5-epoch detector training keep-alive for a single runtime."""
+    """Enable or pre-arm long-term periodic 5-epoch detector training keep-alive for a single runtime."""
     err = _validate_positive_finite(args.interval, "--interval")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    explicit_runtime = str(args.runtime).strip() if args.runtime and str(args.runtime).strip() else None
+    arm_flag = bool(getattr(args, "arm", False))
+    if arm_flag and explicit_runtime:
+        print(
+            "ERROR: Cannot combine an explicit runtime target with --arm.",
+            file=sys.stderr,
+        )
         return 1
 
     try:
@@ -4481,42 +4817,49 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
         if not collect_dataset_images(data_dir):
             raise ValueError(f"Keep-alive dataset directory contains no images: {data_dir}")
 
-        rest_client = _build_client_from_args(args)
+        target_name: Optional[str] = None
+        raw_runtime: Optional[Dict[str, Any]] = None
+        arm_mode = False
+        auto_bind_existing = False
 
-        if args.runtime and str(args.runtime).strip():
-            target_name = resolve_single_runtime_target(args.runtime)
-            raw_runtime = rest_client.get_runtime(target_name)
-            if isinstance(raw_runtime, dict) and not raw_runtime.get("name"):
-                raw_runtime = {**raw_runtime, "name": target_name}
+        if arm_flag:
+            arm_mode = True
+            auto_bind_existing = False
         else:
-            listed = [rt for rt in rest_client.list_runtimes() if isinstance(rt, dict)]
-            if len(listed) == 0:
-                print(
-                    "ERROR: No active Colab runtimes found. Allocate one first with:\n"
-                    "  .venv/bin/python vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>",
-                    file=sys.stderr,
-                )
-                return 1
-            if len(listed) > 1:
-                candidates = ", ".join(
-                    f"{rec['name']} ({rec['variant'] or '?'}/{rec['accelerator'] or '?'})"
-                    for rec in (normalize_runtime_record(rt) for rt in listed)
-                )
-                print(
-                    f"ERROR: Multiple active Colab runtimes found ({len(listed)}): {candidates}. "
-                    "Specify a single runtime target explicitly (目前只支持保活一个实例).",
-                    file=sys.stderr,
-                )
-                return 1
-            selected_norm = normalize_runtime_record(listed[0])
-            target_name = selected_norm["name"]
-            raw_runtime = rest_client.get_runtime(target_name)
-            if isinstance(raw_runtime, dict):
-                if not raw_runtime.get("name"):
+            rest_client = _build_client_from_args(args)
+            if explicit_runtime:
+                target_name = resolve_single_runtime_target(explicit_runtime)
+                raw_runtime = rest_client.get_runtime(target_name)
+                if isinstance(raw_runtime, dict) and not raw_runtime.get("name"):
                     raw_runtime = {**raw_runtime, "name": target_name}
-                for spec_k in ("runtimeSpec", "spec", "key", "variant", "accelerator", "acceleratorType", "shape"):
-                    if not raw_runtime.get(spec_k) and listed[0].get(spec_k):
-                        raw_runtime = {**raw_runtime, spec_k: listed[0][spec_k]}
+            else:
+                listed = [rt for rt in rest_client.list_runtimes() if isinstance(rt, dict)]
+                if len(listed) == 0:
+                    # Pre-arm (standby): no active runtime yet; automatically activate once acquired.
+                    arm_mode = True
+                    auto_bind_existing = True
+                elif len(listed) > 1:
+                    candidates = ", ".join(
+                        f"{rec['name']} ({rec['variant'] or '?'}/{rec['accelerator'] or '?'})"
+                        for rec in (normalize_runtime_record(rt) for rt in listed)
+                    )
+                    print(
+                        f"ERROR: Multiple active Colab runtimes found ({len(listed)}): {candidates}. "
+                        "Specify a single runtime target explicitly, or pass --arm to pre-arm for the "
+                        "next newly acquired runtime (目前只支持保活一个实例).",
+                        file=sys.stderr,
+                    )
+                    return 1
+                else:
+                    selected_norm = normalize_runtime_record(listed[0])
+                    target_name = selected_norm["name"]
+                    raw_runtime = rest_client.get_runtime(target_name)
+                    if isinstance(raw_runtime, dict):
+                        if not raw_runtime.get("name"):
+                            raw_runtime = {**raw_runtime, "name": target_name}
+                        for spec_k in ("runtimeSpec", "spec", "key", "variant", "accelerator", "acceleratorType", "shape"):
+                            if not raw_runtime.get(spec_k) and listed[0].get(spec_k):
+                                raw_runtime = {**raw_runtime, spec_k: listed[0][spec_k]}
 
         token_file = (
             str(Path(args.token_file).expanduser().resolve())
@@ -4531,6 +4874,8 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
             body={
                 "runtime_name": target_name,
                 "runtime": raw_runtime,
+                "arm": arm_mode,
+                "auto_bind_existing": auto_bind_existing,
                 "interval": float(args.interval),
                 "immediate": bool(args.immediate),
                 "data_dir": str(data_dir),
@@ -4547,6 +4892,23 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
 
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
+        elif payload.get("armed") and not payload.get("runtime_name"):
+            print("Armed long-term periodic training keep-alive (waiting for an acquired runtime):")
+            print("  status:       armed (will auto-start once a runtime is acquired)")
+            print(f"  daemon_pid:   {payload.get('daemon_pid')}")
+            print(f"  interval:     {payload.get('interval'):g}s")
+            print(f"  immediate:    {bool(payload.get('immediate'))}")
+            print(f"  config_path:  {payload.get('config_path')}")
+            print(f"  data_dir:     {payload.get('data_dir')}")
+            print(f"  log_file:     {payload.get('log_file')}")
+            print("")
+            print("Usage hints:")
+            print("  Acquire a runtime (long-term keep-alive will start automatically upon success):")
+            print("    .venv/bin/python vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>")
+            print("  Check daemon & acquisition status:")
+            print("    .venv/bin/python vision_training/colab_runtime_manager.py status")
+            print("  Cancel armed long-term keep-alive:")
+            print("    .venv/bin/python vision_training/colab_runtime_manager.py cancel-long-keepalive")
         else:
             print("Enabled long-term periodic training keep-alive (single-instance):")
             print(f"  runtime:      {payload.get('runtime_name')}")
@@ -4582,6 +4944,7 @@ def cmd_cancel_long_keepalive(args: argparse.Namespace) -> int:
         summary = {
             "cancelled": False,
             "was_enabled": False,
+            "was_armed": False,
             "runtime_name": None,
             "training_aborted": False,
             "interrupted_kernel_id": None,
@@ -4618,6 +4981,12 @@ def cmd_cancel_long_keepalive(args: argparse.Namespace) -> int:
             print(
                 f"Long-term keep-alive is not active "
                 f"(singleton daemon pid={payload.get('daemon_pid')} remains running for normal keep-alive)."
+            )
+        elif payload.get("was_armed") and not payload.get("runtime_name"):
+            print(
+                f"Cancelled armed long-term keep-alive "
+                f"(was waiting for an acquired runtime; "
+                f"daemon_pid={payload.get('daemon_pid')} remains running for normal keep-alive)."
             )
         else:
             print(
@@ -5156,8 +5525,8 @@ def build_parser() -> argparse.ArgumentParser:
         "long-keepalive",
         parents=[sub_auth_parent],
         help=(
-            "Enable long-term periodic 5-epoch detector training keep-alive for a single runtime "
-            "(waits --interval before Cycle #1 by default)."
+            "Enable or pre-arm long-term periodic 5-epoch detector training keep-alive for a single runtime "
+            "(auto-arms when 0 active runtimes exist; waits --interval before Cycle #1 by default)."
         ),
     )
     p_long_ka.add_argument(
@@ -5166,7 +5535,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional runtime target ('runtimes/<id>', bare '<id>', or JSON file). "
-            "When omitted, auto-selects if exactly 1 active runtime exists."
+            "When omitted, auto-selects if exactly 1 active runtime exists, or pre-arms and waits "
+            "for the next acquired runtime if 0 active runtimes exist."
+        ),
+    )
+    p_long_ka.add_argument(
+        "--arm",
+        action="store_true",
+        help=(
+            "Explicitly pre-arm long-term keep-alive for the next newly acquired runtime "
+            "(cannot be combined with an explicit runtime target)."
         ),
     )
     p_long_ka.add_argument(

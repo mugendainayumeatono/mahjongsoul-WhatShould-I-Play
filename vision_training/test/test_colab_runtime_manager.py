@@ -3053,10 +3053,36 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
     def test_long_keepalive_single_instance_and_runtime_auto_selection(self) -> None:
         state_dir = self._new_state_dir()
 
-        # 0 active runtimes -> error with acquire hint (no daemon needed)
-        rc0, _, err0 = self._run_cli(["long-keepalive", "--state-dir", str(state_dir), *self._auth()])
-        self.assertEqual(rc0, 1)
-        self.assertIn("acquire", err0)
+        # 0 active runtimes -> automatically pre-arms on the singleton daemon
+        rc0, out0, err0 = self._run_cli(
+            ["long-keepalive", "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
+        )
+        self.assertEqual(rc0, 0, msg=err0)
+        armed_payload = json.loads(out0)
+        self.assertTrue(armed_payload["enabled"])
+        self.assertTrue(armed_payload["armed"])
+        self.assertIsNone(armed_payload["runtime_name"])
+        self.assertEqual(armed_payload["last_run_status"], "armed")
+        daemon_pid = _daemon_pid(state_dir)
+        self.assertTrue(_pid_running(daemon_pid))
+
+        # Re-enabling while already armed is rejected (single-instance limit)
+        rc_dup, _, err_dup = self._run_cli(
+            ["long-keepalive", "--interval", "3600", "--state-dir", str(state_dir), *self._auth()]
+        )
+        self.assertEqual(rc_dup, 1)
+        self.assertIn("already armed", err_dup.lower())
+
+        # Cancel armed state cleanly before testing active runtime selection
+        rc_disarm, out_disarm, err_disarm = self._run_cli(
+            ["cancel-long-keepalive", "--state-dir", str(state_dir), "--json", *self._auth()]
+        )
+        self.assertEqual(rc_disarm, 0, msg=err_disarm)
+        disarm_payload = json.loads(out_disarm)
+        self.assertTrue(disarm_payload["cancelled"])
+        self.assertTrue(disarm_payload["was_armed"])
+        self.assertIsNone(disarm_payload["runtime_name"])
+        self.assertFalse(disarm_payload["training_aborted"])
 
         rt_a = self._register_runtime("rt-a")
         rt_b = self._register_runtime("rt-b")
@@ -3071,7 +3097,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
             ["long-keepalive", rt_a, "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
         )
         self.assertEqual(rc1, 0, msg=err1)
-        daemon_pid = _daemon_pid(state_dir)
+        self.assertEqual(_daemon_pid(state_dir), daemon_pid)
 
         # Second runtime is rejected (single-instance limit) with a clear message
         rc2, out2, err2 = self._run_cli(
@@ -3197,6 +3223,272 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(rc_again, 0, msg=err_again)
         self.assertTrue(_pid_running(daemon_pid))
         self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out, err, out_c, err_c)
+
+    def test_long_keepalive_prearm_before_acquire_auto_starts_and_respects_interval(self) -> None:
+        secret = "tok-prearm-secret-oauth"
+        self.state.sync_lifecycle_to_list = True
+        self.state.train_mode = "fast"
+        state_dir = self._new_state_dir()
+
+        # 1) Pre-arm long-keepalive BEFORE any runtime exists (auto-arms when 0 runtimes)
+        rc_arm, out_arm, err_arm = self._run_cli(
+            [
+                "long-keepalive",
+                "--interval",
+                "2",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_arm, 0, msg=err_arm)
+        arm_data = json.loads(out_arm)
+        self.assertTrue(arm_data["enabled"])
+        self.assertTrue(arm_data["armed"])
+        self.assertIsNone(arm_data["runtime_name"])
+        self.assertIsNotNone(arm_data["armed_at"])
+        self.assertIsNone(arm_data["started_at"])
+        self.assertIsNone(arm_data["next_run_at"])
+        self.assertEqual(arm_data["last_run_status"], "armed")
+        daemon_pid = _daemon_pid(state_dir)
+        self.assertTrue(_pid_running(daemon_pid))
+
+        # status and empty list both reflect armed state
+        rc_st, out_st, err_st = self._run_cli(["status", "--state-dir", str(state_dir)])
+        self.assertEqual(rc_st, 0, msg=err_st)
+        self.assertIn("long_keepalive=armed", out_st)
+        rc_ls0, out_ls0, err_ls0 = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth(secret)])
+        self.assertEqual(rc_ls0, 0, msg=err_ls0)
+        self.assertIn("Long-term keep-alive: armed", out_ls0)
+
+        # Wait >1s before acquiring to verify interval countdown starts AFTER acquisition (not from arm time)
+        time.sleep(1.2)
+        self.assertFalse(self.state.training_started.is_set())
+
+        # 2) Acquire a runtime -> armed long-keepalive automatically activates on the acquired runtime
+        t_acq = time.monotonic()
+        launch = self._acquire_bg(state_dir, "V5E1", token=secret)
+        self.assertEqual(launch["pid"], daemon_pid)
+        rec = self._wait_job_terminal(state_dir, launch["job_id"])
+        self.assertEqual(rec["effective_status"], "succeeded", msg=str(rec))
+        rt_name = rec["runtime"]["name"]
+
+        # Verify daemon transitioned from armed -> active on rt_name, and job log recorded activation
+        daemon_state = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
+        self.assertTrue(daemon_state["long_keepalive"]["enabled"])
+        self.assertFalse(daemon_state["long_keepalive"]["armed"])
+        self.assertEqual(daemon_state["long_keepalive"]["runtime_name"], rt_name)
+        self.assertIsNotNone(daemon_state["long_keepalive"]["started_at"])
+        self.assertIn("Auto-started pre-armed long-term keep-alive", Path(rec["log_file"]).read_text(encoding="utf-8"))
+
+        # Verify interval waited from acquisition time (not arm time), then completed Cycle #1
+        time.sleep(0.8)
+        self.assertFalse(self.state.training_started.is_set())
+        self.assertTrue(self.state.training_finished.wait(timeout=60.0), msg="auto-started Cycle #1 never finished")
+        self.assertGreaterEqual(time.monotonic() - t_acq, 1.9)
+
+        listed = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertTrue(listed[rt_name]["long_keepalive_enabled"])
+        self.assertTrue(listed[rt_name]["keepalive_managed"])
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out_arm, err_arm, out_st, out_ls0)
+
+    def test_long_keepalive_prearm_during_retrying_acquire_and_survives_stop_and_failure(self) -> None:
+        secret = "tok-prearm-retry-secret"
+        self.state.sync_lifecycle_to_list = True
+        self.state.train_mode = "fast"
+        self.state.sticky_create_runtime_response = (
+            429,
+            {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}},
+        )
+        state_dir = self._new_state_dir()
+
+        # 1) Start background acquire retrying on 429
+        launch1 = self._acquire_bg(
+            state_dir, "V6E1", token=secret, extra=("--wait-interval", "0.5", "--wait-retries", "50")
+        )
+        daemon_pid = _daemon_pid(state_dir)
+
+        # 2) While acquire is retrying (0 active runtimes), arm long-keepalive --immediate (human output)
+        rc_arm, out_arm, err_arm = self._run_cli(
+            [
+                "long-keepalive",
+                "--immediate",
+                "--interval",
+                "3600",
+                "--state-dir",
+                str(state_dir),
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_arm, 0, msg=err_arm)
+        self.assertIn("Armed long-term periodic training keep-alive", out_arm)
+        self.assertIn("status:       armed", out_arm)
+
+        # 3) Stopping the retrying acquire job does NOT disarm long-keepalive
+        rc_stop, _, err_stop = self._run_cli(
+            ["stop", launch1["job_id"], "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc_stop, 0, msg=err_stop)
+        d_after_stop = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
+        self.assertTrue(d_after_stop["long_keepalive"]["enabled"])
+        self.assertTrue(d_after_stop["long_keepalive"]["armed"])
+
+        # 4) A failed acquire job also leaves long-keepalive armed for fallback attempts
+        launch2 = self._acquire_bg(
+            state_dir, "L4", token=secret, extra=("--wait-interval", "0.1", "--wait-retries", "0")
+        )
+        rec2 = self._wait_job_terminal(state_dir, launch2["job_id"])
+        self.assertEqual(rec2["effective_status"], "failed", msg=str(rec2))
+        d_after_fail = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
+        self.assertTrue(d_after_fail["long_keepalive"]["enabled"])
+        self.assertTrue(d_after_fail["long_keepalive"]["armed"])
+        self.assertFalse(self.state.training_started.is_set())
+
+        # 5) Clear 429 and run fallback acquire -> immediately activates armed --immediate keep-alive!
+        self.state.sticky_create_runtime_response = None
+        launch3 = self._acquire_bg(state_dir, "V5E1", token=secret)
+        self.assertEqual(launch3["pid"], daemon_pid)
+        rec3 = self._wait_job_terminal(state_dir, launch3["job_id"])
+        self.assertEqual(rec3["effective_status"], "succeeded", msg=str(rec3))
+        rt_name = rec3["runtime"]["name"]
+
+        self.assertTrue(self.state.training_finished.wait(timeout=60.0), msg="immediate Cycle #1 never finished")
+        listed = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertTrue(listed[rt_name]["long_keepalive_enabled"])
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out_arm, err_arm)
+
+    def test_long_keepalive_explicit_arm_flag_cancel_concurrent_and_exit(self) -> None:
+        secret = "tok-explicit-arm-secret"
+        self.state.sync_lifecycle_to_list = True
+        self.state.train_mode = "fast"
+        state_dir = self._new_state_dir()
+
+        # Cannot combine explicit runtime target with --arm
+        rc_bad, _, err_bad = self._run_cli(
+            ["long-keepalive", "runtimes/rt-x", "--arm", "--state-dir", str(state_dir), *self._auth(secret)]
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("--arm", err_bad)
+
+        # Even when an unrelated runtime already exists on Colab, --arm pre-arms for the NEXT acquired runtime
+        rt_existing = self._register_runtime("rt-existing")
+        rc_arm, out_arm, err_arm = self._run_cli(
+            [
+                "long-keepalive",
+                "--arm",
+                "--interval",
+                "3600",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_arm, 0, msg=err_arm)
+        self.assertTrue(json.loads(out_arm)["armed"])
+
+        # Cancelling while armed (human output) prevents subsequent acquire from starting long-keepalive
+        rc_c, out_c, err_c = self._run_cli(
+            ["cancel-long-keepalive", "--state-dir", str(state_dir), *self._auth(secret)]
+        )
+        self.assertEqual(rc_c, 0, msg=err_c)
+        self.assertIn("Cancelled armed long-term keep-alive", out_c)
+
+        launch_no_lk = self._acquire_bg(state_dir, "T4", token=secret)
+        rec_no_lk = self._wait_job_terminal(state_dir, launch_no_lk["job_id"])
+        self.assertEqual(rec_no_lk["effective_status"], "succeeded", msg=str(rec_no_lk))
+        listed_no_lk = {r["name"]: r for r in self._list_json(state_dir)}
+        self.assertFalse(listed_no_lk[rec_no_lk["runtime"]["name"]]["long_keepalive_enabled"])
+        self.assertTrue(listed_no_lk[rec_no_lk["runtime"]["name"]]["keepalive_managed"])
+        self.assertFalse(listed_no_lk[rt_existing]["long_keepalive_enabled"])
+
+        # Re-arm with --arm, then run 2 concurrent acquires -> exactly ONE acquires long-keepalive
+        rc_arm2, _, err_arm2 = self._run_cli(
+            [
+                "long-keepalive",
+                "--arm",
+                "--interval",
+                "3600",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_arm2, 0, msg=err_arm2)
+        lc_a = self._acquire_bg(state_dir, "L4", token=secret)
+        lc_b = self._acquire_bg(state_dir, "V5E1", token=secret)
+        rec_a = self._wait_job_terminal(state_dir, lc_a["job_id"])
+        rec_b = self._wait_job_terminal(state_dir, lc_b["job_id"])
+        self.assertEqual(rec_a["effective_status"], "succeeded", msg=str(rec_a))
+        self.assertEqual(rec_b["effective_status"], "succeeded", msg=str(rec_b))
+        rt_a = rec_a["runtime"]["name"]
+        rt_b = rec_b["runtime"]["name"]
+        listed_conc = {r["name"]: r for r in self._list_json(state_dir)}
+        long_enabled_pair = [n for n in (rt_a, rt_b) if listed_conc[n]["long_keepalive_enabled"]]
+        self.assertEqual(len(long_enabled_pair), 1, msg=str(listed_conc))
+        self.assertTrue(listed_conc[rt_a]["keepalive_managed"])
+        self.assertTrue(listed_conc[rt_b]["keepalive_managed"])
+        self.assertFalse(listed_conc[rt_existing]["long_keepalive_enabled"])
+
+        # Cancel, re-arm, then exit while armed -> cleanly reports cancelled_long_keepalive=True, training_aborted=False
+        rc_c2, _, err_c2 = self._run_cli(["cancel-long-keepalive", "--state-dir", str(state_dir), "--json"])
+        self.assertEqual(rc_c2, 0, msg=err_c2)
+        rc_arm3, _, err_arm3 = self._run_cli(
+            ["long-keepalive", "--arm", "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc_arm3, 0, msg=err_arm3)
+        rc_ex, out_ex, err_ex = self._run_cli(
+            ["exit", "--keep-runtimes", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+        )
+        self.assertEqual(rc_ex, 0, msg=err_ex)
+        ex_payload = json.loads(out_ex)
+        self.assertTrue(ex_payload["daemon_exited"])
+        self.assertTrue(ex_payload["cancelled_long_keepalive"])
+        self.assertFalse(ex_payload["training_aborted"])
+        self.assertFalse((state_dir / "daemon.json").exists())
+        self.assertFalse((state_dir / "daemon.lock").exists())
+
+    def test_long_keepalive_prearm_auto_starts_on_foreground_acquire(self) -> None:
+        secret = "tok-prearm-fg-secret"
+        self.state.sync_lifecycle_to_list = True
+        self.state.train_mode = "fast"
+        state_dir = self._new_state_dir()
+
+        rc_arm, _, err_arm = self._run_cli(
+            [
+                "long-keepalive",
+                "--immediate",
+                "--interval",
+                "3600",
+                "--state-dir",
+                str(state_dir),
+                "--json",
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_arm, 0, msg=err_arm)
+
+        rc_fg, out_fg, err_fg = self._run_cli(
+            [
+                "acquire",
+                "--foreground",
+                "--accelerator",
+                "T4",
+                "--state-dir",
+                str(state_dir),
+                *self._auth(secret),
+            ]
+        )
+        self.assertEqual(rc_fg, 0, msg=err_fg)
+        self.assertIn("Auto-started armed long-term keep-alive", out_fg)
+        self.assertTrue(self.state.training_finished.wait(timeout=60.0), msg="fg auto-started Cycle #1 never finished")
+        listed = self._list_json(state_dir)
+        self.assertEqual(len(listed), 1)
+        self.assertTrue(listed[0]["long_keepalive_enabled"])
+        self.assertTrue(listed[0]["keepalive_managed"])
+        self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out_fg, err_fg)
 
     def test_cancel_long_keepalive_without_daemon_is_clean(self) -> None:
         state_dir = self._new_state_dir()

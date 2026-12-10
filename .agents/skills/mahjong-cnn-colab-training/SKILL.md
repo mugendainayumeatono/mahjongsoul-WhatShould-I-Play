@@ -167,13 +167,15 @@ description: >-
    .venv/bin/python vision_training/colab_runtime_manager.py stop [<job_id>...] [--job-id <job_id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]
    .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop [--job-id <job_id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]
    ```
-3. **长效周期性训练保活（`long-keepalive` / `cancel-long-keepalive`）**：
+3. **长效周期性训练保活（`long-keepalive` / `cancel-long-keepalive`，支持预位）**：
    - **适用场景**：在官方机制轻量心跳之外，为需要更长周期保持活跃的单台实例定期运行轻量 GPU/TPU 训练负载（**目前仅支持单个实例**，多实例长效保活为后续 TODO）。
+   - **预位模式（Pre-arm）**：允许用户在**申请到加速卡实例前**（或 `acquire` 仍在后台缺货重试时）预先启动 `long-keepalive`：省略 `<runtime>` 且当前无活跃实例时会自动进入预位（`armed`）状态（或传入 `--arm` 显式为下一次新申请到的实例预位）。一旦后续 `acquire` 成功申请到加速卡实例并注册进守护进程，长效保活将**自动绑定该实例并开始计时/执行**（默认自申请成功起等待 `--interval` 后启动第 1 轮，传 `--immediate` 则在申请成功后立即启动第 1 轮）；期间单次 `acquire` 失败或被 `stop` 中止不会解除预位，可配合缺货回退继续抢卡，随时可用 `cancel-long-keepalive` 解除预位。
    - **工作机制**：默认先等待 **30 分钟（`--interval 1800`）** 再执行第 1 轮（传 `--immediate` 可立即开始），之后每隔 30 分钟将训练代码 + Git 跟踪的独立轻量数据集 `vision_training/keepalive_data_set/`（38 类共 76 张 PNG，**不依赖 Google Drive / `rclone`**）+ 补丁后的 `colab_train_cnn.ipynb` 一并打包为 `keepalive_training_package.zip`，上传至隔离目录 `/content/keepalive_work/`，在 `_colab_rm_keepalive_train.ipynb` 上训练 5 轮全盘位置+牌面检测器 `MahjongDetectorCNN`（`--stage detector`，配置 `vision_training/configs/keepalive_detector_5epochs.json`：`boards_per_epoch=400`、`val_boards=60`、`export_onnx=false`），**不回收任何训练产物**并在结束后清理 `/content/keepalive_work/`，持续循环直至手动取消。
    ```bash
-   # 开启单实例长效周期性训练保活（省略 <runtime> 时，若恰好仅有 1 台活跃实例则自动选中）
+   # 开启或预位单实例长效周期性训练保活（省略 <runtime> 时：1 台活跃实例自动选中；0 台活跃实例自动预位等待申请成功；也可显式传 --arm 为下一次新申请实例预位）
    .venv/bin/python vision_training/colab_runtime_manager.py long-keepalive \
      [<runtimes/<id>|<id>|<scratch_dir>/colab_runtime.json>] \
+     [--arm] \
      [--interval 1800] \
      [--data-dir vision_training/keepalive_data_set] \
      [--config vision_training/configs/keepalive_detector_5epochs.json] \
@@ -181,7 +183,7 @@ description: >-
      [--state-dir <dir>] \
      [--json]
 
-   # 取消长效保活并立即中止正在运行的保活训练（中断远端 kernel + 删除 _colab_rm_keepalive_train.ipynb 会话以立刻释放 GPU/TPU；单例守护进程保持运行以维持普通保活）
+   # 取消长效保活（含解除预位）并立即中止正在运行的保活训练（中断远端 kernel + 删除 _colab_rm_keepalive_train.ipynb 会话以立刻释放 GPU/TPU；单例守护进程保持运行以维持普通保活）
    .venv/bin/python vision_training/colab_runtime_manager.py cancel-long-keepalive \
      [--wait-timeout 15] [--state-dir <dir>] [--json]
    ```
