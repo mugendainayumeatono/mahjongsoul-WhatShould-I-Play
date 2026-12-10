@@ -475,7 +475,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 [
                     "--package-only",
                     "--config",
-                    "vision_training/configs/smoke.json",
+                    "vision_training/configs/gpu_100epochs.json",
                     "--stage",
                     "tile",
                     "--build-dir",
@@ -503,8 +503,8 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertNotIn("sample_screenshots/sample_game.png", names)
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
-            self.assertIn("vision_training/configs/smoke.json", names)
-            self.assertIn("vision_training/configs/full.json", names)
+            self.assertIn("vision_training/configs/gpu_100epochs.json", names)
+            self.assertIn("vision_training/configs/tpu_100epochs.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
             self.assertIn("vision_training/cnn/models.py", names)
             self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
@@ -523,7 +523,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 for c in patched_nb.get("cells", [])
                 if c.get("cell_type") == "code"
             )
-            self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', code_blob)
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/gpu_100epochs.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
             self.assertIn("training_curves.png", code_blob)
             self.assertNotIn("sample_annotated_locator.png", code_blob)
@@ -610,14 +610,9 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
         # All built-in preset configs must resolve cleanly for all stages and subsets
         preset_names = (
-            "smoke.json",
-            "full.json",
-            "custom_all_5epochs.json",
-            "custom_all_10epochs.json",
-            "custom_tile_70epochs.json",
-            "custom_both_100epochs.json",
+            "gpu_100epochs.json",
+            "tpu_100epochs.json",
             "keepalive_detector_5epochs.json",
-            "tpu_v5e1_100epochs.json",
         )
         for cfg_name in preset_names:
             cfg_path = VISION_DIR / "configs" / cfg_name
@@ -629,11 +624,11 @@ class TestPackagingAndNotebook(unittest.TestCase):
                     self.assertIn(key, params)
 
         # CLI arguments override values loaded from config file (including locator params)
-        smoke_cfg = VISION_DIR / "configs" / "smoke.json"
+        gpu_cfg = VISION_DIR / "configs" / "gpu_100epochs.json"
         args_override = parser.parse_args(
             [
                 "--config",
-                str(smoke_cfg),
+                str(gpu_cfg),
                 "--stage",
                 "locator,tile",
                 "--epochs-tile",
@@ -659,12 +654,12 @@ class TestPackagingAndNotebook(unittest.TestCase):
         self.assertEqual(overridden["precision"], "bf16")
         self.assertEqual(overridden["num_workers"], 4)
         self.assertFalse(overridden["export_onnx"])
-        self.assertEqual(overridden["epochs_detector"], 3)
+        self.assertEqual(overridden["epochs_detector"], 100)
 
         # Partial config missing a parameter fails unless supplied via CLI
         with tempfile.TemporaryDirectory() as tmpdir:
             partial_cfg = Path(tmpdir) / "partial.json"
-            partial_data = json.loads(smoke_cfg.read_text(encoding="utf-8"))
+            partial_data = json.loads(gpu_cfg.read_text(encoding="utf-8"))
             del partial_data["lr"]
             partial_cfg.write_text(json.dumps(partial_data), encoding="utf-8")
 
@@ -679,7 +674,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
             # Missing locator keys fails for --stage locator unless provided via CLI
             no_loc_cfg = Path(tmpdir) / "no_loc.json"
-            no_loc_data = json.loads(smoke_cfg.read_text(encoding="utf-8"))
+            no_loc_data = json.loads(gpu_cfg.read_text(encoding="utf-8"))
             del no_loc_data["epochs_locator"]
             del no_loc_data["locator_batch_size"]
             no_loc_cfg.write_text(json.dumps(no_loc_data), encoding="utf-8")
@@ -789,7 +784,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            smoke_cfg = VISION_DIR / "configs" / "smoke.json"
+            smoke_cfg = VISION_DIR / "configs" / "gpu_100epochs.json"
             fake_samples = [
                 TileSample(
                     path=tmp / f"s_{i}.png",
@@ -1274,7 +1269,7 @@ class TestTpuBackendResolution(unittest.TestCase):
             self.assertIn("boom autocast", str(ctx_err.exception))
 
         # 7) train_cnn.main() exits with code 1 and clear stderr when precision is unsupported on resolved device
-        smoke_cfg = VISION_DIR / "configs" / "smoke.json"
+        smoke_cfg = VISION_DIR / "configs" / "gpu_100epochs.json"
         err_buf = io.StringIO()
         with mock.patch.dict(sys.modules, {"torch": fake_t4}), mock.patch.object(
             train_cnn, "_resolve_device_with_backend", return_value=(cuda_dev, "cuda")

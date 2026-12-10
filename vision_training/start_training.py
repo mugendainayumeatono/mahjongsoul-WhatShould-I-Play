@@ -3192,7 +3192,7 @@ def run_local_training(
             "ERROR: PyTorch ('torch') is not installed in the current Python environment.\n"
             "Local CNN training requires PyTorch (with CUDA recommended).\n"
             "Options:\n"
-            "  - Use Colab REST API GPU training (recommended): python vision_training/start_training.py --target colab --config vision_training/configs/full.json\n"
+            "  - Use Colab REST API GPU training (recommended): python vision_training/start_training.py --target colab --config vision_training/configs/gpu_100epochs.json\n"
             "  - Or install PyTorch locally in this environment and re-run with --target local.",
             file=sys.stderr,
         )
@@ -3258,7 +3258,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help=(
             "Path to JSON training parameter config file passed through to train_cnn.py "
-            "(e.g. vision_training/configs/full.json or vision_training/configs/smoke.json; "
+            "(e.g. vision_training/configs/gpu_100epochs.json or vision_training/configs/tpu_100epochs.json; "
             "no default, required unless --list-specs or --run-remote-tests is used)."
         ),
     )
@@ -3504,8 +3504,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "ERROR: Missing required --config argument.\n"
             "Pass a training parameter config JSON file, e.g.:\n"
-            "  --config vision_training/configs/full.json\n"
-            "  --config vision_training/configs/smoke.json",
+            "  --config vision_training/configs/gpu_100epochs.json\n"
+            "  --config vision_training/configs/tpu_100epochs.json",
             file=sys.stderr,
         )
         return 1

@@ -2405,7 +2405,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Path to JSON training parameter config file "
-            "(e.g. vision_training/configs/full.json or vision_training/configs/smoke.json). "
+            "(e.g. vision_training/configs/gpu_100epochs.json or vision_training/configs/tpu_100epochs.json). "
             "Explicit CLI arguments override values from this file."
         ),
     )

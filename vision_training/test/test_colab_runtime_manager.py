@@ -2014,7 +2014,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                             rc_train = start_training.main(
                                 [
                                     "--config",
-                                    "vision_training/configs/smoke.json",
+                                    "vision_training/configs/gpu_100epochs.json",
                                     "--stage",
                                     "tile",
                                     "--existing-runtime",

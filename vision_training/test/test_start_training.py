@@ -781,7 +781,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 [
                     "--package-only",
                     "--config",
-                    "vision_training/configs/smoke.json",
+                    "vision_training/configs/gpu_100epochs.json",
                     "--stage",
                     "tile",
                     "--data-dir",
@@ -809,8 +809,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertNotIn("sample_screenshots/sample_game.png", names)
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertIn("vision_training/test/test_cnn_pipeline.py", names)
-            self.assertIn("vision_training/configs/smoke.json", names)
-            self.assertIn("vision_training/configs/full.json", names)
+            self.assertIn("vision_training/configs/gpu_100epochs.json", names)
+            self.assertIn("vision_training/configs/tpu_100epochs.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
             # Zero dataset images inside the code bundle
             self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
@@ -827,7 +827,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 for c in patched_nb.get("cells", [])
                 if c.get("cell_type") == "code"
             )
-            self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', code_blob)
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/gpu_100epochs.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
 
             # Empty dataset dir still emits all 3 files cleanly with a valid empty data_set.zip
@@ -840,7 +840,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     [
                         "--package-only",
                         "--config",
-                        "vision_training/configs/smoke.json",
+                        "vision_training/configs/gpu_100epochs.json",
                         "--stage",
                         "tile",
                         "--data-dir",
@@ -1145,7 +1145,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=bundle,
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            config_path="vision_training/configs/smoke.json",
+                            config_path="vision_training/configs/gpu_100epochs.json",
                             stage="tile",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1190,7 +1190,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=bundle,
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            config_path="vision_training/configs/smoke.json",
+                            config_path="vision_training/configs/gpu_100epochs.json",
                             stage="all",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1207,7 +1207,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         bundle_path=bundle,
                         build_dir=build_dir,
                         output_dir=out_dir,
-                        config_path="vision_training/configs/smoke.json",
+                        config_path="vision_training/configs/gpu_100epochs.json",
                         stage="all",
                         access_token="tok-ok",
                         api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1223,7 +1223,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         bundle_path=bundle,
                         build_dir=build_dir,
                         output_dir=out_dir,
-                        config_path="vision_training/configs/smoke.json",
+                        config_path="vision_training/configs/gpu_100epochs.json",
                         stage="all",
                         access_token="tok-ok",
                         api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1369,7 +1369,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 rc = start_training.main(
                     [
                         "--config",
-                        "vision_training/configs/smoke.json",
+                        "vision_training/configs/gpu_100epochs.json",
                         "--data-dir",
                         str(empty_data),
                         "--build-dir",
@@ -1488,7 +1488,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             bundle_path=bundle,
                             build_dir=build_dir,
                             output_dir=out_dir,
-                            config_path="vision_training/configs/smoke.json",
+                            config_path="vision_training/configs/gpu_100epochs.json",
                             stage="tile",
                             access_token="tok-ok",
                             api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -1522,7 +1522,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             start_training.patch_colab_notebook(
                 template,
                 default_nb,
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="tile",
             )
             default_parsed = json.loads(default_nb.read_text(encoding="utf-8"))
@@ -1531,14 +1531,14 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 for c in default_parsed.get("cells", [])
                 if c.get("cell_type") == "code"
             )
-            self.assertIn('TRAIN_CONFIG = "vision_training/configs/smoke.json"', default_blob)
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/gpu_100epochs.json"', default_blob)
             self.assertIn('DRIVE_MOUNT_METHOD = "drive_mount"', default_blob)
 
             rclone_nb = tmp / "rclone.ipynb"
             start_training.patch_colab_notebook(
                 template,
                 rclone_nb,
-                config_path="vision_training/configs/full.json",
+                config_path="vision_training/configs/tpu_100epochs.json",
                 stage="all",
                 drive_mount_method="rclone",
                 rclone_remote="my_gd:",
@@ -1594,7 +1594,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
     def test_build_remote_training_script_drive_mount_modes_ast(self) -> None:
         for method in ("none", "drive_mount", "rclone"):
             script = start_training.build_remote_training_script(
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="tile",
                 run_remote_tests=True,
                 drive_mount_method=method,
@@ -1605,14 +1605,14 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn(f"DRIVE_MOUNT_METHOD = {method!r}", script)
             self.assertIn("RUN_REMOTE_TESTS = True", script)
         default_script = start_training.build_remote_training_script(
-            config_path="vision_training/configs/full.json",
+            config_path="vision_training/configs/tpu_100epochs.json",
             stage="tile",
             drive_mount_method="rclone",
             rclone_remote="gdrive",
         )
         ast.parse(default_script, filename="remote_default.py")
         self.assertIn("RUN_REMOTE_TESTS = False", default_script)
-        self.assertIn("TRAIN_CONFIG = 'vision_training/configs/full.json'", default_script)
+        self.assertIn("TRAIN_CONFIG = 'vision_training/configs/tpu_100epochs.json'", default_script)
         self.assertIn("--config", default_script)
         self.assertIn("rclone", default_script)
         self.assertIn("copyto", default_script)
@@ -1651,7 +1651,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_none = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "tile",
                             "--data-dir",
@@ -1688,7 +1688,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_rclone = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "tile",
                             "--data-dir",
@@ -1731,7 +1731,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc_dm = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--data-dir",
@@ -1769,7 +1769,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             mydrive_root: Path,
         ) -> dict:
             script = start_training.build_remote_training_script(
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="tile",
                 drive_mount_method=drive_mount_method,
                 rclone_remote="gdrive",
@@ -2089,7 +2089,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_bad = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "tile",
                             "--data-dir",
@@ -2123,7 +2123,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_ok = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "tile",
                             "--data-dir",
@@ -2151,7 +2151,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertIn("DRIVE_MOUNT_METHOD = 'rclone'", ws.received_code)
                 self.assertIn("RCLONE_REMOTE = 'gdrive'", ws.received_code)
                 self.assertIn("DRIVE_DATA_DIR = 'AI/data_set'", ws.received_code)
-                self.assertIn("TRAIN_CONFIG = 'vision_training/configs/smoke.json'", ws.received_code)
+                self.assertIn("TRAIN_CONFIG = 'vision_training/configs/gpu_100epochs.json'", ws.received_code)
                 self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
                 self.assertIn("runtimes/rt-created", state.deleted_runtimes)
         finally:
@@ -2175,7 +2175,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 [
                     "--package-only",
                     "--config",
-                    "vision_training/configs/smoke.json",
+                    "vision_training/configs/gpu_100epochs.json",
                     "--stage",
                     "tile,unknown",
                 ]
@@ -2185,10 +2185,9 @@ class TestColabRestApiLauncher(unittest.TestCase):
 
         # All built-in configs must validate for all stages and comma-separated subsets
         for cfg_name in (
-            "smoke.json",
-            "full.json",
-            "custom_tile_70epochs.json",
-            "custom_both_100epochs.json",
+            "gpu_100epochs.json",
+            "tpu_100epochs.json",
+            "keepalive_detector_5epochs.json",
         ):
             cfg_path = VISION_DIR / "configs" / cfg_name
             for stage in ("all", "tile", "detector", "locator", "tile,locator", "locator,tile"):
@@ -2245,7 +2244,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
 
             # Invalid precision in config fails fast before launching
             bad_prec_cfg = tmp / "bad_precision.json"
-            bad_prec_payload = json.loads((VISION_DIR / "configs" / "smoke.json").read_text(encoding="utf-8"))
+            bad_prec_payload = json.loads((VISION_DIR / "configs" / "gpu_100epochs.json").read_text(encoding="utf-8"))
             bad_prec_payload["precision"] = "fp8"
             bad_prec_cfg.write_text(json.dumps(bad_prec_payload), encoding="utf-8")
             with self.assertRaises(ValueError) as bad_prec_ctx:
@@ -2254,7 +2253,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
 
             # External custom config + comma-separated stage subset is normalized & patched into notebook
             custom_cfg = tmp / "custom_exp.json"
-            custom_payload = json.loads((VISION_DIR / "configs" / "smoke.json").read_text(encoding="utf-8"))
+            custom_payload = json.loads((VISION_DIR / "configs" / "gpu_100epochs.json").read_text(encoding="utf-8"))
             custom_payload["epochs_tile"] = 12
             custom_payload["epochs_locator"] = 7
             custom_cfg.write_text(json.dumps(custom_payload), encoding="utf-8")
@@ -2292,7 +2291,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
 
             # Remote script normalizes comma-separated stage subsets in canonical order
             remote_script = start_training.build_remote_training_script(
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="locator,tile",
             )
             ast.parse(remote_script, filename="remote_subset.py")
@@ -2404,7 +2403,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             start_training.patch_colab_notebook(
                 template,
                 tpu_nb,
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="all",
                 accelerator="V6E1",
             )
@@ -2416,7 +2415,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             start_training.patch_colab_notebook(
                 template,
                 cpu_nb,
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="all",
                 accelerator="NONE",
             )
@@ -2428,7 +2427,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             start_training.patch_colab_notebook(
                 template,
                 gpu_nb,
-                config_path="vision_training/configs/smoke.json",
+                config_path="vision_training/configs/gpu_100epochs.json",
                 stage="all",
                 accelerator="L4",
             )
@@ -2437,7 +2436,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(gpu_meta.get("colab", {}).get("gpuType"), "L4")
 
         tpu_script = start_training.build_remote_training_script(
-            config_path="vision_training/configs/smoke.json",
+            config_path="vision_training/configs/gpu_100epochs.json",
             stage="all",
             runtime_variant="TPU",
         )
@@ -2485,7 +2484,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "all",
                             "--accelerator",
@@ -2531,7 +2530,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--build-dir",
                             str(tmp / "unused_build"),
                             *bad_flag,
@@ -2621,7 +2620,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "detector",
                             "--accelerator",
@@ -2708,7 +2707,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_retry = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "detector",
                             "--accelerator",
@@ -2747,7 +2746,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_once = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "detector",
                             "--accelerator",
@@ -2789,7 +2788,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     rc_403 = start_training.main(
                         [
                             "--config",
-                            "vision_training/configs/smoke.json",
+                            "vision_training/configs/gpu_100epochs.json",
                             "--stage",
                             "detector",
                             "--accelerator",
@@ -2959,7 +2958,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     bundle_path=tmp / "b.zip",
                     build_dir=tmp / "build",
                     output_dir=tmp / "out",
-                    config_path="vision_training/configs/smoke.json",
+                    config_path="vision_training/configs/gpu_100epochs.json",
                     stage="tile",
                     runtime_name="runtimes/r-1",
                     existing_runtime="runtimes/r-2",
@@ -2978,7 +2977,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         "--existing-runtime",
                         "runtimes/r-1",
                         "--config",
-                        "vision_training/configs/smoke.json",
+                        "vision_training/configs/gpu_100epochs.json",
                         "--data-dir",
                         str(data_dir),
                         "--build-dir",
@@ -3019,7 +3018,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",
@@ -3061,7 +3060,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc_fail = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",
@@ -3100,7 +3099,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                                 bundle_path=build_dir / "mahjong_cnn_bundle.zip",
                                 build_dir=build_dir,
                                 output_dir=out_dir,
-                                config_path="vision_training/configs/smoke.json",
+                                config_path="vision_training/configs/gpu_100epochs.json",
                                 stage="tile",
                                 access_token="tok-ok",
                                 api_base_url=f"http://127.0.0.1:{srv.server_port}",
@@ -3250,7 +3249,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",
@@ -3328,7 +3327,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc_auto = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",
@@ -3360,7 +3359,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc_mismatch = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",
@@ -3411,7 +3410,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc_v5e1 = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",
@@ -3443,7 +3442,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         rc_auto_acc = start_training.main(
                             [
                                 "--config",
-                                "vision_training/configs/smoke.json",
+                                "vision_training/configs/gpu_100epochs.json",
                                 "--stage",
                                 "tile",
                                 "--existing-runtime",

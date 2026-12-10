@@ -30,7 +30,7 @@ description: >-
 2. **默认走无头 `rclone` 链路**：
    - 使用 `--drive-mount-method rclone` 时，`start_training.py` 仅上传代码包（~1.05 MB）与临时 `rclone.conf`，由 Colab 远端挂载 `gdrive:` 后通过 `rclone copyto` 拉取 `data_set.zip` 并解压到工作区训练。
 3. **仓库与凭证卫生**：
-   - 严禁提交 `vision_training/data_set/*`、`vision_training/build/`、`vision_training/outputs/`、`rclone.conf`、`debug_output/`，以及临时生成的运行时 JSON（如 `--out-file` 产物）或 OAuth Token 文件；所有临时运行时描述文件与训练日志均应写入会话 `<scratch_dir>/`；严禁执行 `git push`。
+   - 严禁提交 `vision_training/data_set/*`、`vision_training/build/`、`vision_training/outputs/`、`rclone.conf`、`debug_output/`，以及临时生成的训练参数 JSON（`.gitignore` 已默认忽略 `vision_training/configs/` 下除预设模板外的其他 `.json`）、运行时 JSON（如 `--out-file` 产物）或 OAuth Token 文件；所有临时配置 JSON、运行时描述文件与训练日志均应写入会话 `<scratch_dir>/`；严禁执行 `git push`。
 
 ---
 
@@ -41,20 +41,19 @@ description: >-
 ### 1.1 训练配置选择与自定义配置文件生成
 
 若用户未提及训练参数，必须先向用户确认选用哪种方式：
-- **预设 `full.json`**（`vision_training/configs/full.json`）：正式全量训练（60 轮单牌 + 40 轮检测器 + 40 轮定位器 × 400 棋盘）。
-- **预设 `tpu_v5e1_100epochs.json`**（`vision_training/configs/tpu_v5e1_100epochs.json`）：TPU v5e-1 专用高吞吐 BF16 配置（`batch_size=128`、`detector/locator_batch_size=32`、`lr=0.0014`、`num_workers=8`、`precision="bf16"`，充分压榨 128-lane MXU 与多核数据供给）。
-- **预设 `smoke.json`**（`vision_training/configs/smoke.json`）：冒烟验证（5 轮单牌 + 3 轮检测器 + 3 轮定位器 × 64 棋盘，T4 约 1–2 分钟）。
+- **GPU 预设模板 `gpu_100epochs.json`**（`vision_training/configs/gpu_100epochs.json`）：GPU 正式 100 轮三阶段训练模板（100 轮单牌 + 100 轮检测器 + 100 轮定位器 × 400 棋盘，`batch_size=64`、`detector/locator_batch_size=8`、`lr=0.001`、`device="cuda"`、`precision="auto"`、`num_workers=2`）。
+- **TPU 预设模板 `tpu_100epochs.json`**（`vision_training/configs/tpu_100epochs.json`）：TPU 正式 100 轮三阶段高吞吐 BF16 训练模板（100 轮单牌 + 100 轮检测器 + 100 轮定位器 × 400 棋盘，`batch_size=128`、`detector/locator_batch_size=32`、`lr=0.0014`、`device="tpu"`、`precision="bf16"`、`num_workers=8`，充分压榨 128-lane MXU 与多核数据供给）。
 - *(注：`vision_training/configs/keepalive_detector_5epochs.json` 专用于 `colab_runtime_manager.py long-keepalive` 周期性保活，`export_onnx=false`，不用于正式模型训练与导出。)*
-- **用户单独指定 config 参数**：
-  1. 先读取 `vision_training/configs/full.json` 与 `vision_training/configs/smoke.json` 作为参考基线，核对所选 `--stage` 必需的全部参数：
-     - **公共必需参数（所有 stage）**：`lr`（`> 0` 浮点数）、`seed`（整数）、`device`（非空字符串，通常 `"auto"`）、`precision`（`"auto"` / `"bf16"` / `"fp16"` / `"fp32"`，通常 `"auto"`；不支持的精度组合直接报错退出，绝不静默降级）、`num_workers`（`>= 0` 整数）、`export_onnx`（布尔值）。
+- **用户单独指定/临时修改 config 参数**：
+  1. 先读取 `vision_training/configs/gpu_100epochs.json` 与 `vision_training/configs/tpu_100epochs.json` 作为参考基线，核对所选 `--stage` 必需的全部参数：
+     - **公共必需参数（所有 stage）**：`lr`（`> 0` 浮点数）、`seed`（整数）、`device`（非空字符串，如 `"cuda"` / `"tpu"` / `"auto"`）、`precision`（`"auto"` / `"bf16"` / `"fp16"` / `"fp32"`；不支持的精度组合直接报错退出，绝不静默降级）、`num_workers`（`>= 0` 整数）、`export_onnx`（布尔值）。
      - **单牌分类器必需参数（包含 `tile` 或 `all`）**：`epochs_tile`（`>= 1` 整数）、`batch_size`（`>= 1` 整数）。
      - **全盘检测器必需参数（包含 `detector` 或 `all`）**：`epochs_detector`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数）、`val_boards`（`>= 1` 整数）、`detector_batch_size`（`>= 1` 整数）。
      - **麻将牌定位器必需参数（包含 `locator` 或 `all`）**：`epochs_locator`（`>= 1` 整数）、`boards_per_epoch`（`>= 1` 整数，与检测器共用）、`val_boards`（`>= 1` 整数，与检测器共用）、`locator_batch_size`（`>= 1` 整数）。
-  2. **逐项检查缺失参数并持续向用户确认**：对照上述必需键，列出用户尚未指定的参数（可附上 `full.json` / `smoke.json` 中的参考值方便决策），**严禁未经确认擅自默默补齐缺省值**；必须继续与用户确认，直到全部必需参数齐备。
-  3. **创建新配置文件并校验完整性**：在 `vision_training/configs/` 下新建 JSON 配置文件（如 `vision_training/configs/<custom_name>.json`，不覆盖 `full.json` 与 `smoke.json`），将全部确认后的参数写入，并校验配置文件格式与参数完备性（运行 `validate_training_config` 校验通过，确认无缺项、无非法类型或未知键）：
+  2. **逐项检查缺失参数并持续向用户确认**：对照上述必需键，列出用户尚未指定的参数（可附上 `gpu_100epochs.json` / `tpu_100epochs.json` 中的参考值方便决策），**严禁未经确认擅自默默补齐缺省值**；必须继续与用户确认，直到全部必需参数齐备。
+  3. **创建临时配置文件并校验完整性（严禁提交到 Git）**：在会话 `<scratch_dir>/` 下新建临时 JSON 配置文件（如 `<scratch_dir>/<custom_name>.json`，绝不覆盖 `gpu_100epochs.json` / `tpu_100epochs.json`，且**严禁将临时训练 JSON 提交到 Git**；`start_training.py` 支持直接传入仓库外路径并自动打包为 `vision_training/configs/_selected_config.json`），将全部确认后的参数写入，并运行 `validate_training_config` 校验通过：
      ```bash
-     .venv/bin/python -c "from pathlib import Path; from vision_training.start_training import validate_training_config; print(validate_training_config(Path('vision_training/configs/<custom_name>.json'), stage='<all|tile|detector|locator|tile,locator>'))"
+     .venv/bin/python -c "from pathlib import Path; from vision_training.start_training import validate_training_config; print(validate_training_config(Path('<scratch_dir>/<custom_name>.json'), stage='<all|tile|detector|locator|tile,locator>'))"
      ```
 
 ### 1.2 其余启动项、运行时生命周期模式与加速卡缺货回退策略（均须事先确认）
@@ -304,7 +303,7 @@ set -o pipefail
 
 ### 执行与等待注意事项
 
-1. 后台执行时按配置合理设置 `NotificationTimeoutSeconds`（如 `smoke.json` 设 `180`、`full.json` 设 `600`），**禁止轮询**，等待系统唤醒。
+1. 后台执行时按配置合理设置 `NotificationTimeoutSeconds`（如短轮次冒烟临时配置设 `180`、100 轮 `gpu_100epochs.json` / `tpu_100epochs.json` 设 `600`），**禁止轮询**，等待系统唤醒。
 2. **资源缺货/分配超时处理**：`start_training.py`（模式 A）与 `colab_runtime_manager.py acquire` 均内置加速卡等待重试（默认 `--wait-interval 3` 秒、`--wait-retries 99` 次即共 100 次尝试；传 `--wait-retries 0` 可关闭）。若耗尽重试后仍报 `CreateAssignment: generic::resource_exhausted` 或 `context deadline exceeded`，先通过 `colab_runtime_manager.py list` 核实无残留运行时，再严格按步骤 1.2 中与用户事先约定的回退策略执行。
 
 ---
@@ -353,6 +352,6 @@ set -o pipefail
      .venv/bin/python vision_training/colab_runtime_manager.py exit --keep-runtimes
      ```
 2. **检查 `git status -s` 保持干净**：
-   - 确认无临时运行时 JSON（`--out-file` 产物）、日志或凭据文件遗留在仓库目录中。
-   - 若本次为纯训练且未新增自定义配置或代码改动，无需提交。
-   - 若本次新建了受跟踪的自定义配置文件（`vision_training/configs/<custom_name>.json`）或修改了代码，按根目录 `AGENTS.md` 跑完相关单元测试后执行本地 `git add` + `git commit`（**严禁 `git push`**，严禁提交 `data_set/*`、`build/`、`outputs/`、`debug_output/`）。
+   - 确认无临时训练参数 JSON、临时运行时 JSON（`--out-file` 产物）、日志或凭据文件遗留在仓库目录中。
+   - 若本次为纯训练（即使使用了临时自定义参数 JSON）且未修改代码或报告，无需提交。
+   - 若本次修改了代码、测试、训练报告或更新了预设模板（`gpu_100epochs.json` / `tpu_100epochs.json`），按根目录 `AGENTS.md` 跑完相关单元测试后执行本地 `git add` + `git commit`（**严禁 `git push`**，严禁提交临时训练 JSON、`data_set/*`、`build/`、`outputs/`、`debug_output/`）。

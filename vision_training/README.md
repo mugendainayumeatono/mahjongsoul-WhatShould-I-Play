@@ -21,12 +21,10 @@ vision_training/
 │   ├── dataset.py                   # 真实切片扫描/划分/增强、合成牌桌与定位器采样
 │   ├── models.py                    # MahjongTileCNN / MahjongDetectorCNN / MahjongLocatorCNN
 │   └── synthetic_board.py           # 合成整桌真值生成器
-├── configs/                         # 显式训练超参配置（13 项必填键，无内置默认超参）
-│   ├── smoke.json                   # 快速冒烟配置（5 / 3 / 3 轮，num_workers=0）
-│   ├── full.json                    # 标准完整配置（60 / 40 / 40 轮，400 boards/epoch）
-│   ├── custom_tile_70epochs.json    # 70 轮分类增强配置（70 / 40 / 40 轮）
-│   ├── custom_both_100epochs.json   # 三阶段 100 轮训练配置
-│   └── keepalive_detector_5epochs.json # long-keepalive 专用的 5 轮 detector 保活配置（400 boards/epoch，export_onnx=false）
+├── configs/                         # 显式训练超参配置（14 项必填键，无内置默认超参；仅保留 2 份 100 轮训练模板 + 1 份保活内部配置，其余临时 JSON 由 .gitignore 自动忽略）
+│   ├── gpu_100epochs.json           # GPU 正式 100 轮三阶段训练模板（device="cuda", precision="auto", bs=64, det/loc_bs=8, lr=0.001）
+│   ├── tpu_100epochs.json           # TPU 正式 100 轮三阶段高吞吐 BF16 训练模板（device="tpu", precision="bf16", bs=128, det/loc_bs=32, lr=0.0014, num_workers=8）
+│   └── keepalive_detector_5epochs.json # long-keepalive 专用的 5 轮 detector 保活内部配置（400 boards/epoch，export_onnx=false）
 ├── test/                            # 模块单元测试（unittest）
 │   ├── __init__.py
 │   ├── test_cnn_pipeline.py         # 数据集扫描、模型前向/导出、包结构集成测试
@@ -169,16 +167,13 @@ vision_training/
 | `num_workers` | `int >= 0` | PyTorch `DataLoader` 工作进程数（Windows 本地调试建议设 `0`） |
 | `export_onnx` | `bool` | 训练结束后是否导出 `.onnx` 并做数值一致性校验 |
 
-现有 5 个预设配置文件对比：
+仓库内仅跟踪 **2 份正式 100 轮训练预设模板**（GPU 与 TPU 各 1 份）以及 `colab_runtime_manager.py long-keepalive` 专用的内部保活配置；其他临时调整参数生成的训练 JSON 请存放于临时目录（如 `/tmp/` 或会话 `scratch/`，`start_training.py` 支持直接传入外部路径），即使临时置于 `vision_training/configs/` 也会被 `.gitignore` 自动忽略、不会提交到 Git：
 
-| 配置文件 | `epochs_tile` | `epochs_detector` | `epochs_locator` | `boards_per_epoch` | `val_boards` | `batch_size` | `det/loc_bs` | `lr` | `num_workers` | `export_onnx` | 适用场景 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `configs/smoke.json` | 5 | 3 | 3 | 64 | 16 | 64 | 8 / 8 | 0.001 | 0 | `true` | 端到端冒烟与链路回归验证 |
-| `configs/full.json` | 60 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 标准全量训练基线 |
-| `configs/custom_tile_70epochs.json` | 70 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 70 轮分类增强版本 |
-| `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 三阶段 100 轮训练配置 |
-| `configs/tpu_v5e1_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 128 | 32 / 32 | 0.0014 | 8 | `true` | TPU v5e-1 高吞吐 BF16 专用配置（对齐 128-lane MXU 与 16 GB HBM） |
-| `configs/keepalive_detector_5epochs.json` | 1 | 5 | 1 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `false` | `colab_runtime_manager.py long-keepalive` 周期性保活（仅训 `detector` 5 轮，不导出也不回传产物） |
+| 配置文件 | `epochs` (`tile/det/loc`) | `boards` (`train/val`) | `batch_size` | `det/loc_bs` | `lr` | `device` / `precision` | `num_workers` | `export_onnx` | 适用场景 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `configs/gpu_100epochs.json` | `100 / 100 / 100` | `400 / 60` | `64` | `8 / 8` | `0.001` | `cuda` / `auto` | `2` | `true` | **GPU 预设模板**（T4/L4/A100/H100 正式 100 轮训练） |
+| `configs/tpu_100epochs.json` | `100 / 100 / 100` | `400 / 60` | `128` | `32 / 32` | `0.0014` | `tpu` / `bf16` | `8` | `true` | **TPU 预设模板**（TPU v5e/v6e 高吞吐 100 轮 BF16 训练，对齐 128-lane MXU） |
+| `configs/keepalive_detector_5epochs.json` | `1 / 5 / 1` | `400 / 60` | `64` | `8 / 8` | `0.001` | `auto` / `auto` | `2` | `false` | `colab_runtime_manager.py long-keepalive` 内部周期性保活（不用于正式训练） |
 
 ---
 
@@ -190,18 +185,18 @@ vision_training/
 # 查看帮助
 .venv\Scripts\python.exe vision_training\train_cnn.py --help
 
-# 示例：仅训练 tile 与 detector（100 轮配置）
-python vision_training/train_cnn.py --config vision_training/configs/custom_both_100epochs.json --stage tile,detector
+# 示例：仅训练 tile 与 detector（GPU 100 轮模板）
+python vision_training/train_cnn.py --config vision_training/configs/gpu_100epochs.json --stage tile,detector
 
 # 示例：仅训练 locator，并临时覆盖轮数与学习率
-python vision_training/train_cnn.py --config vision_training/configs/custom_both_100epochs.json --stage locator --epochs-locator 60 --lr 0.0008
+python vision_training/train_cnn.py --config vision_training/configs/tpu_100epochs.json --stage locator --epochs-locator 60 --lr 0.0008
 ```
 
 完整 CLI 参数列表（共 21 个选项）：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--config <path>` | **必填** | JSON 超参配置文件路径（如 `vision_training/configs/custom_both_100epochs.json`） |
+| `--config <path>` | **必填** | JSON 超参配置文件路径（如 `vision_training/configs/gpu_100epochs.json` 或 `vision_training/configs/tpu_100epochs.json`） |
 | `--stage <stages>` | `all` | 要运行的训练阶段：`all`（依次执行 `tile,detector,locator`）、单阶段（`tile` / `detector` / `locator`）或逗号分隔子集（如 `tile,detector`） |
 | `--data-dir <dir>` | `vision_training/data_set` | 真实切片数据集目录（要求包含分类标签文件夹，忽略 `table/`） |
 | `--output-dir <dir>` | `vision_training/outputs` | 模型权重、ONNX、`labels.json`、`training_summary.json` 与可视化输出目录 |
@@ -270,18 +265,18 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 .venv\Scripts\python.exe vision_training\start_training.py --list-specs
 
 # 2. 仅生成训练上传包（不联网触发训练）
-.venv\Scripts\python.exe vision_training\start_training.py --package-only --config vision_training\configs\custom_both_100epochs.json
+.venv\Scripts\python.exe vision_training\start_training.py --package-only --config vision_training\configs\gpu_100epochs.json
 
 # 3. 通过 Colab T4 + rclone 自动拉取 Drive 数据集训练（如仅补训 locator）
 .venv\Scripts\python.exe vision_training\start_training.py `
   --target colab `
-  --config vision_training\configs\custom_both_100epochs.json `
+  --config vision_training\configs\gpu_100epochs.json `
   --stage locator `
   --accelerator T4 `
   --drive-mount-method rclone
 
 # 4. 本机直接训练（需要本地 Python 环境已安装 PyTorch / ONNX）
-python vision_training/start_training.py --target local --config vision_training/configs/smoke.json --stage tile
+python vision_training/start_training.py --target local --config vision_training/configs/gpu_100epochs.json --stage tile
 ```
 
 > **TPU 注意事项**：当 `--accelerator` 为 `V5E1` / `V6E1`（或 `--accelerator AUTO` 回退到 TPU）时，`start_training.py` 会自动注入 `torch_xla` 检查逻辑，并在云端将参数设备自动解析为 `tpu`；若云端未装 `torch_xla` 会即时报错退出。
@@ -362,14 +357,14 @@ python vision_training/start_training.py --target local --config vision_training
 
 # 5. 在已有实例上运行正式训练（支持 runtimes/<id>、裸 ID、JSON 文件或 auto）
 .venv/bin/python vision_training/start_training.py \
-  --config vision_training/configs/smoke.json \
+  --config vision_training/configs/tpu_100epochs.json \
   --stage tile \
   --drive-mount-method rclone \
   --existing-runtime /tmp/colab_runtime.json
 
 # 或直接按资源名 / auto 连接唯一活跃实例（未显式传 --accelerator 时不会按默认 T4 过滤）
 .venv/bin/python vision_training/start_training.py \
-  --config vision_training/configs/full.json \
+  --config vision_training/configs/gpu_100epochs.json \
   --stage locator \
   --drive-mount-method rclone \
   --existing-runtime auto

@@ -6,5 +6,9 @@ vision_training/data_set/*
 !vision_training/data_set/.gitkeep
 vision_training/build/
 vision_training/outputs/
+vision_training/configs/*.json
+!vision_training/configs/gpu_100epochs.json
+!vision_training/configs/tpu_100epochs.json
+!vision_training/configs/keepalive_detector_5epochs.json
 rclone.conf
 *.rclone.conf
