@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import struct
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -354,6 +357,86 @@ def compute_class_weights(
     return weights.astype(np.float32)
 
 
+def _cleanup_shared_memory(shm: SharedMemory, unlink: bool) -> None:
+    try:
+        shm.close()
+    except Exception:
+        pass
+    if unlink:
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+
+class SharedEpochCounter:
+    """Cross-process int64 epoch counter safe for `spawn` + `persistent_workers=True` DataLoaders."""
+
+    def __init__(self, initial: int = 0, shm_name: Optional[str] = None) -> None:
+        self._value: int = int(initial)
+        self._shm_name: Optional[str] = shm_name
+        self._shm: Optional[SharedMemory] = None
+        self._owner: bool = False
+        self._finalizer = None
+
+        if shm_name is None:
+            try:
+                shm = SharedMemory(create=True, size=8)
+                struct.pack_into("<q", shm.buf, 0, self._value)
+                self._shm = shm
+                self._shm_name = shm.name
+                self._owner = True
+                self._finalizer = weakref.finalize(self, _cleanup_shared_memory, shm, True)
+            except Exception:
+                self._shm = None
+                self._shm_name = None
+                self._owner = False
+
+    def _ensure_attached(self) -> Optional[SharedMemory]:
+        if self._shm is not None:
+            return self._shm
+        if self._shm_name is None:
+            return None
+        try:
+            shm = SharedMemory(name=self._shm_name, create=False)
+            self._shm = shm
+            self._owner = False
+            self._finalizer = weakref.finalize(self, _cleanup_shared_memory, shm, False)
+            return shm
+        except Exception:
+            return None
+
+    @property
+    def shm_name(self) -> Optional[str]:
+        return self._shm_name
+
+    def get(self) -> int:
+        shm = self._ensure_attached()
+        if shm is not None:
+            try:
+                return int(struct.unpack_from("<q", shm.buf, 0)[0])
+            except Exception:
+                return self._value
+        return self._value
+
+    def set(self, value: int) -> None:
+        val = int(value)
+        self._value = val
+        shm = self._ensure_attached()
+        if shm is not None:
+            try:
+                struct.pack_into("<q", shm.buf, 0, val)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        if self._finalizer is not None and self._finalizer.alive:
+            self._finalizer()
+        self._shm = None
+
+
 class TileClassificationDataset:
     """Lazy-PyTorch map-style dataset for 64x64 Mahjong tile classification."""
 
@@ -363,6 +446,10 @@ class TileClassificationDataset:
         augment: bool = False,
         size: int = TILE_INPUT_SIZE,
         seed: int = 42,
+        cache_images: bool = True,
+        precompute_tensors: bool = False,
+        _epoch_shm_name: Optional[str] = None,
+        _initial_epoch: int = 0,
     ) -> None:
         import torch  # noqa: F401 - fail-fast check without storing unpicklable module ref
 
@@ -370,11 +457,37 @@ class TileClassificationDataset:
         self.augment = bool(augment)
         self.size = int(size)
         self.seed = int(seed)
-        self._epoch = 0
+        self.cache_images = bool(cache_images)
+        self.precompute_tensors = bool(precompute_tensors) and (not self.augment)
+        self._epoch_counter = SharedEpochCounter(
+            initial=_initial_epoch,
+            shm_name=_epoch_shm_name,
+        )
+        # Process-local lazy RAM cache (populated once per worker, zero pickle bloat on spawn)
+        self._bgr_cache: Dict[Path, np.ndarray] = {}
+        self._tensor_cache: Optional[List[np.ndarray]] = None
+
+        if self.precompute_tensors:
+            self._tensor_cache = [
+                normalize_rgb_chw(letterbox_square_rgb(read_image_bgr(s.path), size=self.size))
+                for s in self.samples
+            ]
+
+    @property
+    def _epoch(self) -> int:
+        return self._epoch_counter.get()
+
+    @_epoch.setter
+    def _epoch(self, value: int) -> None:
+        self._epoch_counter.set(int(value))
 
     def set_epoch(self, epoch: int) -> None:
-        """Update epoch offset for deterministic-per-epoch augmentation."""
-        self._epoch = int(epoch)
+        """Update epoch offset across main and persistent DataLoader worker processes."""
+        self._epoch_counter.set(int(epoch))
+
+    def close(self) -> None:
+        """Release shared-memory epoch resources held by this dataset."""
+        self._epoch_counter.close()
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -383,7 +496,17 @@ class TileClassificationDataset:
         import torch
 
         sample = self.samples[idx]
-        bgr = read_image_bgr(sample.path)
+        if self._tensor_cache is not None:
+            return torch.from_numpy(self._tensor_cache[idx]), int(sample.class_idx)
+
+        if self.cache_images:
+            bgr = self._bgr_cache.get(sample.path)
+            if bgr is None:
+                bgr = read_image_bgr(sample.path)
+                self._bgr_cache[sample.path] = bgr
+        else:
+            bgr = read_image_bgr(sample.path)
+
         if self.augment:
             rng = np.random.default_rng()
             bgr = augment_tile_bgr(bgr, rng)
@@ -398,10 +521,20 @@ def _rebuild_tile_torch_dataset(
     size: int,
     seed: int,
     epoch: int,
+    cache_images: bool = True,
+    precompute_tensors: bool = False,
+    epoch_shm_name: Optional[str] = None,
 ):
-    ds = build_tile_torch_dataset(samples=samples, augment=augment, size=size, seed=seed)
-    ds.set_epoch(epoch)
-    return ds
+    return build_tile_torch_dataset(
+        samples=samples,
+        augment=augment,
+        size=size,
+        seed=seed,
+        cache_images=cache_images,
+        precompute_tensors=precompute_tensors,
+        _epoch_shm_name=epoch_shm_name,
+        _initial_epoch=epoch,
+    )
 
 
 def build_tile_torch_dataset(
@@ -409,6 +542,10 @@ def build_tile_torch_dataset(
     augment: bool = False,
     size: int = TILE_INPUT_SIZE,
     seed: int = 42,
+    cache_images: bool = True,
+    precompute_tensors: bool = False,
+    _epoch_shm_name: Optional[str] = None,
+    _initial_epoch: int = 0,
 ):
     """Create a `torch.utils.data.Dataset` wrapping `TileClassificationDataset`."""
     from torch.utils.data import Dataset
@@ -417,7 +554,25 @@ def build_tile_torch_dataset(
         def __reduce__(self):
             return (
                 _rebuild_tile_torch_dataset,
-                (self.samples, self.augment, self.size, self.seed, self._epoch),
+                (
+                    self.samples,
+                    self.augment,
+                    self.size,
+                    self.seed,
+                    self._epoch,
+                    self.cache_images,
+                    self.precompute_tensors,
+                    self._epoch_counter.shm_name,
+                ),
             )
 
-    return _TorchTileDataset(samples=samples, augment=augment, size=size, seed=seed)
+    return _TorchTileDataset(
+        samples=samples,
+        augment=augment,
+        size=size,
+        seed=seed,
+        cache_images=cache_images,
+        precompute_tensors=precompute_tensors,
+        _epoch_shm_name=_epoch_shm_name,
+        _initial_epoch=_initial_epoch,
+    )

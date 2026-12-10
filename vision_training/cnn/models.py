@@ -24,22 +24,23 @@ def _make_divisible(val: float, divisor: int = 8) -> int:
 
 
 def _make_batchnorm2d(num_features: int):
-    """Build an `nn.BatchNorm2d` that safely handles running stats and BF16/FP16 on `torch_tpu`.
+    """Build a single-pass, compile-fusable `nn.BatchNorm2d` safe for `torch_tpu` + BF16.
 
     In Colab's `torch_tpu` (`PrivateUse1` TPU backend), C++ `F.batch_norm(..., training=True)`
     leaves `running_mean` and `running_var` frozen at their initial 0/1 values while still
-    recording their tensor version counters for backward. Moreover, under BF16/FP16 autocast,
-    passing low-precision inputs alongside FP32 `weight`/`bias`/running stats can risk dtype
-    mismatch or variance instability on `torch_tpu`. On `device.type == "tpu"`, we explicitly
-    update `running_mean`/`running_var` in FP32 under `no_grad`, execute `F.batch_norm` in FP32
-    with autocast disabled when inputs are `bfloat16`/`float16` (casting the output back to
-    the input dtype to preserve downstream AMP precision), and pass `None` running buffers
-    during training so backward never trips an in-place version mismatch. All other devices
-    (`cpu`, `cuda`, `xla`) and CPU ONNX export delegate directly to `nn.BatchNorm2d.forward`.
+    recording their tensor version counters for backward. Moreover, calling `F.batch_norm`
+    separately after manual running-stat EMA duplicates both the FP32 cast and the spatial
+    mean/variance reductions across all 22-25 BN layers and prevents XLA/compile fusion.
+
+    On `device.type == "tpu"`, we compute BatchNorm in a single FP32 pass using pure
+    elementary ops (`mean`, `rsqrt`, affine scale/bias) under `_disable_autocast_ctx`,
+    reusing the exact same batch mean/variance for unbiased EMA running-stat updates and
+    casting the normalized output back to `input.dtype` (preserving BF16 downstream). All
+    other devices (`cpu`, `cuda`, `xla`) and CPU ONNX export delegate directly to
+    `nn.BatchNorm2d.forward`.
     """
     import torch
     import torch.nn as nn
-    import torch.nn.functional as F
 
     class _TpuSafeBatchNorm2d(nn.BatchNorm2d):
         def forward(self, input: torch.Tensor) -> torch.Tensor:
@@ -49,80 +50,82 @@ def _make_batchnorm2d(num_features: int):
             self._check_input_dim(input)
             orig_dtype = input.dtype
             low_prec = orig_dtype in (torch.bfloat16, torch.float16)
+            use_batch_stats = self.training or (
+                self.running_mean is None and self.running_var is None
+            )
 
-            if (
-                self.training
-                and self.track_running_stats
-                and self.running_mean is not None
-                and self.running_var is not None
-            ):
-                n_elem = int(input.shape[0]) * int(input.shape[2]) * int(input.shape[3])
-                if n_elem > 1:
-                    with torch.no_grad():
-                        xf = input.detach().float()
-                        b_mean = xf.mean(dim=(0, 2, 3))
-                        b_var = xf.var(dim=(0, 2, 3), unbiased=True)
-                        if self.momentum is None:
-                            if self.num_batches_tracked is not None:
-                                self.num_batches_tracked.add_(1)
-                                eaf = 1.0 / float(self.num_batches_tracked.item())
-                            else:
-                                eaf = 0.1
-                        else:
-                            if self.num_batches_tracked is not None:
-                                self.num_batches_tracked.add_(1)
-                            eaf = float(self.momentum)
-                        self.running_mean.mul_(1.0 - eaf).add_(
-                            b_mean.to(dtype=self.running_mean.dtype), alpha=eaf
-                        )
-                        self.running_var.mul_(1.0 - eaf).add_(
-                            b_var.to(dtype=self.running_var.dtype), alpha=eaf
-                        )
-                if low_prec:
-                    with _disable_autocast_ctx(torch, input.device.type):
-                        out = F.batch_norm(
-                            input.float(),
-                            None,
-                            None,
-                            self.weight.float() if self.weight is not None else None,
-                            self.bias.float() if self.bias is not None else None,
-                            True,
-                            0.0,
-                            self.eps,
-                        )
-                    return out.to(dtype=orig_dtype)
-                return F.batch_norm(
-                    input,
-                    None,
-                    None,
-                    self.weight,
-                    self.bias,
-                    True,
-                    0.0,
-                    self.eps,
-                )
+            with _disable_autocast_ctx(torch, input.device.type):
+                xf = input.float() if low_prec else input
+                if use_batch_stats:
+                    b_mean = xf.mean(dim=(0, 2, 3))
+                    diff = xf - b_mean.view(1, -1, 1, 1)
+                    b_var_biased = (diff * diff).mean(dim=(0, 2, 3))
+                    inv_std = torch.rsqrt(b_var_biased + self.eps)
+                    out = diff * inv_std.view(1, -1, 1, 1)
 
-            if low_prec:
-                rm = self.running_mean.float() if self.running_mean is not None else None
-                rv = self.running_var.float() if self.running_var is not None else None
-                w = self.weight.float() if self.weight is not None else None
-                b = self.bias.float() if self.bias is not None else None
-                bn_training = self.training or (rm is None and rv is None)
-                exp_avg = 0.0 if self.momentum is None else float(self.momentum)
-                with _disable_autocast_ctx(torch, input.device.type):
-                    out = F.batch_norm(
-                        input.float(),
-                        rm if (not self.training or self.track_running_stats) else None,
-                        rv if (not self.training or self.track_running_stats) else None,
-                        w,
-                        b,
-                        bn_training,
-                        exp_avg,
-                        self.eps,
+                    if (
+                        self.training
+                        and self.track_running_stats
+                        and self.running_mean is not None
+                        and self.running_var is not None
+                    ):
+                        n_elem = int(input.shape[0]) * int(input.shape[2]) * int(input.shape[3])
+                        if n_elem > 1:
+                            with torch.no_grad():
+                                b_var_unbiased = b_var_biased.detach() * (
+                                    float(n_elem) / float(n_elem - 1)
+                                )
+                                if self.momentum is None:
+                                    if self.num_batches_tracked is not None:
+                                        self.num_batches_tracked.add_(1)
+                                        eaf = 1.0 / float(self.num_batches_tracked.item())
+                                    else:
+                                        eaf = 0.1
+                                else:
+                                    eaf = float(self.momentum)
+                                rm_val = (
+                                    b_mean.detach().to(dtype=self.running_mean.dtype)
+                                    if b_mean.dtype != self.running_mean.dtype
+                                    else b_mean.detach()
+                                )
+                                rv_val = (
+                                    b_var_unbiased.to(dtype=self.running_var.dtype)
+                                    if b_var_unbiased.dtype != self.running_var.dtype
+                                    else b_var_unbiased
+                                )
+                                self.running_mean.mul_(1.0 - eaf).add_(rm_val, alpha=eaf)
+                                self.running_var.mul_(1.0 - eaf).add_(rv_val, alpha=eaf)
+                else:
+                    rm = (
+                        self.running_mean.float()
+                        if self.running_mean.dtype != torch.float32
+                        else self.running_mean
                     )
-                return out.to(dtype=orig_dtype)
+                    rv = (
+                        self.running_var.float()
+                        if self.running_var.dtype != torch.float32
+                        else self.running_var
+                    )
+                    out = (xf - rm.view(1, -1, 1, 1)) * torch.rsqrt(
+                        rv.view(1, -1, 1, 1) + self.eps
+                    )
 
-            return super().forward(input)
+                if self.weight is not None:
+                    w = (
+                        self.weight.float()
+                        if self.weight.dtype != torch.float32
+                        else self.weight
+                    )
+                    out = out * w.view(1, -1, 1, 1)
+                if self.bias is not None:
+                    b = (
+                        self.bias.float()
+                        if self.bias.dtype != torch.float32
+                        else self.bias
+                    )
+                    out = out + b.view(1, -1, 1, 1)
+
+            return out.to(dtype=orig_dtype) if low_prec else out
 
     return _TpuSafeBatchNorm2d(num_features)
 

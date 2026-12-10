@@ -42,6 +42,7 @@ description: >-
 
 若用户未提及训练参数，必须先向用户确认选用哪种方式：
 - **预设 `full.json`**（`vision_training/configs/full.json`）：正式全量训练（60 轮单牌 + 40 轮检测器 + 40 轮定位器 × 400 棋盘）。
+- **预设 `tpu_v5e1_100epochs.json`**（`vision_training/configs/tpu_v5e1_100epochs.json`）：TPU v5e-1 专用高吞吐 BF16 配置（`batch_size=128`、`detector/locator_batch_size=32`、`lr=0.0014`、`num_workers=8`、`precision="bf16"`，充分压榨 128-lane MXU 与多核数据供给）。
 - **预设 `smoke.json`**（`vision_training/configs/smoke.json`）：冒烟验证（5 轮单牌 + 3 轮检测器 + 3 轮定位器 × 64 棋盘，T4 约 1–2 分钟）。
 - *(注：`vision_training/configs/keepalive_detector_5epochs.json` 专用于 `colab_runtime_manager.py long-keepalive` 周期性保活，`export_onnx=false`，不用于正式模型训练与导出。)*
 - **用户单独指定 config 参数**：

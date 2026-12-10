@@ -617,6 +617,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
             "custom_tile_70epochs.json",
             "custom_both_100epochs.json",
             "keepalive_detector_5epochs.json",
+            "tpu_v5e1_100epochs.json",
         )
         for cfg_name in preset_names:
             cfg_path = VISION_DIR / "configs" / cfg_name
@@ -874,6 +875,10 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 self.assertEqual(summary["precision_info"]["effective"], "fp32")
                 self.assertFalse(summary["precision_info"]["use_amp"])
                 self.assertFalse(summary["precision_info"]["use_scaler"])
+                self.assertIn("tpu_optimization", summary)
+                self.assertEqual(summary["tpu_optimization"]["tpu_compile_mode"], "auto")
+                self.assertIn("resource_stats", summary)
+                self.assertIsNotNone(summary["resource_stats"]["host_vm_hwm_mib"])
                 self.assertEqual(summary["tile_classifier"] is not None, "tile" in expected_order)
                 self.assertEqual(summary["board_detector"] is not None, "detector" in expected_order)
                 self.assertEqual(summary["tile_locator"] is not None, "locator" in expected_order)
@@ -1282,42 +1287,54 @@ class TestTpuBackendResolution(unittest.TestCase):
         import contextlib
         from vision_training.cnn import models as cnn_models
 
-        bn_calls: List[Dict[str, Any]] = []
+        super_calls: List[Dict[str, Any]] = []
         autocast_disabled_calls: List[Tuple[str, bool]] = []
+        float_cast_count = 0
 
         class _FakeTensor:
-            def __init__(self, dtype: str, dev_type: str, shape=(2, 4, 3, 3), val: float = 1.0) -> None:
+            def __init__(self, arr: np.ndarray, dtype: str, dev_type: str) -> None:
+                self.arr = np.asarray(arr, dtype=np.float32)
                 self.dtype = dtype
                 self.device = types.SimpleNamespace(type=dev_type)
-                self.shape = shape
-                self.val = float(val)
+                self.shape = self.arr.shape
 
             def detach(self):
                 return self
 
             def float(self):
-                return _FakeTensor("torch.float32", self.device.type, self.shape, self.val)
+                nonlocal float_cast_count
+                float_cast_count += 1
+                return _FakeTensor(self.arr.copy(), "torch.float32", self.device.type)
 
             def to(self, dtype=None):
-                return _FakeTensor(dtype or self.dtype, self.device.type, self.shape, self.val)
+                return _FakeTensor(self.arr.copy(), dtype or self.dtype, self.device.type)
+
+            def view(self, *shape):
+                return _FakeTensor(self.arr.reshape(*shape), self.dtype, self.device.type)
 
             def mean(self, dim=None):
-                return _FakeTensor(self.dtype, self.device.type, (self.shape[1],), 2.5)
+                return _FakeTensor(self.arr.mean(axis=dim), self.dtype, self.device.type)
 
-            def var(self, dim=None, unbiased=True):
-                return _FakeTensor(self.dtype, self.device.type, (self.shape[1],), 3.0)
+            def __sub__(self, other):
+                rhs = other.arr if isinstance(other, _FakeTensor) else other
+                return _FakeTensor(self.arr - rhs, self.dtype, self.device.type)
+
+            def __add__(self, other):
+                rhs = other.arr if isinstance(other, _FakeTensor) else other
+                return _FakeTensor(self.arr + rhs, self.dtype, self.device.type)
+
+            def __mul__(self, other):
+                rhs = other.arr if isinstance(other, _FakeTensor) else other
+                return _FakeTensor(self.arr * rhs, self.dtype, self.device.type)
 
             def mul_(self, factor: float):
-                self.val *= float(factor)
+                self.arr = self.arr * float(factor)
                 return self
 
             def add_(self, other, alpha: float = 1.0):
-                other_val = other.val if isinstance(other, _FakeTensor) else float(other)
-                self.val += other_val * float(alpha)
+                rhs = other.arr if isinstance(other, _FakeTensor) else float(other)
+                self.arr = self.arr + rhs * float(alpha)
                 return self
-
-            def item(self) -> float:
-                return self.val
 
         class _FakeBaseBN2d:
             def __init__(self, num_features: int) -> None:
@@ -1326,32 +1343,18 @@ class TestTpuBackendResolution(unittest.TestCase):
                 self.track_running_stats = True
                 self.momentum = 0.1
                 self.eps = 1e-5
-                self.running_mean = _FakeTensor("torch.float32", "tpu", (num_features,), 0.0)
-                self.running_var = _FakeTensor("torch.float32", "tpu", (num_features,), 1.0)
-                self.weight = _FakeTensor("torch.float32", "tpu", (num_features,), 1.0)
-                self.bias = _FakeTensor("torch.float32", "tpu", (num_features,), 0.0)
-                self.num_batches_tracked = _FakeTensor("torch.int64", "tpu", (), 0.0)
+                self.running_mean = _FakeTensor(np.zeros(num_features, dtype=np.float32), "torch.float32", "tpu")
+                self.running_var = _FakeTensor(np.ones(num_features, dtype=np.float32), "torch.float32", "tpu")
+                self.weight = _FakeTensor(np.full(num_features, 1.5, dtype=np.float32), "torch.float32", "tpu")
+                self.bias = _FakeTensor(np.full(num_features, -0.25, dtype=np.float32), "torch.float32", "tpu")
+                self.num_batches_tracked = _FakeTensor(np.array(0.0, dtype=np.float32), "torch.int64", "tpu")
 
             def _check_input_dim(self, _x) -> None:
                 pass
 
             def forward(self, x):
-                bn_calls.append({"path": "super", "input_dtype": x.dtype, "dev": x.device.type})
+                super_calls.append({"input_dtype": x.dtype, "dev": x.device.type})
                 return x
-
-        def _fake_f_batch_norm(inp, rm, rv, w, b, training, momentum, eps):
-            bn_calls.append(
-                {
-                    "path": "F.batch_norm",
-                    "input_dtype": inp.dtype,
-                    "rm_dtype": rm.dtype if rm is not None else None,
-                    "rv_dtype": rv.dtype if rv is not None else None,
-                    "w_dtype": w.dtype if w is not None else None,
-                    "b_dtype": b.dtype if b is not None else None,
-                    "training": training,
-                }
-            )
-            return _FakeTensor(inp.dtype, inp.device.type, inp.shape, 0.5)
 
         @contextlib.contextmanager
         def _fake_autocast(device_type: str, enabled: bool = True):
@@ -1360,9 +1363,6 @@ class TestTpuBackendResolution(unittest.TestCase):
 
         fake_nn = types.ModuleType("torch.nn")
         fake_nn.BatchNorm2d = _FakeBaseBN2d
-        fake_F = types.ModuleType("torch.nn.functional")
-        fake_F.batch_norm = _fake_f_batch_norm
-        fake_nn.functional = fake_F
 
         fake_torch = types.ModuleType("torch")
         fake_torch.bfloat16 = "torch.bfloat16"
@@ -1370,44 +1370,142 @@ class TestTpuBackendResolution(unittest.TestCase):
         fake_torch.float32 = "torch.float32"
         fake_torch.Tensor = _FakeTensor
         fake_torch.no_grad = contextlib.nullcontext
+        fake_torch.rsqrt = lambda t: _FakeTensor(1.0 / np.sqrt(t.arr), t.dtype, t.device.type)
         fake_torch.nn = fake_nn
         fake_torch.amp = types.SimpleNamespace(
             autocast=_fake_autocast,
             autocast_mode=types.SimpleNamespace(is_autocast_available=lambda dev: dev == "tpu"),
         )
 
-        with mock.patch.dict(
-            sys.modules,
-            {"torch": fake_torch, "torch.nn": fake_nn, "torch.nn.functional": fake_F},
-        ):
-            bn = cnn_models._make_batchnorm2d(4)
-            # 1) Training mode on TPU with bf16 input
-            out_tr = bn.forward(_FakeTensor("torch.bfloat16", "tpu"))
-            self.assertEqual(out_tr.dtype, "torch.bfloat16")
-            self.assertEqual(bn_calls[-1]["path"], "F.batch_norm")
-            self.assertEqual(bn_calls[-1]["input_dtype"], "torch.float32")
-            self.assertIsNone(bn_calls[-1]["rm_dtype"])
-            self.assertEqual(bn_calls[-1]["w_dtype"], "torch.float32")
-            self.assertTrue(bn_calls[-1]["training"])
-            self.assertAlmostEqual(bn.running_mean.val, 0.25, places=6)
-            self.assertAlmostEqual(bn.running_var.val, 1.2, places=6)
-            self.assertEqual(autocast_disabled_calls[-1], ("tpu", False))
+        rng = np.random.default_rng(7)
+        x_np = rng.normal(loc=2.0, scale=1.5, size=(2, 4, 3, 3)).astype(np.float32)
 
-            # 2) Eval mode on TPU with bf16 input
-            bn.training = False
-            out_ev = bn.forward(_FakeTensor("torch.bfloat16", "tpu"))
-            self.assertEqual(out_ev.dtype, "torch.bfloat16")
-            self.assertEqual(bn_calls[-1]["path"], "F.batch_norm")
-            self.assertEqual(bn_calls[-1]["input_dtype"], "torch.float32")
-            self.assertEqual(bn_calls[-1]["rm_dtype"], "torch.float32")
-            self.assertEqual(bn_calls[-1]["rv_dtype"], "torch.float32")
-            self.assertFalse(bn_calls[-1]["training"])
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "torch.nn": fake_nn}):
+            bn = cnn_models._make_batchnorm2d(4)
+            # 1) Single-pass training mode on TPU with bf16 input: casts input ONCE to fp32, updates EMA, restores bf16
+            float_cast_count = 0
+            out_tr = bn.forward(_FakeTensor(x_np, "torch.bfloat16", "tpu"))
+            self.assertEqual(out_tr.dtype, "torch.bfloat16")
+            self.assertEqual(float_cast_count, 1)  # Single FP32 cast (no duplicate input.float / weight.float)
             self.assertEqual(autocast_disabled_calls[-1], ("tpu", False))
+            # Check exact mathematical match against reference BatchNorm2d
+            exp_mean = x_np.mean(axis=(0, 2, 3))
+            exp_var_biased = x_np.var(axis=(0, 2, 3), ddof=0)
+            exp_var_unbiased = x_np.var(axis=(0, 2, 3), ddof=1)
+            exp_out = (x_np - exp_mean[None, :, None, None]) / np.sqrt(exp_var_biased[None, :, None, None] + 1e-5) * 1.5 - 0.25
+            self.assertLess(float(np.max(np.abs(out_tr.arr - exp_out))), 1e-5)
+            self.assertLess(float(np.max(np.abs(bn.running_mean.arr - 0.1 * exp_mean))), 1e-5)
+            self.assertLess(float(np.max(np.abs(bn.running_var.arr - (0.9 * 1.0 + 0.1 * exp_var_unbiased)))), 1e-5)
+
+            # 2) Single-pass eval mode on TPU with bf16 input
+            bn.training = False
+            float_cast_count = 0
+            out_ev = bn.forward(_FakeTensor(x_np, "torch.bfloat16", "tpu"))
+            self.assertEqual(out_ev.dtype, "torch.bfloat16")
+            self.assertEqual(float_cast_count, 1)
+            exp_ev = (x_np - bn.running_mean.arr[None, :, None, None]) / np.sqrt(bn.running_var.arr[None, :, None, None] + 1e-5) * 1.5 - 0.25
+            self.assertLess(float(np.max(np.abs(out_ev.arr - exp_ev))), 1e-5)
 
             # 3) Non-TPU device delegates directly to super().forward
-            out_cpu = bn.forward(_FakeTensor("torch.float32", "cpu"))
+            out_cpu = bn.forward(_FakeTensor(x_np, "torch.float32", "cpu"))
             self.assertEqual(out_cpu.dtype, "torch.float32")
-            self.assertEqual(bn_calls[-1]["path"], "super")
+            self.assertEqual(len(super_calls), 1)
+
+    def test_tpu_utilization_helpers_prefetch_static_pad_compile_and_shared_epoch(self) -> None:
+        from vision_training import train_cnn
+        from vision_training.cnn.dataset import SharedEpochCounter
+
+        # 1) SharedEpochCounter propagates updates across attached instances (persistent_workers safe)
+        c_owner = SharedEpochCounter(initial=1)
+        try:
+            self.assertEqual(c_owner.get(), 1)
+            if c_owner.shm_name is not None:
+                c_worker = SharedEpochCounter(initial=1, shm_name=c_owner.shm_name)
+                try:
+                    self.assertEqual(c_worker.get(), 1)
+                    c_owner.set(42)
+                    self.assertEqual(c_worker.get(), 42)
+                finally:
+                    c_worker.close()
+        finally:
+            c_owner.close()
+
+        # 2) _dataloader_kwargs_for_device enables persistent_workers, prefetch_factor, worker_init_fn, and TPU spawn
+        tpu_dev = types.SimpleNamespace(type="tpu")
+        cuda_dev = types.SimpleNamespace(type="cuda")
+        self.assertEqual(train_cnn._dataloader_kwargs_for_device(tpu_dev, 0), {})
+        tpu_kw = train_cnn._dataloader_kwargs_for_device(tpu_dev, 4)
+        self.assertEqual(tpu_kw["multiprocessing_context"], "spawn")
+        self.assertTrue(tpu_kw["persistent_workers"])
+        self.assertEqual(tpu_kw["prefetch_factor"], 4)
+        self.assertIs(tpu_kw["worker_init_fn"], train_cnn._dataloader_worker_init)
+        cuda_kw = train_cnn._dataloader_kwargs_for_device(cuda_dev, 2)
+        self.assertNotIn("multiprocessing_context", cuda_kw)
+        self.assertTrue(cuda_kw["persistent_workers"])
+
+        # 3) _unwrap_compiled_model strips _orig_mod wrappers cleanly
+        raw = types.SimpleNamespace(state_dict=lambda: {"conv.weight": 1})
+        wrapped = types.SimpleNamespace(_orig_mod=raw)
+        self.assertIs(train_cnn._unwrap_compiled_model(wrapped), raw)
+        self.assertEqual(train_cnn._cpu_state_dict(wrapped), {"conv.weight": 1})
+
+        # 4) _DevicePrefetchLoader preserves batch order and propagates producer errors on TPU
+        class _DummyTensor:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.moved_to = None
+
+            def to(self, dev, non_blocking: bool = False):
+                self.moved_to = dev
+                return self
+
+        batches = [(_DummyTensor(i), {"k": _DummyTensor(i + 100)}) for i in range(6)]
+        prefetched = list(train_cnn._DevicePrefetchLoader(batches, tpu_dev, max_prefetch=2))
+        self.assertEqual([b[0].idx for b in prefetched], [0, 1, 2, 3, 4, 5])
+        self.assertTrue(all(b[0].moved_to is tpu_dev and b[1]["k"].moved_to is tpu_dev for b in prefetched))
+
+        def _failing_loader():
+            yield _DummyTensor(0)
+            raise ValueError("simulated worker boom")
+
+        with self.assertRaises(ValueError) as pf_err:
+            list(train_cnn._DevicePrefetchLoader(_failing_loader(), tpu_dev, max_prefetch=2))
+        self.assertIn("simulated worker boom", str(pf_err.exception))
+
+        # 5) _slice_preds handles arrays/tensors, tuples, and lists
+        sliced_arr = train_cnn._slice_preds(np.arange(6), 2)
+        self.assertEqual(sliced_arr.tolist(), [0, 1])
+        sliced_list = train_cnn._slice_preds([np.arange(4), np.arange(4) + 5], 2)
+        self.assertEqual([x.tolist() for x in sliced_list], [[0, 1], [5, 6]])
+        sliced_tup = train_cnn._slice_preds((np.arange(8), np.arange(8) + 10), 3)
+        self.assertEqual(len(sliced_tup), 2)
+        self.assertEqual(sliced_tup[0].tolist(), [0, 1, 2])
+        self.assertEqual(sliced_tup[1].tolist(), [10, 11, 12])
+
+        # 6) _maybe_compile_model_for_tpu: off returns raw; on fails fast when unavailable; auto logs & records reason
+        dummy_model = object()
+        m_off, info_off = train_cnn._maybe_compile_model_for_tpu(
+            dummy_model, tpu_dev, use_amp=True, amp_dtype="bf16", compile_mode="off", device_backend="torch_tpu"
+        )
+        self.assertIs(m_off, dummy_model)
+        self.assertFalse(info_off["enabled"])
+
+        fake_torch_no_compile = types.ModuleType("torch")
+        fake_torch_no_compile.compile = None
+        fake_nn = types.ModuleType("torch.nn")
+        with mock.patch.dict(sys.modules, {"torch": fake_torch_no_compile, "torch.nn": fake_nn}):
+            with self.assertRaises(RuntimeError) as comp_err:
+                train_cnn._maybe_compile_model_for_tpu(
+                    dummy_model, tpu_dev, use_amp=True, amp_dtype="bf16", compile_mode="on", device_backend="torch_tpu"
+                )
+            self.assertIn("Refusing silent fallback", str(comp_err.exception))
+
+            m_auto, info_auto = train_cnn._maybe_compile_model_for_tpu(
+                dummy_model, tpu_dev, use_amp=True, amp_dtype="bf16", compile_mode="auto", device_backend="torch_tpu"
+            )
+            self.assertIs(m_auto, dummy_model)
+            self.assertFalse(info_auto["enabled"])
+            self.assertIn("unavailable", info_auto["reason"])
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")

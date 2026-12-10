@@ -177,6 +177,7 @@ vision_training/
 | `configs/full.json` | 60 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 标准全量训练基线 |
 | `configs/custom_tile_70epochs.json` | 70 | 40 | 40 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 70 轮分类增强版本 |
 | `configs/custom_both_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `true` | 三阶段 100 轮训练配置 |
+| `configs/tpu_v5e1_100epochs.json` | 100 | 100 | 100 | 400 | 60 | 128 | 32 / 32 | 0.0014 | 8 | `true` | TPU v5e-1 高吞吐 BF16 专用配置（对齐 128-lane MXU 与 16 GB HBM） |
 | `configs/keepalive_detector_5epochs.json` | 1 | 5 | 1 | 400 | 60 | 64 | 8 / 8 | 0.001 | 2 | `false` | `colab_runtime_manager.py long-keepalive` 周期性保活（仅训 `detector` 5 轮，不导出也不回传产物） |
 
 ---
@@ -196,7 +197,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 python vision_training/train_cnn.py --config vision_training/configs/custom_both_100epochs.json --stage locator --epochs-locator 60 --lr 0.0008
 ```
 
-完整 CLI 参数列表（共 20 个选项）：
+完整 CLI 参数列表（共 21 个选项）：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -219,6 +220,7 @@ python vision_training/train_cnn.py --config vision_training/configs/custom_both
 | `--precision <p>` | 取自 JSON | 覆盖 `precision`（`auto` / `bf16` / `fp16` / `fp32`；不支持的设备/精度组合直接报错退出，不静默降级） |
 | `--num-workers <int>` | 取自 JSON | 覆盖 `num_workers` |
 | `--export-onnx` / `--no-onnx` | 取自 JSON | 覆盖 `export_onnx`（强制开启或关闭 ONNX 导出与数值校验） |
+| `--tpu-compile <mode>` | `auto` | TPU 图编译模式：`auto`（探测并启用融合编译后端，不可用时显式告警并记录）、`on`（强制要求通过融合编译探针，失败直接报错退出）、`off`（显式关闭） |
 
 ---
 

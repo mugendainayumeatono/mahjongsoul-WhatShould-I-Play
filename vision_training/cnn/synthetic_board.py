@@ -17,6 +17,7 @@ from .constants import (
     TILE_CLASSES,
 )
 from .dataset import (
+    SharedEpochCounter,
     TileSample,
     normalize_rgb_chw,
     read_image_bgr,
@@ -720,6 +721,9 @@ class SyntheticBoardDataset:
         img_size: int = DETECTOR_INPUT_SIZE,
         stride: int = DETECTOR_STRIDE,
         seed: int = 42,
+        preload_images: bool = False,
+        _epoch_shm_name: Optional[str] = None,
+        _initial_epoch: int = 0,
     ) -> None:
         import torch  # noqa: F401 - fail-fast check without storing unpicklable module ref
 
@@ -729,21 +733,39 @@ class SyntheticBoardDataset:
         self.img_size = int(img_size)
         self.stride = int(stride)
         self.seed = int(seed)
-        self._epoch = 0
+        self.preload_images = bool(preload_images)
+        self._epoch_counter = SharedEpochCounter(
+            initial=_initial_epoch,
+            shm_name=_epoch_shm_name,
+        )
 
-        # Preload crop PNGs once into memory so Colab board synthesis avoids disk I/O bottlenecks.
+        # Process-local crop cache (populated lazily on first access in persistent workers
+        # to avoid redundant main-process disk I/O and spawn startup stalls).
         self._image_cache: Dict[Path, np.ndarray] = {}
-        for pool in self.tile_samples_by_class.values():
-            for sample in pool:
+        if self.preload_images:
+            for pool in self.tile_samples_by_class.values():
+                for sample in pool:
+                    if sample.path not in self._image_cache:
+                        self._image_cache[sample.path] = read_image_bgr(sample.path)
+            for sample in self.bad_samples:
                 if sample.path not in self._image_cache:
                     self._image_cache[sample.path] = read_image_bgr(sample.path)
-        for sample in self.bad_samples:
-            if sample.path not in self._image_cache:
-                self._image_cache[sample.path] = read_image_bgr(sample.path)
+
+    @property
+    def _epoch(self) -> int:
+        return self._epoch_counter.get()
+
+    @_epoch.setter
+    def _epoch(self, value: int) -> None:
+        self._epoch_counter.set(int(value))
 
     def set_epoch(self, epoch: int) -> None:
-        """Update epoch seed offset so each training epoch sees fresh synthetic boards."""
-        self._epoch = int(epoch)
+        """Update epoch seed offset across main and persistent DataLoader worker processes."""
+        self._epoch_counter.set(int(epoch))
+
+    def close(self) -> None:
+        """Release shared-memory epoch resources held by this dataset."""
+        self._epoch_counter.close()
 
     def __len__(self) -> int:
         return self.num_samples
@@ -781,16 +803,19 @@ def _rebuild_synthetic_board_torch_dataset(
     stride: int,
     seed: int,
     epoch: int,
+    preload_images: bool = False,
+    epoch_shm_name: Optional[str] = None,
 ):
-    ds = build_synthetic_board_torch_dataset(
+    return build_synthetic_board_torch_dataset(
         samples=samples,
         num_samples=num_samples,
         img_size=img_size,
         stride=stride,
         seed=seed,
+        preload_images=preload_images,
+        _epoch_shm_name=epoch_shm_name,
+        _initial_epoch=epoch,
     )
-    ds.set_epoch(epoch)
-    return ds
 
 
 def build_synthetic_board_torch_dataset(
@@ -799,6 +824,9 @@ def build_synthetic_board_torch_dataset(
     img_size: int = DETECTOR_INPUT_SIZE,
     stride: int = DETECTOR_STRIDE,
     seed: int = 42,
+    preload_images: bool = False,
+    _epoch_shm_name: Optional[str] = None,
+    _initial_epoch: int = 0,
 ):
     """Create a `torch.utils.data.Dataset` wrapping `SyntheticBoardDataset`."""
     from torch.utils.data import Dataset
@@ -814,6 +842,8 @@ def build_synthetic_board_torch_dataset(
                     self.stride,
                     self.seed,
                     self._epoch,
+                    self.preload_images,
+                    self._epoch_counter.shm_name,
                 ),
             )
 
@@ -823,4 +853,7 @@ def build_synthetic_board_torch_dataset(
         img_size=img_size,
         stride=stride,
         seed=seed,
+        preload_images=preload_images,
+        _epoch_shm_name=_epoch_shm_name,
+        _initial_epoch=_initial_epoch,
     )
