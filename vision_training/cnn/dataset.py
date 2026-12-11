@@ -20,6 +20,7 @@ from .constants import (
     DEFAULT_PAD_COLOR,
     NORM_MEAN,
     NORM_STD,
+    TILE_DATASET_SUBDIR,
     TILE_INPUT_SIZE,
 )
 
@@ -80,15 +81,28 @@ def is_rot90l_filename(filename: str) -> bool:
     return bool(_ROT90L_SUFFIX_RE.search(stem))
 
 
-def scan_tile_dataset(data_dir: Path) -> List[TileSample]:
-    """Scan `<data_dir>/<label>/*.png` across all 38 classifier classes."""
+def resolve_tile_dataset_dir(data_dir: Path) -> Path:
+    """Resolve the directory holding the 38 `<label>/` tile class folders.
+
+    Supports both `<data_dir>/tile/<label>/` (canonical layout alongside `table/`)
+    and `<data_dir>/<label>/` (direct tile root or legacy flat layout).
+    """
     root = Path(data_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {root}")
+    tile_dir = root / TILE_DATASET_SUBDIR
+    if tile_dir.is_dir():
+        return tile_dir
+    return root
+
+
+def scan_tile_dataset(data_dir: Path) -> List[TileSample]:
+    """Scan `<tile_root>/<label>/*.png` across all 38 classifier classes."""
+    tile_root = resolve_tile_dataset_dir(data_dir)
 
     samples: List[TileSample] = []
     for label in CLASSIFIER_CLASSES:
-        class_dir = root / label
+        class_dir = tile_root / label
         if not class_dir.is_dir():
             continue
         class_idx = CLASS_TO_IDX[label]

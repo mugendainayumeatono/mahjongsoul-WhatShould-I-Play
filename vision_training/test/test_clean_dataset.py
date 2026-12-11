@@ -80,7 +80,7 @@ def _make_checkerboard(height: int = 72, width: int = 48, block: int = 3) -> np.
 
 class TestDatasetDeduplicator(unittest.TestCase):
     def test_similarity_scale_and_properties(self) -> None:
-        self.assertEqual(dd.DEFAULT_DATASET_DIR, VISION_DIR / "data_set")
+        self.assertEqual(dd.DEFAULT_DATASET_DIR, VISION_DIR / "data_set" / "tile")
         self.assertEqual(dd.DEFAULT_SIMILARITY_THRESHOLD, 960.0)
         self.assertEqual(dd.SIMILARITY_MIN, 0.0)
         self.assertEqual(dd.SIMILARITY_MAX, 1000.0)
@@ -742,6 +742,30 @@ class TestDatasetDeduplicator(unittest.TestCase):
                     capture_output=True, text=True, encoding="utf-8", check=False,
                 )
                 self.assertEqual(proc_bad.returncode, 1, f"Expected exit 1 for {bad_target}")
+
+    def test_recursive_dedup_and_rotate_skip_table_subdir(self) -> None:
+        tile_1 = _make_textured_tile(60, 40, seed=71)
+        table_img = _make_textured_tile(120, 160, seed=72, accent_bgr=(60, 180, 90))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ds_root = Path(tmpdir) / "data_set"
+            t1 = _write_png(ds_root / "tile" / "1m" / "a.png", tile_1)
+            t2 = ds_root / "tile" / "1m" / "b_dup.png"
+            t2.write_bytes(t1.read_bytes())
+            tbl1 = _write_png(ds_root / "table" / "frame_01_raw.png", table_img)
+            tbl2 = ds_root / "table" / "frame_02_raw.png"
+            tbl2.write_bytes(tbl1.read_bytes())
+
+            dedup_summary = dd.plan_dataset_deduplication(ds_root, threshold=960.0, recursive=True, max_workers=1)
+            scanned_dedup_folders = {p.folder.resolve() for p in dedup_summary.folder_plans}
+            self.assertIn((ds_root / "tile" / "1m").resolve(), scanned_dedup_folders)
+            self.assertNotIn((ds_root / "table").resolve(), scanned_dedup_folders)
+            self.assertEqual(dedup_summary.all_files_to_delete, [t2])
+
+            rot_plan = dd.plan_rotate_images_left_90(ds_root, recursive=True)
+            scanned_rot_folders = {folder.resolve() for folder, _ in rot_plan.folder_image_counts}
+            self.assertIn((ds_root / "tile" / "1m").resolve(), scanned_rot_folders)
+            self.assertNotIn((ds_root / "table").resolve(), scanned_rot_folders)
+            self.assertEqual(set(rot_plan.image_files), {t1, t2})
 
 
 if __name__ == "__main__":

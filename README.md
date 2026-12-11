@@ -82,13 +82,13 @@ pip install -r requirements.txt
 .venv\Scripts\python.exe mahjongsoul_advisor.py --window "雀魂麻将" --cn
 ```
 
-### 5. 导出牌面训练切片至 `vision_training/data_set/`
+### 5. 导出牌面训练切片至 `vision_training/data_set/tile/`
 
 ```powershell
 .venv\Scripts\python.exe mahjongsoul_advisor.py --image "test_data/测试图_12.png" --save-tiles
 ```
 
-可将手牌、四家牌河与四家副露的可见正立 BGR 切片按 37 种 MPSZ 标签分类保存至 `vision_training/data_set/`（亦可配合 `--watch` 与 `--tile-dataset-dir` 使用，详见 [vision_training/README.md](vision_training/README.md)）。
+可将手牌、四家牌河与四家副露的可见正立 BGR 切片按 37 种 MPSZ 标签分类保存至 `vision_training/data_set/tile/`（亦可配合 `--watch` 与 `--tile-dataset-dir` 使用，详见 [vision_training/README.md](vision_training/README.md)）。
 
 ---
 
@@ -111,7 +111,7 @@ pip install -r requirements.txt
 | `--save` | 关闭 | 同时保存原始截图（`*_raw.png`）、检测框标注图（`*_debug.png`）与检测框坐标数据（`*_boxes.txt`），自动附加时间戳与序号防重名覆盖 |
 | `--debug-dir <目录>` | `debug_output` | 调试图像保存目录 |
 | `--save-tiles` | 关闭 | 将手牌、四家牌河与四家副露可见牌面按 MPSZ 分类导出为正立 BGR PNG 切片 |
-| `--tile-dataset-dir <目录>` | `vision_training/data_set` | 配合 `--save-tiles` 使用，牌面训练切片输出根目录 |
+| `--tile-dataset-dir <目录>` | `vision_training/data_set/tile` | 配合 `--save-tiles` 使用，牌面训练切片输出根目录 |
 | `--no-glare-debounce` | 关闭 | 关闭截屏高光遮挡检测与自动重截防抖（默认开启） |
 | `--glare-retries <次数>` | `5` | 检测到高光遮挡时的最大重截次数 |
 | `--glare-delay <秒>` | `0.12` | 高光防抖相邻两次重截的等待间隔 |
@@ -171,7 +171,7 @@ mahjongsoul-WhatShould-I-Play/
 │   ├── clean_dataset.py          # 数据集清洗工具（视觉相似度去重与逆时针 90° 横置增强）
 │   ├── keepalive_data_set/       # Git 跟踪的独立轻量保活数据集（38 类 76 张 PNG，专供 long-keepalive 使用）
 │   ├── test/                     # vision_training 单元与流水线测试目录
-│   └── data_set/                 # 按 37 种 MPSZ + bad 标签分目录存放的本地训练切片根目录（图片默认 gitignored）
+│   └── data_set/                 # 本地训练数据集根目录（tile/ 存放 37 种 MPSZ + bad 切片，table/ 存放整桌原图，图片默认 gitignored）
 ├── pyproject.toml                # 项目元数据与依赖定义
 ├── requirements.txt              # pip 依赖清单
 ├── uv.lock                       # uv 依赖锁文件

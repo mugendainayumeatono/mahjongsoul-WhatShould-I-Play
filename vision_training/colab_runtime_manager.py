@@ -179,49 +179,66 @@ def _generate_job_id(accelerator: str) -> str:
     return f"acquire_{sanitized}_{stamp}_{suffix}"
 
 
+_JSON_IO_LOCK = threading.RLock()
+
+
 def _write_json_atomic(path: Path, payload: Any, *, mode: Optional[int] = None) -> Path:
     """Atomically write JSON payload to disk, creating parent directories and applying POSIX mode if requested."""
     resolved = Path(path).expanduser()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = resolved.parent / f".{resolved.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    try:
-        if mode is not None and os.name != "nt":
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(content)
-            except BaseException:
-                raise
-            try:
-                os.chmod(tmp_path, mode)
-            except OSError:
-                pass
-        else:
-            tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, resolved)
-        if mode is not None and os.name != "nt":
-            try:
-                os.chmod(resolved, mode)
-            except OSError:
-                pass
-    except BaseException:
+    with _JSON_IO_LOCK:
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            if mode is not None and os.name != "nt":
+                fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                except BaseException:
+                    raise
+                try:
+                    os.chmod(tmp_path, mode)
+                except OSError:
+                    pass
+            else:
+                tmp_path.write_text(content, encoding="utf-8")
+            for _attempt in range(50):
+                try:
+                    os.replace(tmp_path, resolved)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or _attempt == 49:
+                        raise
+                    time.sleep(0.01 * min(5, _attempt + 1))
+            if mode is not None and os.name != "nt":
+                try:
+                    os.chmod(resolved, mode)
+                except OSError:
+                    pass
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return resolved
 
 
 def _read_json_dict(path: Path) -> Optional[Dict[str, Any]]:
     """Safely read and parse a JSON object file, returning None if unavailable or invalid."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    for _attempt in range(30):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except PermissionError:
+            if os.name != "nt" or _attempt == 29:
+                return None
+            time.sleep(0.01)
+        except (OSError, json.JSONDecodeError):
+            return None
+    return None
 
 
 def _read_job_record(job_file: Path) -> Optional[Dict[str, Any]]:
@@ -459,15 +476,14 @@ def _ensure_singleton_daemon(state_dir: Path) -> Dict[str, Any]:
         if existing is not None:
             return existing
 
-        # Clean up stale daemon.json if dead or unreachable.
+        # Clean up stale daemon.json before spawning so we never mistake a previous instance for the new daemon.
         stale = _read_json_dict(_daemon_state_path(state_dir))
+        prev_ipc_token = stale.get("ipc_token") if isinstance(stale, dict) else None
         if stale is not None:
-            stale_pid = stale.get("pid")
-            if not _is_pid_alive(stale_pid):
-                try:
-                    _daemon_state_path(state_dir).unlink(missing_ok=True)
-                except OSError:
-                    pass
+            try:
+                _daemon_state_path(state_dir).unlink(missing_ok=True)
+            except OSError:
+                pass
 
         daemon_log = _daemon_log_path(state_dir)
         daemon_log.parent.mkdir(parents=True, exist_ok=True)
@@ -511,21 +527,71 @@ def _ensure_singleton_daemon(state_dir: Path) -> Dict[str, Any]:
         deadline = time.monotonic() + _DAEMON_STARTUP_TIMEOUT
         while time.monotonic() < deadline:
             info = _read_json_dict(_daemon_state_path(state_dir))
-            if isinstance(info, dict) and info.get("pid") == proc.pid:
+            daemon_pid = info.get("pid") if isinstance(info, dict) else None
+            if (
+                isinstance(info, dict)
+                and not isinstance(daemon_pid, bool)
+                and isinstance(daemon_pid, int)
+                and daemon_pid > 0
+                and (prev_ipc_token is None or info.get("ipc_token") != prev_ipc_token)
+            ):
                 try:
                     code, payload = _daemon_ipc_request(info, "GET", "/health", timeout=1.5)
-                    if code == 200 and payload.get("pid") == proc.pid:
+                    if (
+                        code == 200
+                        and payload.get("pid") == daemon_pid
+                        and not payload.get("shutting_down")
+                    ):
                         return info
                 except _DaemonIpcError:
                     pass
             if proc.poll() is not None:
+                # On Windows uv virtualenvs, the shim launcher may exit or keep a different child PID;
+                # give a brief chance for daemon.json to appear if non-zero exit didn't happen.
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"Singleton daemon exited prematurely with exit code {proc.returncode} "
+                        f"(see log: {daemon_log})."
+                    )
+                info_after = _read_json_dict(_daemon_state_path(state_dir))
+                after_pid = info_after.get("pid") if isinstance(info_after, dict) else None
+                if (
+                    isinstance(info_after, dict)
+                    and not isinstance(after_pid, bool)
+                    and isinstance(after_pid, int)
+                    and after_pid > 0
+                    and (prev_ipc_token is None or info_after.get("ipc_token") != prev_ipc_token)
+                ):
+                    try:
+                        code, payload = _daemon_ipc_request(info_after, "GET", "/health", timeout=1.5)
+                        if (
+                            code == 200
+                            and payload.get("pid") == after_pid
+                            and not payload.get("shutting_down")
+                        ):
+                            return info_after
+                    except _DaemonIpcError:
+                        pass
                 raise RuntimeError(
                     f"Singleton daemon exited prematurely with exit code {proc.returncode} "
                     f"(see log: {daemon_log})."
                 )
             time.sleep(0.03)
 
-        # Timed out waiting for daemon startup: terminate spawned process cleanly.
+        # Timed out waiting for daemon startup: terminate spawned process (and any child daemon PID) cleanly.
+        timeout_info = _read_json_dict(_daemon_state_path(state_dir))
+        timeout_pid = timeout_info.get("pid") if isinstance(timeout_info, dict) else None
+        if (
+            not isinstance(timeout_pid, bool)
+            and isinstance(timeout_pid, int)
+            and timeout_pid > 0
+            and timeout_pid != proc.pid
+            and _is_pid_alive(timeout_pid)
+        ):
+            try:
+                os.kill(timeout_pid, signal.SIGTERM)
+            except OSError:
+                pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -1460,7 +1526,9 @@ def build_keepalive_training_package(
                 norm_rel = rel_arc.replace("\\", "/").lstrip("/")
                 zf.write(img_path, arcname=f"vision_training/keepalive_data_set/{norm_rel}")
                 parts = PurePosixPath(norm_rel).parts
-                if len(parts) >= 2:
+                if len(parts) >= 3 and parts[0] == "tile":
+                    dataset_classes.add(parts[1])
+                elif len(parts) >= 2 and parts[0] != "table":
                     dataset_classes.add(parts[0])
                 total_files += 1
     finally:

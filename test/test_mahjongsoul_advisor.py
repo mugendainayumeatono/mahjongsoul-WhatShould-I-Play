@@ -42,7 +42,11 @@ if str(TEST_DIR) not in sys.path:
 import mahjongsoul_advisor as rm  # noqa: E402
 
 
-TEST_DATA_DIR = REPO_DIR / "test_data"
+TEST_DATA_DIR = (
+    REPO_DIR / "golden_master"
+    if (REPO_DIR / "golden_master").is_dir()
+    else REPO_DIR / "test_data"
+)
 DEBUG_OUTPUT_DIR = REPO_DIR / "debug_output"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
@@ -3977,8 +3981,8 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_tile_dataset_default_paths_and_opt_out(self) -> None:
         self.assertEqual(rm.DEFAULT_VISION_TRAINING_DIR, REPO_DIR / "vision_training")
-        self.assertEqual(rm.DEFAULT_TILE_DATASET_DIR, REPO_DIR / "vision_training" / "data_set")
-        self.assertTrue(rm.DEFAULT_TILE_DATASET_DIR.is_dir())
+        self.assertEqual(rm.DEFAULT_TILE_DATASET_DIR, REPO_DIR / "vision_training" / "data_set" / "tile")
+        self.assertTrue(rm.DEFAULT_TILE_DATASET_DIR.parent.is_dir())
 
         for cls in (rm.DetectedTile, rm.DiscardTile, rm.MeldTile):
             flds = dataclasses.fields(cls)
@@ -4107,6 +4111,16 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(len(z3_files), 4)
             self.assertTrue(any("_kakan" in p.name for p in z3_files))
             self.assertTrue(any("_called" in p.name for p in z3_files))
+
+        # 4) Passing a data_set parent dir containing tile/ and table/ writes crops under tile/<code>/
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ds_parent = Path(tmpdir) / "data_set"
+            (ds_parent / "tile").mkdir(parents=True)
+            (ds_parent / "table").mkdir(parents=True)
+            saved_nested = rm.save_tile_crops_dataset(res_mg, dataset_dir=ds_parent, source_tag="minggan")
+            self.assertEqual(len(saved_nested), 20)
+            self.assertTrue(all(p.is_relative_to(ds_parent / "tile") for p in saved_nested))
+            self.assertEqual(list((ds_parent / "table").iterdir()), [])
 
     def test_tile_crop_repair_ankan_non_game_and_sanitize(self) -> None:
         quad = ((0, 0), (10, 0), (10, 10), (0, 10))

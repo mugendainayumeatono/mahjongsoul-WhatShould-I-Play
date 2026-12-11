@@ -64,6 +64,7 @@ from vision_training.cnn.dataset import (  # noqa: E402
     letterbox_square_rgb,
     normalize_rgb_chw,
     read_image_bgr,
+    resolve_tile_dataset_dir,
     scan_tile_dataset,
     stratified_group_split,
     summarize_dataset,
@@ -176,6 +177,32 @@ class TestDatasetAndSplit(unittest.TestCase):
         self.assertGreater(len(scarce), 0)
         for cls_name in scarce:
             self.assertLess(unique_groups[cls_name], 20)
+
+    def test_resolve_tile_dataset_dir_supports_parent_tile_and_ignores_table(self) -> None:
+        ds_parent = VISION_DIR / "data_set"
+        ds_tile = ds_parent / "tile"
+        self.assertTrue(ds_tile.is_dir(), f"Missing tile directory: {ds_tile}")
+        self.assertEqual(resolve_tile_dataset_dir(ds_parent), ds_tile)
+        self.assertEqual(resolve_tile_dataset_dir(ds_tile), ds_tile)
+
+        from_parent = scan_tile_dataset(ds_parent)
+        from_tile = scan_tile_dataset(ds_tile)
+        self.assertEqual([s.path for s in from_parent], [s.path for s in from_tile])
+        self.assertEqual([s.label for s in from_parent], [s.label for s in from_tile])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "tile" / "1m").mkdir(parents=True)
+            (tmp / "tile" / "bad").mkdir(parents=True)
+            (tmp / "table").mkdir(parents=True)
+            write_image_png(tmp / "tile" / "1m" / "a.png", _make_synthetic_tile_bgr())
+            write_image_png(tmp / "tile" / "bad" / "b.png", _make_synthetic_tile_bgr())
+            write_image_png(tmp / "table" / "board_raw.png", _make_synthetic_tile_bgr(120, 160))
+
+            syn_samples = scan_tile_dataset(tmp)
+            self.assertEqual(len(syn_samples), 2)
+            self.assertEqual({s.label for s in syn_samples}, {"1m", "bad"})
+            self.assertFalse(any("table" in s.path.parts for s in syn_samples))
 
     def test_extract_base_stem_and_stratified_group_split(self) -> None:
         self.assertEqual(extract_base_stem("foo.png"), "foo")

@@ -33,7 +33,8 @@ vision_training/
 │   └── test_start_training.py       # 打包逻辑、参数透传、rclone 与 Colab REST API 模拟测试
 ├── keepalive_data_set/              # Git 跟踪的独立轻量保活数据集（38 类 × 2 张 = 76 张 PNG，专供 long-keepalive 使用，无需 Google Drive）
 ├── data_set/                        # 本地真实切片与整桌背景目录（图片默认 gitignored，保留 .gitkeep）
-│   └── table/                       # 整桌无标注窗口原图（scan_tile_dataset 会忽略此目录）
+│   ├── tile/                        # 按 37 类 MPSZ + bad 分类存放的单牌切片目录
+│   └── table/                       # 整桌无标注窗口原图与检测框（训练与数据清洗自动忽略此目录）
 ├── build/                           # start_training.py 生成的 mahjong_cnn_bundle.zip（gitignored）
 └── outputs/                         # 导出的 .pt / .onnx / labels.json / summary / 曲线图（gitignored）
 ```
@@ -198,7 +199,7 @@ python vision_training/train_cnn.py --config vision_training/configs/tpu_100epoc
 | :--- | :--- | :--- |
 | `--config <path>` | **必填** | JSON 超参配置文件路径（如 `vision_training/configs/gpu_100epochs.json` 或 `vision_training/configs/tpu_100epochs.json`） |
 | `--stage <stages>` | `all` | 要运行的训练阶段：`all`（依次执行 `tile,detector,locator`）、单阶段（`tile` / `detector` / `locator`）或逗号分隔子集（如 `tile,detector`） |
-| `--data-dir <dir>` | `vision_training/data_set` | 真实切片数据集目录（要求包含分类标签文件夹，忽略 `table/`） |
+| `--data-dir <dir>` | `vision_training/data_set` | 真实切片数据集目录（支持 `tile/<class>/` 与直接 `<class>/` 布局，自动忽略 `table/`） |
 | `--output-dir <dir>` | `vision_training/outputs` | 模型权重、ONNX、`labels.json`、`training_summary.json` 与可视化输出目录 |
 | `--sample-screenshot <path>` | `None` | 可选（仅限手动本地运行 `train_cnn.py`）：训练结束后于本机生成样本图推理标注；`start_training.py` 调度（Colab/本地）不会自动传入该参数，推理应由本地 `infer_screenshot.py` 独立执行 |
 | `--epochs-tile <int>` | 取自 JSON | 覆盖 `epochs_tile` |
@@ -233,7 +234,7 @@ python vision_training/train_cnn.py --config vision_training/configs/tpu_100epoc
 | `--target {colab,local}` | `colab` | 执行目标：`colab` 走远程 REST API 调度，`local` 在本机直接启动 `train_cnn.py` |
 | `--config <path>` | **必填**（非 `--list-specs` 时） | JSON 训练配置文件路径 |
 | `--stage <stages>` | `all` | 同 `train_cnn.py`：`all` / `tile` / `detector` / `locator` 或逗号组合 |
-| `--data-dir <dir>` | `vision_training/data_set` | 本地数据集目录（主要供 `--target local` 使用） |
+| `--data-dir <dir>` | `vision_training/data_set` | 本地数据集目录（支持 `tile/<class>/` 与直接 `<class>/`，打包自动跳过 `table/`） |
 | `--build-dir <dir>` | `vision_training/build` | 打包输出目录（存放 `mahjong_cnn_bundle.zip`） |
 | `--output-dir <dir>` | `vision_training/outputs` | 训练结果本地保存目录 |
 | `--package-only` | `False` | 仅打包生成 `mahjong_cnn_bundle.zip`，不执行实际训练 |
@@ -441,7 +442,7 @@ python vision_training/start_training.py --target local --config vision_training
 
 ### 6.1 切片采集与 MPSZ 目录规范
 
-运行主程序 `--save-tiles` 时会自动把每局切片写入 `vision_training/data_set/<标签>/`，也可人工放入按标签分目录的图像：
+运行主程序 `--save-tiles` 时会自动把每局切片写入 `vision_training/data_set/tile/<标签>/`，也可人工放入按标签分目录的图像：
 
 - **标准牌面（37 类）**：`1m`–`9m`（万）、`1p`–`9p`（筒）、`1s`–`9s`（索）、`0m`/`0p`/`0s`（红宝牌 5）、`1z`–`7z`（东南西北白发中）。
 - **负样本类别（1 类）**：`bad`（空牌槽、牌背、遮挡或边界框截断，用于抑制检测器误检）。
@@ -460,7 +461,7 @@ python vision_training/start_training.py --target local --config vision_training
 .venv\Scripts\python.exe vision_training\clean_dataset.py --recursive --dry-run
 
 # 2. 对指定目录执行清洗（自定义相似度阈值 970 并打印明细）
-.venv\Scripts\python.exe vision_training\clean_dataset.py vision_training\data_set -r -t 970 -v
+.venv\Scripts\python.exe vision_training\clean_dataset.py vision_training\data_set\tile -r -t 970 -v
 
 # 3. 批量生成缺失的逆时针 90 度横置牌增强样本 (*_rot90l.png，仅生成新图，不删原图)
 .venv\Scripts\python.exe vision_training\clean_dataset.py --recursive --rotate-left
@@ -470,7 +471,7 @@ python vision_training/start_training.py --target local --config vision_training
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `path`（位置参数） | `vision_training/data_set` | 要清洗的目录路径（启用 `--rotate-left` 时也支持单个图片文件；与 `--dir` 互斥） |
+| `path`（位置参数） | `vision_training/data_set/tile` | 要清洗的目录路径（启用 `--rotate-left` 时也支持单个图片文件；与 `--dir` 互斥） |
 | `--dir <path>` | `None` | 要清洗的目录路径（显式参数形式，启用 `--rotate-left` 时也支持单个图片文件；与位置参数 `path` 互斥） |
 | `-t, --threshold <float>` | `960` | 判定为冗余的最低相似度阈值，范围 `[0, 1000]`（默认 `960`，即 96.0% 相似） |
 | `-r, --recursive` | `False` | 递归遍历全部子目录（清洗模式下按子目录独立去重；`--rotate-left` 模式下跳过 `table/` 目录） |

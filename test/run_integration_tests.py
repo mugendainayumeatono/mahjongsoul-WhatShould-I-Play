@@ -27,7 +27,11 @@ from typing import List, Optional, Sequence, Tuple
 
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_TEST_DIR = REPO_DIR / "test_data"
+DEFAULT_TEST_DIR = (
+    REPO_DIR / "test_data"
+    if (REPO_DIR / "test_data").is_dir()
+    else REPO_DIR / "golden_master"
+)
 DEFAULT_DEBUG_DIR = REPO_DIR / "debug_output"
 RECOGNIZE_SCRIPT = REPO_DIR / "mahjongsoul_advisor.py"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}

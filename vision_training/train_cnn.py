@@ -566,6 +566,36 @@ def _collect_resource_stats(device) -> Dict[str, Any]:
             stats["host_vm_hwm_mib"] = round(rss / 1024.0, 2)
         except Exception:
             pass
+    if stats["host_vm_hwm_mib"] is None and os.name == "nt":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wt.DWORD),
+                    ("PageFaultCount", wt.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wt.HANDLE
+            mem_fn = getattr(k32, "K32GetProcessMemoryInfo", None) or ctypes.windll.psapi.GetProcessMemoryInfo
+            mem_fn.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wt.DWORD]
+            mem_fn.restype = wt.BOOL
+            if mem_fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                stats["host_vm_hwm_mib"] = round(float(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
 
     dev_type = getattr(device, "type", "cpu")
     if dev_type == "cuda":
@@ -2420,7 +2450,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data-dir",
         default="vision_training/data_set",
-        help="Tile crop dataset root directory (37 MPSZ folders + optional bad/).",
+        help="Dataset root directory containing tile/<class>/ (or direct <class>/ folders; default: vision_training/data_set).",
     )
     parser.add_argument(
         "--output-dir",

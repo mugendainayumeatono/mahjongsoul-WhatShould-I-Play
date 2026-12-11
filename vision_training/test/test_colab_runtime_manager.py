@@ -62,12 +62,15 @@ def _proc_state(pid: int) -> str:
 
 def _pid_running(pid: object) -> bool:
     """True if pid is a live (non-zombie) process; reaps our own exited children."""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except (ChildProcessError, OSError):
-        pass
+    if os.name == "nt":
+        return bool(crm._is_pid_alive(pid))
+    if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -94,20 +97,58 @@ def _find_daemon_pids(marker: str) -> list[int]:
     """Find singleton daemon processes whose command line mentions marker (e.g. a temp dir)."""
     pids: list[int] = []
     proc = Path("/proc")
-    if not proc.is_dir():
+    if proc.is_dir():
+        marker_b = marker.encode("utf-8")
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmdline = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if b"_singleton-daemon" in cmdline and marker_b in cmdline:
+                pid = int(entry.name)
+                if pid != os.getpid() and _pid_running(pid):
+                    pids.append(pid)
         return pids
-    marker_b = marker.encode("utf-8")
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
+
+    if os.name == "nt":
+        ps = (
+            "Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" "
+            "| Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+        )
+        enc = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
         try:
-            cmdline = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue
-        if b"_singleton-daemon" in cmdline and marker_b in cmdline:
-            pid = int(entry.name)
-            if pid != os.getpid() and _pid_running(pid):
-                pids.append(pid)
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-EncodedCommand", enc],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            ).stdout.strip()
+            rows = json.loads(out) if out else []
+            if isinstance(rows, dict):
+                rows = [rows]
+        except Exception:
+            return pids
+        matched: list[tuple[int, int]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cmd = str(row.get("CommandLine") or "")
+            pid = row.get("ProcessId")
+            ppid = row.get("ParentProcessId") or 0
+            if (
+                isinstance(pid, int)
+                and pid != os.getpid()
+                and "_singleton-daemon" in cmd
+                and marker in cmd
+                and _pid_running(pid)
+            ):
+                matched.append((pid, int(ppid) if isinstance(ppid, int) else 0))
+        matched_pids = {pid for pid, _ in matched}
+        trampoline_parent_pids = {ppid for _, ppid in matched if ppid in matched_pids}
+        pids = sorted(pid for pid in matched_pids if pid not in trampoline_parent_pids)
     return pids
 
 
@@ -129,12 +170,14 @@ def _daemon_pid(state_dir: Path) -> int | None:
 def _kill_daemons_under(root: Path) -> None:
     """Terminate (SIGTERM then SIGKILL) and reap every singleton daemon tied to root."""
     root = Path(root)
-    pids: set[int] = set(_find_daemon_pids(str(root)))
+    pids: set[int] = set()
     if root.exists():
         for daemon_json in list(root.rglob("daemon.json")) + ([root / "daemon.json"] if root.is_dir() else []):
             pid = _daemon_pid(daemon_json.parent)
             if pid and pid != os.getpid():
                 pids.add(pid)
+    if os.name != "nt" or (not pids and root.exists() and any(root.rglob("daemon.log"))):
+        pids.update(_find_daemon_pids(str(root)))
     for pid in pids:
         if not _pid_running(pid):
             continue
@@ -142,10 +185,11 @@ def _kill_daemons_under(root: Path) -> None:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             continue
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     for pid in pids:
         if not _wait_pid_gone(pid, timeout=4.0):
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, sigkill)
             except OSError:
                 pass
             _wait_pid_gone(pid, timeout=3.0)
@@ -153,9 +197,10 @@ def _kill_daemons_under(root: Path) -> None:
 
 def tearDownModule() -> None:  # noqa: N802
     """Safety net: no singleton daemon spawned by these tests may outlive the module."""
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     for pid in _find_daemon_pids(_TMP_PREFIX):
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, sigkill)
         except OSError:
             pass
         _wait_pid_gone(pid, timeout=3.0)

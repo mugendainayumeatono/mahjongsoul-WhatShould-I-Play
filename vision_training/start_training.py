@@ -176,12 +176,16 @@ def resolve_output_dir(raw_path: str, repo_root: Path) -> Path:
 
 
 def collect_dataset_images(data_dir: Path) -> List[Tuple[Path, str]]:
-    """Collect dataset image files and their relative zip archive paths (<class>/<img.png>)."""
+    """Collect dataset image files and their relative zip archive paths (`tile/<class>/<img.png>` or `<class>/<img.png>`)."""
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
+    tile_subdir = data_dir / "tile"
+    scan_root = tile_subdir if tile_subdir.is_dir() else data_dir
     collected: List[Tuple[Path, str]] = []
-    for class_dir in sorted(p for p in data_dir.iterdir() if p.is_dir()):
+    for class_dir in sorted(p for p in scan_root.iterdir() if p.is_dir()):
+        if class_dir.name == "table":
+            continue
         for img_path in sorted(class_dir.rglob("*")):
             if img_path.is_file() and img_path.suffix.lower() in IMAGE_EXTENSIONS:
                 rel = img_path.relative_to(data_dir).as_posix()
@@ -312,7 +316,9 @@ def build_dataset_zip(
             norm_arc = arcname.replace("\\", "/").lstrip("/")
             zf.write(img_path, arcname=norm_arc)
             parts = PurePosixPath(norm_arc).parts
-            if len(parts) >= 2:
+            if len(parts) >= 3 and parts[0] == "tile":
+                classes.add(parts[1])
+            elif len(parts) >= 2 and parts[0] != "table":
                 classes.add(parts[0])
 
     return dataset_zip_path, len(resolved_images), len(classes)
@@ -330,6 +336,9 @@ def extract_dataset_zip(zip_path: Path, data_dir: Path) -> List[Path]:
     """Safely extract data_set.zip into data_dir with layout normalization and Zip Slip protection.
 
     Supports entries laid out as:
+      - tile/<class>/<img.png>
+      - data_set/tile/<class>/<img.png>
+      - vision_training/data_set/tile/<class>/<img.png>
       - <class>/<img.png>
       - data_set/<class>/<img.png>
       - vision_training/data_set/<class>/<img.png>
@@ -2005,13 +2014,14 @@ def _run_and_log(cmd, log_fh) -> int:
 def _count_dataset_stats(root: Path):
     if not root.is_dir():
         return 0, 0
+    scan_root = root / "tile" if (root / "tile").is_dir() else root
     img_count = 0
     classes = set()
-    for p in root.rglob("*"):
+    for p in scan_root.rglob("*"):
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
-            img_count += 1
-            rel_parts = p.relative_to(root).parts
-            if len(rel_parts) >= 2:
+            rel_parts = p.relative_to(scan_root).parts
+            if len(rel_parts) >= 2 and rel_parts[0] != "table":
+                img_count += 1
                 classes.add(rel_parts[0])
     return img_count, len(classes)
 
@@ -3273,7 +3283,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         default="vision_training/data_set",
-        help="Path to tile dataset directory (default: vision_training/data_set).",
+        help="Path to dataset root directory containing tile/<class>/ (or direct <class>/ folders; default: vision_training/data_set).",
     )
     parser.add_argument(
         "--build-dir",
@@ -3526,9 +3536,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.target == "local" or effective_mount_method == "none":
             print(
                 f"ERROR: No dataset images found in '{data_dir}'.\n"
-                "Training requires tile crops under '<data_dir>/<mpsz_class>/*.png' "
-                "(and optional '<data_dir>/bad/*.png').\n"
-                "Populate vision_training/data_set/ (or pass --data-dir <path>, "
+                "Training requires tile crops under '<data_dir>/tile/<mpsz_class>/*.png' "
+                "(and optional '<data_dir>/tile/bad/*.png', or flat '<data_dir>/<mpsz_class>/*.png').\n"
+                "Populate vision_training/data_set/tile/ (or pass --data-dir <path>, "
                 "or mount Google Drive with --drive-mount-method rclone).",
                 file=sys.stderr,
             )

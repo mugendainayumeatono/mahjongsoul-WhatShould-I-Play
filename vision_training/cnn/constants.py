@@ -14,6 +14,9 @@ TILE_CLASSES: Tuple[str, ...] = (
 
 BAD_CLASS: str = "bad"
 
+TILE_DATASET_SUBDIR: str = "tile"
+TABLE_DATASET_SUBDIR: str = "table"
+
 CLASSIFIER_CLASSES: Tuple[str, ...] = TILE_CLASSES + (BAD_CLASS,)
 
 CLASS_TO_IDX: Dict[str, int] = {

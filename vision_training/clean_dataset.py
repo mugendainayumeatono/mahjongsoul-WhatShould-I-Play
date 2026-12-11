@@ -3,7 +3,7 @@
 """
 视觉识别训练数据集清洗工具
 
-针对 `vision_training/data_set/`（或任意指定目录）执行数据清洗与方向增强预处理：
+针对 `vision_training/data_set/tile/`（或任意指定目录；若递归扫描 `vision_training/data_set/` 会自动跳过 `table/`）执行数据清洗与方向增强预处理：
 1. 高相似冗余样本清洗：按文件夹独立计算视觉相似度（0.0 ~ 1000.0，1000.0 为完全一致，0.0 为完全不相似），
    融合 60% 分块结构相似度 (12-patch SSIM) 与 40% 归一化 RGB 像素 RMSE 保真度，
    在剔除静态连续冗余截图的同时保留不同光照、宝牌流光、立直暗化与不同采集区域的样本差异；
@@ -29,7 +29,8 @@ import cv2
 import numpy as np
 
 
-DEFAULT_DATASET_DIR: Path = Path(__file__).resolve().parent / "data_set"
+DEFAULT_DATASET_DIR: Path = Path(__file__).resolve().parent / "data_set" / "tile"
+SKIPPED_RECURSIVE_SUBDIRS = frozenset({"table"})
 DEFAULT_SIMILARITY_THRESHOLD: float = 960.0
 DEFAULT_ROTATE_LEFT_SUFFIX: str = "_rot90l"
 SIMILARITY_MIN: float = 0.0
@@ -263,12 +264,15 @@ def discover_target_folders(root_dir: Path, recursive: bool = False) -> Tuple[Li
     """发现需要扫描去重的目标目录列表；非递归模式返回 ([root_dir], 跳过的直接子目录数量)。"""
     root_path = Path(root_dir)
     if not recursive:
-        skipped_subdirs = sum(1 for entry in root_path.iterdir() if entry.is_dir())
+        skipped_subdirs = sum(
+            1 for entry in root_path.iterdir()
+            if entry.is_dir() and entry.name not in SKIPPED_RECURSIVE_SUBDIRS
+        )
         return [root_path], skipped_subdirs
 
     subdirs: List[Path] = []
     for dirpath, dirnames, _ in os.walk(root_path):
-        dirnames.sort()
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIPPED_RECURSIVE_SUBDIRS)
         cur = Path(dirpath)
         for name in dirnames:
             subdirs.append(cur / name)

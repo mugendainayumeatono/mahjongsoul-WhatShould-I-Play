@@ -118,7 +118,7 @@ RIVER_SEAT_CN: Dict[str, str] = {
 DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES: int = 5
 DEFAULT_GLARE_DEBOUNCE_DELAY_SEC: float = 0.12
 DEFAULT_VISION_TRAINING_DIR: Path = Path(__file__).resolve().parent / "vision_training"
-DEFAULT_TILE_DATASET_DIR: Path = DEFAULT_VISION_TRAINING_DIR / "data_set"
+DEFAULT_TILE_DATASET_DIR: Path = DEFAULT_VISION_TRAINING_DIR / "data_set" / "tile"
 
 
 @dataclass
@@ -8871,6 +8871,12 @@ def save_tile_crops_dataset(
                 candidates.append((t.code, t.crop_bgr, region_tag))
 
     dataset_root = Path(dataset_dir)
+    if (dataset_root / "tile").is_dir() and not any(
+        (dataset_root / c).is_dir() for c in TILE_CN_NAMES
+    ):
+        tile_root = dataset_root / "tile"
+    else:
+        tile_root = dataset_root
     safe_tag = _sanitize_tile_source_tag(source_tag)
     now_ts = time.time()
     ts_ms = time.strftime("%Y%m%d_%H%M%S", time.localtime(now_ts)) + f"_{int((now_ts % 1.0) * 1000):03d}"
@@ -8889,7 +8895,7 @@ def save_tile_crops_dataset(
             or crop.shape[1] < 2
         ):
             continue
-        label_dir = dataset_root / code
+        label_dir = tile_root / code
         label_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{safe_tag}_{ts_ms}_{seq:04d}_{region_tag}"
         out_path = label_dir / f"{stem}.png"
@@ -9177,7 +9183,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--tile-dataset-dir",
         default=str(DEFAULT_TILE_DATASET_DIR),
-        help="配合 --save-tiles 使用：牌面训练切片输出根目录（默认：vision_training/data_set）",
+        help="配合 --save-tiles 使用：牌面训练切片输出根目录（默认：vision_training/data_set/tile）",
     )
     parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
     parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")

@@ -860,12 +860,42 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertEqual(dzf.namelist(), [])
             self.assertIn("0 dataset images", out_buf.getvalue())
 
+            # Nested tile/<class>/ layout alongside table/ ignores table/ and packages tile/<class>/
+            nested_data = tmp / "nested_data_set"
+            (nested_data / "tile" / "1m").mkdir(parents=True)
+            (nested_data / "tile" / "bad").mkdir(parents=True)
+            (nested_data / "table").mkdir(parents=True)
+            (nested_data / "tile" / "1m" / "tile_001.png").write_bytes(_build_minimal_png_bytes())
+            (nested_data / "tile" / "bad" / "bg_001.png").write_bytes(_build_minimal_png_bytes())
+            (nested_data / "table" / "frame_raw.png").write_bytes(_build_minimal_png_bytes())
+            (nested_data / "table" / "frame_boxes.txt").write_text("10x10\n", encoding="utf-8")
+            nested_build = tmp / "nested_build"
+            nested_out = io.StringIO()
+            with mock.patch.object(sys, "stdout", nested_out):
+                rc_nested = start_training.main(
+                    [
+                        "--package-only",
+                        "--config",
+                        "vision_training/configs/gpu_100epochs.json",
+                        "--stage",
+                        "tile",
+                        "--data-dir",
+                        str(nested_data),
+                        "--build-dir",
+                        str(nested_build),
+                    ]
+                )
+            self.assertEqual(rc_nested, 0)
+            self.assertIn("Packaged 2 dataset images across 2 classes", nested_out.getvalue())
+            with zipfile.ZipFile(nested_build / "data_set.zip", "r") as dzf:
+                self.assertEqual(set(dzf.namelist()), {"tile/1m/tile_001.png", "tile/bad/bg_001.png"})
+
     def test_extract_dataset_zip_layouts_and_zip_slip(self) -> None:
         png = _build_minimal_png_bytes()
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
 
-            # 1) All 3 supported layouts + __MACOSX noise + directory entries
+            # 1) Supported flat & nested tile/ layouts + __MACOSX noise + directory entries
             mixed_zip = tmp / "mixed_data_set.zip"
             with zipfile.ZipFile(mixed_zip, "w") as zf:
                 zf.writestr("1m/", b"")
@@ -873,15 +903,21 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 zf.writestr("data_set/2p/b.png", png)
                 zf.writestr("vision_training/data_set/7z/c.png", png)
                 zf.writestr("vision_training/data_set/bad/d.png", png)
+                zf.writestr("tile/3s/e.png", png)
+                zf.writestr("data_set/tile/4m/f.png", png)
+                zf.writestr("vision_training/data_set/tile/9p/g.png", png)
                 zf.writestr("__MACOSX/1m/._a.png", b"junk")
 
             dest = tmp / "extracted"
             extracted = start_training.extract_dataset_zip(mixed_zip, dest)
-            self.assertEqual(len(extracted), 4)
+            self.assertEqual(len(extracted), 7)
             self.assertTrue((dest / "1m" / "a.png").is_file())
             self.assertTrue((dest / "2p" / "b.png").is_file())
             self.assertTrue((dest / "7z" / "c.png").is_file())
             self.assertTrue((dest / "bad" / "d.png").is_file())
+            self.assertTrue((dest / "tile" / "3s" / "e.png").is_file())
+            self.assertTrue((dest / "tile" / "4m" / "f.png").is_file())
+            self.assertTrue((dest / "tile" / "9p" / "g.png").is_file())
             self.assertFalse((dest / "__MACOSX").exists())
 
             # 2) Zip-Slip traversal variants must all raise ValueError
@@ -1931,6 +1967,31 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn(str(data5 / "data_set.zip"), err_msg)
             self.assertIn(str(data5), err_msg)
 
+            # Case 6: Nested tile/<class>/ layout alongside table/ ignores table/ in _count_dataset_stats
+            root6 = tmp / "case6" / "content"
+            mydrive6 = tmp / "case6" / "drive" / "MyDrive"
+            proj6 = mydrive6 / "AI" / "proj"
+            proj6.mkdir(parents=True)
+            root6.mkdir(parents=True)
+            nested_zip6 = proj6 / "data_set.zip"
+            with zipfile.ZipFile(nested_zip6, "w") as zf:
+                zf.writestr("tile/1m/a.png", png)
+                zf.writestr("data_set/tile/bad/b.png", png)
+                zf.writestr("table/raw_board.png", png)
+            ns6 = _load_remote_helpers(
+                drive_mount_method="drive_mount",
+                drive_data_dir=str(mydrive6 / "AI" / "data_set"),
+                drive_project_dir=str(proj6),
+                root_dir=root6,
+                mydrive_root=mydrive6,
+            )
+            logs6: list[str] = []
+            ns6["_prepare_dataset"](None, logs6.append, io.StringIO())
+            work_ds6 = ns6["WORK_DIR"] / "vision_training" / "data_set"
+            self.assertTrue((work_ds6 / "tile" / "1m" / "a.png").is_file())
+            self.assertTrue((work_ds6 / "tile" / "bad" / "b.png").is_file())
+            self.assertTrue(any("2 dataset images across 2 classes" in line for line in logs6))
+
     def test_notebook_cell3_dataset_zip_helpers_and_zip_slip(self) -> None:
         nb_path = VISION_DIR / "colab_train_cnn.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -1979,6 +2040,16 @@ class TestColabRestApiLauncher(unittest.TestCase):
             dest = tmp / "out"
             ns["_extract_dataset_zip"](good_zip, dest)
             self.assertEqual(ns["_count_dataset_stats"](dest), (3, 3))
+
+            dest_tile = tmp / "out_tile"
+            tile_zip = tmp / "ds_tile.zip"
+            with zipfile.ZipFile(tile_zip, "w") as zf:
+                zf.writestr("tile/0m/red5.png", png)
+                zf.writestr("data_set/tile/1p/onep.png", png)
+                zf.writestr("vision_training/data_set/tile/bad/bg.png", png)
+                zf.writestr("table/ignored.png", png)
+            ns["_extract_dataset_zip"](tile_zip, dest_tile)
+            self.assertEqual(ns["_count_dataset_stats"](dest_tile), (3, 3))
 
             evil_zip = tmp / "evil.zip"
             with zipfile.ZipFile(evil_zip, "w") as zf:
