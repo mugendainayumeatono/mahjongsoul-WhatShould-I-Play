@@ -20,6 +20,7 @@ from .constants import (
     DEFAULT_PAD_COLOR,
     NORM_MEAN,
     NORM_STD,
+    TABLE_DATASET_SUBDIR,
     TILE_DATASET_SUBDIR,
     TILE_INPUT_SIZE,
 )
@@ -94,6 +95,23 @@ def resolve_tile_dataset_dir(data_dir: Path) -> Path:
     if tile_dir.is_dir():
         return tile_dir
     return root
+
+
+def resolve_table_dataset_dir(data_dir: Path) -> Optional[Path]:
+    """Resolve the directory holding full-table images and box annotations (`table/`).
+
+    Returns `<data_dir>/table` if present, `<data_dir>` if it is itself named `table`,
+    or `None` if no `table/` directory exists under `<data_dir>`.
+    """
+    root = Path(data_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Dataset directory not found: {root}")
+    table_dir = root / TABLE_DATASET_SUBDIR
+    if table_dir.is_dir():
+        return table_dir
+    if root.name == TABLE_DATASET_SUBDIR:
+        return root
+    return None
 
 
 def scan_tile_dataset(data_dir: Path) -> List[TileSample]:

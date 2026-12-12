@@ -25,7 +25,7 @@ description: >-
 
 1. **代码与数据集严格分离**：
    - `mahjong_cnn_bundle.zip` 仅含训练代码与配置（~1 MB，不含 `mahjongsoul_advisor.py`、`infer_screenshot.py`、示例截图及任何数据集图片）。
-   - `data_set.zip` 独立存放 38 类切片（`tile/<class>/<img.png>` 或 `<class>/<img.png>`，含 37 类 MPSZ + `bad`），托管于 Google Drive `gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip`。
+   - `data_set.zip` 独立打包整个 `vision_training/data_set/` 目录（统一包含 `tile/<class>/<img.png>` 38 类单牌切片、`table/` 整桌原图与 `*_boxes.txt` 标注文件及其他子目录文件，仅跳过 `.gitkeep` 等占位/系统冗余文件），托管于 Google Drive `gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip`。无论 `--stage` 为何值，打包与上传始终面向整个 `data_set/`，由云端训练代码按模型分别读取 `tile/` 或 `table/`。
    - **严禁向 Google Drive 逐个上传大量散装 PNG 切片**（Google Drive 创建小文件限速约 2–4 个/秒）；数据集同步必须以单个 `data_set.zip` 形式进行。
 2. **默认走无头 `rclone` 链路**：
    - 使用 `--drive-mount-method rclone` 时，`start_training.py` 仅上传代码包（~1.05 MB）与临时 `rclone.conf`，由 Colab 远端挂载 `gdrive:` 后通过 `rclone copyto` 拉取 `data_set.zip` 并解压到工作区训练。
@@ -101,7 +101,7 @@ description: >-
 
 仅在本地 `vision_training/data_set/` 有新增/清洗切片、或 Google Drive 缺少 `data_set.zip` 时执行：
 
-1. 确认本地 `vision_training/data_set/tile/`（或 `vision_training/data_set/`）包含完整类别目录与图片，且 `.gitkeep` 保留。
+1. 确认本地 `vision_training/data_set/`（含 `tile/` 类别目录切片与 `table/` 整桌原图及标注文件）内容完整，且 `.gitkeep` 保留。
 2. 清理旧的 `vision_training/build/` 后执行 `--package-only`：
    ```bash
    rm -rf vision_training/build
@@ -113,7 +113,7 @@ description: >-
 3. 核验 `vision_training/build/` 产出精确 **3 个文件**：
    - `colab_train_cnn.ipynb`
    - `mahjong_cnn_bundle.zip`（核对 zip 清单确认 **0 张数据集图片**）
-   - `data_set.zip`（核对 zip 清单确认类别数与总切片数符合预期）
+   - `data_set.zip`（核对 zip 清单确认完整包含 `tile/` 切片与 `table/` 整桌图片/标注文件，且不含 `.gitkeep`）
 4. 更新 Google Drive 单文件包：
    - 替换重要历史包前先在 Drive 同目录用 `rclone copyto` 留存 `.bak` 备份。
    - 单文件上传至 `gdrive:AI/mahjongsoul-WhatShould-I-Play/`：

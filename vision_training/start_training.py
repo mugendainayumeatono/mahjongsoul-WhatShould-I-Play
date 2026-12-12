@@ -64,6 +64,8 @@ _ALL_TRAINING_PARAMS = _CONSTANTS.ALLOWED_CONFIG_KEYS
 _POSITIVE_INT_TRAINING_PARAMS = _CONSTANTS.POSITIVE_INT_CONFIG_KEYS
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+DATASET_EXCLUDED_DIR_NAMES = frozenset({"__MACOSX", "__pycache__", ".git"})
+DATASET_EXCLUDED_FILE_NAMES = frozenset({".gitkeep", ".DS_Store", "Thumbs.db", "desktop.ini"})
 
 COLAB_API_BASE = "https://colaboratory.googleapis.com"
 COLAB_OAUTH_SCOPE = "https://www.googleapis.com/auth/colaboratory"
@@ -175,8 +177,28 @@ def resolve_output_dir(raw_path: str, repo_root: Path) -> Path:
     return (Path.cwd() / candidate).resolve()
 
 
+def collect_dataset_files(data_dir: Path) -> List[Tuple[Path, str]]:
+    """Collect all dataset files under data_dir (`tile/`, `table/`, annotations, etc.) as relative POSIX paths."""
+    if not data_dir.is_dir():
+        raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
+
+    collected: List[Tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(data_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in DATASET_EXCLUDED_DIR_NAMES)
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname in DATASET_EXCLUDED_FILE_NAMES or fname.startswith("._"):
+                continue
+            file_path = cur / fname
+            if file_path.is_file():
+                rel = file_path.relative_to(data_dir).as_posix()
+                collected.append((file_path, rel))
+    collected.sort(key=lambda item: item[1])
+    return collected
+
+
 def collect_dataset_images(data_dir: Path) -> List[Tuple[Path, str]]:
-    """Collect dataset image files and their relative zip archive paths (`tile/<class>/<img.png>` or `<class>/<img.png>`)."""
+    """Collect tile-class dataset images (`tile/<class>/<img.png>` or `<class>/<img.png>`)."""
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
@@ -299,29 +321,38 @@ def build_training_bundle(
 def build_dataset_zip(
     data_dir: Path,
     build_dir: Path,
+    dataset_files: Optional[List[Tuple[Path, str]]] = None,
+    *,
     dataset_images: Optional[List[Tuple[Path, str]]] = None,
 ) -> Tuple[Path, int, int]:
-    """Package dataset images from data_dir into data_set.zip using <class>/<img.png> entries.
+    """Package all dataset files from data_dir (`tile/`, `table/`, annotations, etc.) into data_set.zip.
 
-    Always creates a valid zip archive (empty if 0 images exist) so build_dir consistently
+    Always creates a valid zip archive (empty if 0 dataset files exist) so build_dir consistently
     emits all 3 artifacts: colab_train_cnn.ipynb, mahjong_cnn_bundle.zip, and data_set.zip.
     """
     build_dir.mkdir(parents=True, exist_ok=True)
     dataset_zip_path = build_dir / "data_set.zip"
-    resolved_images = dataset_images if dataset_images is not None else collect_dataset_images(data_dir)
+    if dataset_files is not None:
+        resolved_files = dataset_files
+    elif dataset_images is not None:
+        resolved_files = dataset_images
+    else:
+        resolved_files = collect_dataset_files(data_dir)
     classes = set()
 
     with zipfile.ZipFile(dataset_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for img_path, arcname in resolved_images:
+        for file_path, arcname in resolved_files:
             norm_arc = arcname.replace("\\", "/").lstrip("/")
-            zf.write(img_path, arcname=norm_arc)
-            parts = PurePosixPath(norm_arc).parts
-            if len(parts) >= 3 and parts[0] == "tile":
-                classes.add(parts[1])
-            elif len(parts) >= 2 and parts[0] != "table":
-                classes.add(parts[0])
+            zf.write(file_path, arcname=norm_arc)
+            posix_arc = PurePosixPath(norm_arc)
+            if posix_arc.suffix.lower() in IMAGE_EXTENSIONS:
+                parts = posix_arc.parts
+                if len(parts) >= 3 and parts[0] == "tile":
+                    classes.add(parts[1])
+                elif len(parts) >= 2 and parts[0] != "table":
+                    classes.add(parts[0])
 
-    return dataset_zip_path, len(resolved_images), len(classes)
+    return dataset_zip_path, len(resolved_files), len(classes)
 
 
 def _zip_has_files(zip_path: Path) -> bool:
@@ -333,12 +364,12 @@ def _zip_has_files(zip_path: Path) -> bool:
 
 
 def extract_dataset_zip(zip_path: Path, data_dir: Path) -> List[Path]:
-    """Safely extract data_set.zip into data_dir with layout normalization and Zip Slip protection.
+    """Safely extract data_set.zip (all subdirectories/files such as tile/ and table/) with Zip Slip protection.
 
     Supports entries laid out as:
-      - tile/<class>/<img.png>
-      - data_set/tile/<class>/<img.png>
-      - vision_training/data_set/tile/<class>/<img.png>
+      - tile/<class>/<img.png>, table/<file>
+      - data_set/tile/<class>/<img.png>, data_set/table/<file>
+      - vision_training/data_set/tile/<class>/<img.png>, vision_training/data_set/table/<file>
       - <class>/<img.png>
       - data_set/<class>/<img.png>
       - vision_training/data_set/<class>/<img.png>
@@ -2011,6 +2042,23 @@ def _run_and_log(cmd, log_fh) -> int:
     return int(proc.wait())
 
 
+def _count_dataset_files(root: Path) -> int:
+    if not root.is_dir():
+        return 0
+    excluded_dirs = {{"__MACOSX", "__pycache__", ".git"}}
+    excluded_files = {{".gitkeep", ".DS_Store", "Thumbs.db", "desktop.ini"}}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in excluded_dirs]
+        cur = Path(dirpath)
+        for fname in filenames:
+            if fname in excluded_files or fname.startswith("._"):
+                continue
+            if (cur / fname).is_file():
+                total += 1
+    return total
+
+
 def _count_dataset_stats(root: Path):
     if not root.is_dir():
         return 0, 0
@@ -2228,9 +2276,13 @@ def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
     local_data_dir = WORK_DIR / "vision_training" / "data_set"
 
     # 1) Already populated inside WORK_DIR/vision_training/data_set
+    total_files = _count_dataset_files(local_data_dir)
     img_count, cls_count = _count_dataset_stats(local_data_dir)
-    if img_count > 0:
-        _log(f"Using existing dataset in {{local_data_dir}}: {{img_count}} images across {{cls_count}} classes.")
+    if total_files > 0:
+        _log(
+            f"Using existing dataset in {{local_data_dir}}: "
+            f"{{total_files}} files ({{img_count}} dataset images across {{cls_count}} classes)."
+        )
         return
 
     # 2) Local uploaded /content/data_set.zip (e.g. --drive-mount-method none)
@@ -2238,14 +2290,15 @@ def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
         if local_zip.is_file():
             _log(f"Found local dataset zip: {{local_zip}}; extracting -> {{local_data_dir}}")
             _extract_dataset_zip(local_zip, local_data_dir)
+            total_files = _count_dataset_files(local_data_dir)
             img_count, cls_count = _count_dataset_stats(local_data_dir)
             _log(
-                f"Extracted {{img_count}} dataset images across {{cls_count}} classes "
+                f"Extracted {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
                 f"from {{local_zip}} -> {{local_data_dir}}"
             )
-            if img_count > 0:
+            if total_files > 0:
                 return
-            _log(f"Warning: {{local_zip}} contained 0 dataset images; continuing search.")
+            _log(f"Warning: {{local_zip}} contained 0 dataset files; continuing search.")
 
     drive_zip_candidates = []
     drive_dir_candidates = []
@@ -2302,17 +2355,18 @@ def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
                     extract_src = drive_zip
 
             _extract_dataset_zip(extract_src, local_data_dir)
+            total_files = _count_dataset_files(local_data_dir)
             img_count, cls_count = _count_dataset_stats(local_data_dir)
             _log(
-                f"Extracted {{img_count}} dataset images across {{cls_count}} classes "
+                f"Extracted {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
                 f"from {{drive_zip}} -> {{local_data_dir}}"
             )
-            if img_count > 0:
+            if total_files > 0:
                 return
-            _log(f"Warning: {{drive_zip}} contained 0 dataset images; checking remaining candidates.")
+            _log(f"Warning: {{drive_zip}} contained 0 dataset files; checking remaining candidates.")
 
         # 4) Fallback to unpacked Drive directory candidates
-        src_dir = next((p for p in drive_dir_candidates if _count_dataset_images(p) > 0), None)
+        src_dir = next((p for p in drive_dir_candidates if _count_dataset_files(p) > 0), None)
         if src_dir is not None:
             _log(f"Syncing unpacked dataset from Google Drive: {{src_dir}} -> {{local_data_dir}}")
             local_data_dir.mkdir(parents=True, exist_ok=True)
@@ -2343,16 +2397,17 @@ def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
                     copied_fast = False
             if not copied_fast:
                 shutil.copytree(src_dir, local_data_dir, dirs_exist_ok=True)
+            total_files = _count_dataset_files(local_data_dir)
             img_count, cls_count = _count_dataset_stats(local_data_dir)
             _log(
-                f"Synced {{img_count}} dataset images across {{cls_count}} classes "
+                f"Synced {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
                 f"from {{src_dir}} -> {{local_data_dir}}"
             )
-            if img_count > 0:
+            if total_files > 0:
                 return
 
     raise FileNotFoundError(
-        "No dataset images found. Checked:\\n"
+        "No dataset files found. Checked:\\n"
         f"  - extracted dataset dir: {{local_data_dir}}\\n"
         f"  - local dataset zips: {{', '.join(str(p) for p in LOCAL_DATASET_ZIP_CANDIDATES)}}\\n"
         f"  - Drive dataset zips: {{', '.join(str(p) for p in drive_zip_candidates) if drive_zip_candidates else '(Drive mount disabled)'}}\\n"
@@ -3283,7 +3338,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         default="vision_training/data_set",
-        help="Path to dataset root directory containing tile/<class>/ (or direct <class>/ folders; default: vision_training/data_set).",
+        help="Path to dataset root directory packaged and uploaded as a whole (including tile/, table/, and annotations; default: vision_training/data_set).",
     )
     parser.add_argument(
         "--build-dir",
@@ -3527,18 +3582,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     rclone_config = Path(args.rclone_config).expanduser() if args.rclone_config else None
 
     try:
-        dataset_images = collect_dataset_images(data_dir)
+        dataset_files = collect_dataset_files(data_dir)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    if not args.package_only and len(dataset_images) == 0:
+    if not args.package_only and len(dataset_files) == 0:
         if args.target == "local" or effective_mount_method == "none":
             print(
-                f"ERROR: No dataset images found in '{data_dir}'.\n"
-                "Training requires tile crops under '<data_dir>/tile/<mpsz_class>/*.png' "
-                "(and optional '<data_dir>/tile/bad/*.png', or flat '<data_dir>/<mpsz_class>/*.png').\n"
-                "Populate vision_training/data_set/tile/ (or pass --data-dir <path>, "
+                f"ERROR: No dataset files found in '{data_dir}'.\n"
+                "Training requires dataset files under '<data_dir>/tile/<mpsz_class>/*.png', "
+                "'<data_dir>/table/*', or flat '<data_dir>/<mpsz_class>/*.png'.\n"
+                "Populate vision_training/data_set/ (or pass --data-dir <path>, "
                 "or mount Google Drive with --drive-mount-method rclone).",
                 file=sys.stderr,
             )
@@ -3562,10 +3617,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         build_dir=build_dir,
         config_path=resolved_config_path,
     )
-    dataset_zip_path, image_count, class_count = build_dataset_zip(
+    dataset_zip_path, dataset_file_count, class_count = build_dataset_zip(
         data_dir=data_dir,
         build_dir=build_dir,
-        dataset_images=dataset_images,
+        dataset_files=dataset_files,
     )
     notebook_path = patch_colab_notebook(
         template_path=repo_root / "vision_training" / "colab_train_cnn.ipynb",
@@ -3585,14 +3640,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"Packaged {code_file_count} code/config files (0 dataset images) -> "
         f"{bundle_path} ({bundle_size_mb:.2f} MB)"
     )
-    if image_count == 0:
+    if dataset_file_count == 0:
         print(
-            f"Note: '{data_dir}' contains 0 dataset images; created empty archive -> "
+            f"Note: '{data_dir}' contains 0 dataset files; created empty archive -> "
             f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
         )
     else:
         print(
-            f"Packaged {image_count} dataset images across {class_count} classes -> "
+            f"Packaged {dataset_file_count} dataset files ({class_count} tile classes) -> "
             f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
         )
     print(f"Configured notebook -> {notebook_path}")

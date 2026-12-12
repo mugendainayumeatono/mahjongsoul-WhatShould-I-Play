@@ -64,6 +64,7 @@ from vision_training.cnn.dataset import (  # noqa: E402
     letterbox_square_rgb,
     normalize_rgb_chw,
     read_image_bgr,
+    resolve_table_dataset_dir,
     resolve_tile_dataset_dir,
     scan_tile_dataset,
     stratified_group_split,
@@ -184,6 +185,8 @@ class TestDatasetAndSplit(unittest.TestCase):
         self.assertTrue(ds_tile.is_dir(), f"Missing tile directory: {ds_tile}")
         self.assertEqual(resolve_tile_dataset_dir(ds_parent), ds_tile)
         self.assertEqual(resolve_tile_dataset_dir(ds_tile), ds_tile)
+        self.assertEqual(resolve_table_dataset_dir(ds_parent), ds_parent / "table")
+        self.assertEqual(resolve_table_dataset_dir(ds_parent / "table"), ds_parent / "table")
 
         from_parent = scan_tile_dataset(ds_parent)
         from_tile = scan_tile_dataset(ds_tile)
@@ -199,6 +202,8 @@ class TestDatasetAndSplit(unittest.TestCase):
             write_image_png(tmp / "tile" / "bad" / "b.png", _make_synthetic_tile_bgr())
             write_image_png(tmp / "table" / "board_raw.png", _make_synthetic_tile_bgr(120, 160))
 
+            self.assertEqual(resolve_table_dataset_dir(tmp), tmp / "table")
+            self.assertIsNone(resolve_table_dataset_dir(tmp / "tile"))
             syn_samples = scan_tile_dataset(tmp)
             self.assertEqual(len(syn_samples), 2)
             self.assertEqual({s.label for s in syn_samples}, {"1m", "bad"})
@@ -538,9 +543,14 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
             with zipfile.ZipFile(dataset_zip_path, "r") as dzf:
                 ds_names = set(dzf.namelist())
-            expected_images = start_training.collect_dataset_images(VISION_DIR / "data_set")
-            self.assertEqual(len(ds_names), len(expected_images))
+            expected_files = start_training.collect_dataset_files(VISION_DIR / "data_set")
+            self.assertEqual(ds_names, {arc for _, arc in expected_files})
             self.assertGreater(len(ds_names), 0)
+            self.assertFalse(any(Path(n).name == ".gitkeep" for n in ds_names))
+            self.assertTrue(any(n.startswith("tile/") for n in ds_names))
+            table_dir = VISION_DIR / "data_set" / "table"
+            if table_dir.is_dir() and any(p.is_file() and p.name != ".gitkeep" for p in table_dir.rglob("*")):
+                self.assertTrue(any(n.startswith("table/") for n in ds_names))
             self.assertTrue(all(len(Path(n).parts) >= 2 for n in ds_names))
 
             patched_nb = json.loads(nb_out.read_text(encoding="utf-8"))

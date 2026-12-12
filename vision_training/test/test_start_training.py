@@ -830,9 +830,12 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn('TRAIN_CONFIG = "vision_training/configs/gpu_100epochs.json"', code_blob)
             self.assertIn('STAGE = "tile"', code_blob)
 
-            # Empty dataset dir still emits all 3 files cleanly with a valid empty data_set.zip
+            # Empty / placeholder-only dataset dir still emits all 3 files cleanly with a valid empty data_set.zip
             empty_data = tmp / "empty_data"
             empty_data.mkdir()
+            (empty_data / ".gitkeep").write_text("", encoding="utf-8")
+            (empty_data / "__MACOSX").mkdir()
+            (empty_data / "__MACOSX" / "junk.png").write_bytes(_build_minimal_png_bytes())
             empty_build = tmp / "empty_build"
             out_buf = io.StringIO()
             with mock.patch.object(sys, "stdout", out_buf):
@@ -858,13 +861,14 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertTrue(zipfile.is_zipfile(empty_ds_zip))
             with zipfile.ZipFile(empty_ds_zip, "r") as dzf:
                 self.assertEqual(dzf.namelist(), [])
-            self.assertIn("0 dataset images", out_buf.getvalue())
+            self.assertIn("0 dataset files", out_buf.getvalue())
 
-            # Nested tile/<class>/ layout alongside table/ ignores table/ and packages tile/<class>/
+            # Nested tile/<class>/ layout alongside table/ packages ENTIRE data_set/ even when --stage tile
             nested_data = tmp / "nested_data_set"
             (nested_data / "tile" / "1m").mkdir(parents=True)
             (nested_data / "tile" / "bad").mkdir(parents=True)
             (nested_data / "table").mkdir(parents=True)
+            (nested_data / ".gitkeep").write_text("", encoding="utf-8")
             (nested_data / "tile" / "1m" / "tile_001.png").write_bytes(_build_minimal_png_bytes())
             (nested_data / "tile" / "bad" / "bg_001.png").write_bytes(_build_minimal_png_bytes())
             (nested_data / "table" / "frame_raw.png").write_bytes(_build_minimal_png_bytes())
@@ -886,9 +890,46 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_nested, 0)
-            self.assertIn("Packaged 2 dataset images across 2 classes", nested_out.getvalue())
+            self.assertIn("Packaged 4 dataset files (2 tile classes)", nested_out.getvalue())
             with zipfile.ZipFile(nested_build / "data_set.zip", "r") as dzf:
-                self.assertEqual(set(dzf.namelist()), {"tile/1m/tile_001.png", "tile/bad/bg_001.png"})
+                self.assertEqual(
+                    set(dzf.namelist()),
+                    {
+                        "tile/1m/tile_001.png",
+                        "tile/bad/bg_001.png",
+                        "table/frame_raw.png",
+                        "table/frame_boxes.txt",
+                    },
+                )
+
+            # Table-only dataset dir (0 tile images) is packaged cleanly as well
+            table_only_data = tmp / "table_only_data_set"
+            (table_only_data / "table").mkdir(parents=True)
+            (table_only_data / "table" / "board_raw.png").write_bytes(_build_minimal_png_bytes())
+            (table_only_data / "table" / "board_boxes.txt").write_text("0,0,10,10\n", encoding="utf-8")
+            table_only_build = tmp / "table_only_build"
+            table_only_out = io.StringIO()
+            with mock.patch.object(sys, "stdout", table_only_out):
+                rc_table_only = start_training.main(
+                    [
+                        "--package-only",
+                        "--config",
+                        "vision_training/configs/gpu_100epochs.json",
+                        "--stage",
+                        "detector",
+                        "--data-dir",
+                        str(table_only_data),
+                        "--build-dir",
+                        str(table_only_build),
+                    ]
+                )
+            self.assertEqual(rc_table_only, 0)
+            self.assertIn("Packaged 2 dataset files (0 tile classes)", table_only_out.getvalue())
+            with zipfile.ZipFile(table_only_build / "data_set.zip", "r") as dzf:
+                self.assertEqual(
+                    set(dzf.namelist()),
+                    {"table/board_raw.png", "table/board_boxes.txt"},
+                )
 
     def test_extract_dataset_zip_layouts_and_zip_slip(self) -> None:
         png = _build_minimal_png_bytes()
@@ -906,11 +947,13 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 zf.writestr("tile/3s/e.png", png)
                 zf.writestr("data_set/tile/4m/f.png", png)
                 zf.writestr("vision_training/data_set/tile/9p/g.png", png)
+                zf.writestr("table/frame_raw.png", png)
+                zf.writestr("data_set/table/frame_boxes.txt", b"10x10\n")
                 zf.writestr("__MACOSX/1m/._a.png", b"junk")
 
             dest = tmp / "extracted"
             extracted = start_training.extract_dataset_zip(mixed_zip, dest)
-            self.assertEqual(len(extracted), 7)
+            self.assertEqual(len(extracted), 9)
             self.assertTrue((dest / "1m" / "a.png").is_file())
             self.assertTrue((dest / "2p" / "b.png").is_file())
             self.assertTrue((dest / "7z" / "c.png").is_file())
@@ -918,6 +961,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertTrue((dest / "tile" / "3s" / "e.png").is_file())
             self.assertTrue((dest / "tile" / "4m" / "f.png").is_file())
             self.assertTrue((dest / "tile" / "9p" / "g.png").is_file())
+            self.assertTrue((dest / "table" / "frame_raw.png").is_file())
+            self.assertTrue((dest / "table" / "frame_boxes.txt").is_file())
             self.assertFalse((dest / "__MACOSX").exists())
 
             # 2) Zip-Slip traversal variants must all raise ValueError
@@ -1396,6 +1441,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             tmp = Path(tmpdir)
             empty_data = tmp / "empty_data"
             empty_data.mkdir()
+            (empty_data / ".gitkeep").write_text("", encoding="utf-8")
             build_dir = tmp / "build"
 
             err_buf = io.StringIO()
@@ -1413,7 +1459,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 1)
-            self.assertIn("No dataset images found", err_buf.getvalue())
+            self.assertIn("No dataset files found", err_buf.getvalue())
             mock_colab.assert_not_called()
             self.assertFalse((build_dir / "mahjong_cnn_bundle.zip").exists())
 
@@ -1670,10 +1716,14 @@ class TestColabRestApiLauncher(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
                 data_dir = tmp / "data_set"
-                (data_dir / "1m").mkdir(parents=True)
-                (data_dir / "9s").mkdir(parents=True)
-                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
-                (data_dir / "9s" / "b.png").write_bytes(_build_minimal_png_bytes())
+                (data_dir / "tile" / "1m").mkdir(parents=True)
+                (data_dir / "tile" / "9s").mkdir(parents=True)
+                (data_dir / "table").mkdir(parents=True)
+                (data_dir / ".gitkeep").write_text("", encoding="utf-8")
+                (data_dir / "tile" / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                (data_dir / "tile" / "9s" / "b.png").write_bytes(_build_minimal_png_bytes())
+                (data_dir / "table" / "board_raw.png").write_bytes(_build_minimal_png_bytes())
+                (data_dir / "table" / "board_boxes.txt").write_text("0,0,10,10\n", encoding="utf-8")
                 rclone_cfg = tmp / "rclone.conf"
                 rclone_bytes = b"[gdrive]\ntype = drive\nscope = drive\n"
                 rclone_cfg.write_bytes(rclone_bytes)
@@ -1712,7 +1762,15 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     with zipfile.ZipFile(io.BytesIO(state.assembled_files["content/mahjong_cnn_bundle.zip"])) as bzf:
                         self.assertFalse(any(n.startswith("vision_training/data_set/") for n in bzf.namelist()))
                     with zipfile.ZipFile(io.BytesIO(state.assembled_files["content/data_set.zip"])) as dzf:
-                        self.assertEqual(set(dzf.namelist()), {"1m/a.png", "9s/b.png"})
+                        self.assertEqual(
+                            set(dzf.namelist()),
+                            {
+                                "tile/1m/a.png",
+                                "tile/9s/b.png",
+                                "table/board_raw.png",
+                                "table/board_boxes.txt",
+                            },
+                        )
 
                     # 2) --drive-mount-method rclone with NON-EMPTY local data_dir:
                     #    uploads ONLY mahjong_cnn_bundle.zip + rclone.conf, NOT data_set.zip!
@@ -1967,7 +2025,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertIn(str(data5 / "data_set.zip"), err_msg)
             self.assertIn(str(data5), err_msg)
 
-            # Case 6: Nested tile/<class>/ layout alongside table/ ignores table/ in _count_dataset_stats
+            # Case 6: Nested tile/<class>/ layout alongside table/ extracts both tile/ & table/ while ignoring table/ in _count_dataset_stats
             root6 = tmp / "case6" / "content"
             mydrive6 = tmp / "case6" / "drive" / "MyDrive"
             proj6 = mydrive6 / "AI" / "proj"
@@ -1978,6 +2036,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 zf.writestr("tile/1m/a.png", png)
                 zf.writestr("data_set/tile/bad/b.png", png)
                 zf.writestr("table/raw_board.png", png)
+                zf.writestr("table/raw_board_boxes.txt", b"0,0,10,10\n")
             ns6 = _load_remote_helpers(
                 drive_mount_method="drive_mount",
                 drive_data_dir=str(mydrive6 / "AI" / "data_set"),
@@ -1990,7 +2049,33 @@ class TestColabRestApiLauncher(unittest.TestCase):
             work_ds6 = ns6["WORK_DIR"] / "vision_training" / "data_set"
             self.assertTrue((work_ds6 / "tile" / "1m" / "a.png").is_file())
             self.assertTrue((work_ds6 / "tile" / "bad" / "b.png").is_file())
-            self.assertTrue(any("2 dataset images across 2 classes" in line for line in logs6))
+            self.assertTrue((work_ds6 / "table" / "raw_board.png").is_file())
+            self.assertTrue((work_ds6 / "table" / "raw_board_boxes.txt").is_file())
+            self.assertTrue(any("4 dataset files (2 dataset images across 2 classes)" in line for line in logs6))
+
+            # Case 7: Table-only data_set.zip (0 tile images) succeeds and extracts table/ files
+            root7 = tmp / "case7" / "content"
+            mydrive7 = tmp / "case7" / "drive" / "MyDrive"
+            proj7 = mydrive7 / "AI" / "proj"
+            proj7.mkdir(parents=True)
+            root7.mkdir(parents=True)
+            table_zip7 = proj7 / "data_set.zip"
+            with zipfile.ZipFile(table_zip7, "w") as zf:
+                zf.writestr("table/only_board.png", png)
+                zf.writestr("table/only_board_boxes.txt", b"1,2,3,4\n")
+            ns7 = _load_remote_helpers(
+                drive_mount_method="drive_mount",
+                drive_data_dir=str(mydrive7 / "AI" / "data_set"),
+                drive_project_dir=str(proj7),
+                root_dir=root7,
+                mydrive_root=mydrive7,
+            )
+            logs7: list[str] = []
+            ns7["_prepare_dataset"](None, logs7.append, io.StringIO())
+            work_ds7 = ns7["WORK_DIR"] / "vision_training" / "data_set"
+            self.assertTrue((work_ds7 / "table" / "only_board.png").is_file())
+            self.assertTrue((work_ds7 / "table" / "only_board_boxes.txt").is_file())
+            self.assertTrue(any("2 dataset files (0 dataset images across 0 classes)" in line for line in logs7))
 
     def test_notebook_cell3_dataset_zip_helpers_and_zip_slip(self) -> None:
         nb_path = VISION_DIR / "colab_train_cnn.ipynb"
@@ -2048,7 +2133,11 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 zf.writestr("data_set/tile/1p/onep.png", png)
                 zf.writestr("vision_training/data_set/tile/bad/bg.png", png)
                 zf.writestr("table/ignored.png", png)
+                zf.writestr("table/ignored_boxes.txt", b"0,0,5,5\n")
             ns["_extract_dataset_zip"](tile_zip, dest_tile)
+            self.assertTrue((dest_tile / "table" / "ignored.png").is_file())
+            self.assertTrue((dest_tile / "table" / "ignored_boxes.txt").is_file())
+            self.assertEqual(ns["_count_dataset_files"](dest_tile), 5)
             self.assertEqual(ns["_count_dataset_stats"](dest_tile), (3, 3))
 
             evil_zip = tmp / "evil.zip"

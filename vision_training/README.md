@@ -34,7 +34,7 @@ vision_training/
 ├── keepalive_data_set/              # Git 跟踪的独立轻量保活数据集（38 类 × 2 张 = 76 张 PNG，专供 long-keepalive 使用，无需 Google Drive）
 ├── data_set/                        # 本地真实切片与整桌背景目录（图片默认 gitignored，保留 .gitkeep）
 │   ├── tile/                        # 按 37 类 MPSZ + bad 分类存放的单牌切片目录
-│   └── table/                       # 整桌无标注窗口原图与检测框（训练与数据清洗自动忽略此目录）
+│   └── table/                       # 整桌窗口原图与检测框（data_set.zip 整体打包上传，clean_dataset.py 跳过此目录）
 ├── build/                           # start_training.py 生成的 mahjong_cnn_bundle.zip（gitignored）
 └── outputs/                         # 导出的 .pt / .onnx / labels.json / summary / 曲线图（gitignored）
 ```
@@ -234,7 +234,7 @@ python vision_training/train_cnn.py --config vision_training/configs/tpu_100epoc
 | `--target {colab,local}` | `colab` | 执行目标：`colab` 走远程 REST API 调度，`local` 在本机直接启动 `train_cnn.py` |
 | `--config <path>` | **必填**（非 `--list-specs` 时） | JSON 训练配置文件路径 |
 | `--stage <stages>` | `all` | 同 `train_cnn.py`：`all` / `tile` / `detector` / `locator` 或逗号组合 |
-| `--data-dir <dir>` | `vision_training/data_set` | 本地数据集目录（支持 `tile/<class>/` 与直接 `<class>/`，打包自动跳过 `table/`） |
+| `--data-dir <dir>` | `vision_training/data_set` | 本地数据集目录（打包与上传整个 `data_set/`，不区分 `tile/` 与 `table/`，含图片与 `*_boxes.txt` 等标注文件，仅跳过 `.gitkeep` 等占位文件，由训练代码按模型读取对应子目录） |
 | `--build-dir <dir>` | `vision_training/build` | 打包输出目录（存放 `mahjong_cnn_bundle.zip`） |
 | `--output-dir <dir>` | `vision_training/outputs` | 训练结果本地保存目录 |
 | `--package-only` | `False` | 仅打包生成 `mahjong_cnn_bundle.zip`，不执行实际训练 |
