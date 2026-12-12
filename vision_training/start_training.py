@@ -74,8 +74,8 @@ COLAB_CLIENT_AGENT = "mahjongsoul-vision-training/1.0"
 DEFAULT_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 TOKEN_REFRESH_MARGIN_SECONDS = 300
 DEFAULT_RCLONE_REMOTE = "gdrive"
-DEFAULT_DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/data_set"
-DEFAULT_DRIVE_PROJECT_DIR = "/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"
+DEFAULT_DRIVE_DATA_DIR = "MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip"
+DEFAULT_DRIVE_PROJECT_DIR = "/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play"
 DEFAULT_ACCELERATOR_WAIT_INTERVAL = 3.0
 DEFAULT_ACCELERATOR_WAIT_RETRIES = 99  # 1 initial attempt + 99 retries = 100 total attempts
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -419,16 +419,16 @@ def extract_dataset_zip(zip_path: Path, data_dir: Path) -> List[Path]:
 
 
 def normalize_drive_mount_method(raw: Optional[str]) -> str:
-    """Normalize Google Drive mount method ('none', 'drive_mount', or 'rclone')."""
+    """Normalize Google Drive mount method ('none', 'drive_mount', or 'gdrive')."""
     val = str(raw if raw is not None else "none").strip().lower()
     if val in ("none", "off", ""):
         return "none"
     if val in ("drive_mount", "drive.mount", "drive.mount()", "colab"):
         return "drive_mount"
-    if val == "rclone":
-        return "rclone"
+    if val == "gdrive":
+        return "gdrive"
     raise ValueError(
-        f"Unsupported --drive-mount-method: {raw!r} (expected 'none', 'drive_mount', or 'rclone')."
+        f"Unsupported --drive-mount-method: {raw!r} (expected 'none', 'drive_mount', or 'gdrive')."
     )
 
 
@@ -468,7 +468,7 @@ def resolve_rclone_config_path(rclone_config: Optional[Path] = None) -> Path:
             return cand
 
     raise ColabApiError(
-        "No rclone.conf found for --drive-mount-method rclone.\n"
+        "No rclone.conf found for --drive-mount-method gdrive.\n"
         "Configure a Google Drive remote locally first with 'rclone config', "
         "or pass --rclone-config <path> / set RCLONE_CONFIG."
     )
@@ -1931,6 +1931,71 @@ class ColabJupyterClient:
             ws.close()
 
 
+def build_remote_cleanup_script() -> str:
+    """Generate a self-contained pre-upload cleanup script for the Colab runtime.
+
+    Deletes everything under ROOT_DIR (/content) except mounted Google Drive ('drive'
+    and any active mountpoint) before uploading this run's fresh files.
+    Includes a safety guard when ROOT_DIR contains '.git'.
+    """
+    return '''
+import os
+import shutil
+from pathlib import Path
+
+if Path("/content").is_dir():
+    os.chdir("/content")
+    ROOT_DIR = Path("/content")
+else:
+    ROOT_DIR = Path.cwd()
+
+WORK_DIR = ROOT_DIR / "mahjong_cnn_work"
+OUTPUT_ZIP = ROOT_DIR / "mahjong_cnn_outputs.zip"
+
+
+def _remove_path(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
+def _cleanup_content_root():
+    removed = []
+    if not ROOT_DIR.is_dir():
+        return removed
+
+    if (ROOT_DIR / ".git").exists():
+        for target in (
+            WORK_DIR,
+            OUTPUT_ZIP,
+            ROOT_DIR / "mahjong_cnn_bundle.zip",
+            ROOT_DIR / "data_set.zip",
+            ROOT_DIR / "rclone.conf",
+        ):
+            if target.exists() or target.is_symlink():
+                _remove_path(target)
+                removed.append(target.name)
+        return removed
+
+    for entry in sorted(ROOT_DIR.iterdir(), key=lambda p: p.name):
+        if entry.name == "drive":
+            continue
+        if not entry.is_symlink() and entry.is_dir() and os.path.ismount(str(entry)):
+            continue
+        _remove_path(entry)
+        removed.append(entry.name)
+    return removed
+
+
+cleaned = _cleanup_content_root()
+if cleaned:
+    print(f"Pre-upload cleanup removed {len(cleaned)} item(s) under {ROOT_DIR}: {', '.join(cleaned)}", flush=True)
+else:
+    print(f"Pre-upload cleanup: {ROOT_DIR} is already clean.", flush=True)
+'''.strip()
+
+
 def build_remote_training_script(
     config_path: Optional[str],
     stage: str,
@@ -1946,7 +2011,7 @@ def build_remote_training_script(
         raise ValueError("config_path is required when run_remote_tests is False.")
     normalized_stage = format_training_stages(stage)
     norm_mount = normalize_drive_mount_method(drive_mount_method)
-    norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
+    norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "gdrive" else str(rclone_remote).strip().rstrip(":")
     norm_config = str(config_path).strip() if config_path else ""
     norm_variant = str(runtime_variant or "GPU").strip().upper()
     if norm_variant.startswith("VARIANT_"):
@@ -1976,7 +2041,11 @@ DRIVE_DATA_DIR = {str(drive_data_dir).strip()!r}
 DRIVE_PROJECT_DIR = {str(drive_project_dir).strip()!r}
 IMAGE_EXTENSIONS = {{".png", ".jpg", ".jpeg", ".bmp", ".webp"}}
 
-ROOT_DIR = Path("/content") if Path("/content").is_dir() else Path.cwd()
+if Path("/content").is_dir():
+    os.chdir("/content")
+    ROOT_DIR = Path("/content")
+else:
+    ROOT_DIR = Path.cwd()
 BUNDLE_CANDIDATES = []
 for _cand in (
     ROOT_DIR / "mahjong_cnn_bundle.zip",
@@ -2080,9 +2149,20 @@ def _count_dataset_images(root: Path) -> int:
 
 def _resolve_drive_path(raw_path: str) -> Path:
     cleaned = str(raw_path).strip()
-    if cleaned.startswith("/"):
+    if not cleaned:
+        return MYDRIVE_ROOT
+    if cleaned.startswith("/") or Path(cleaned).is_absolute():
         return Path(cleaned)
-    return MYDRIVE_ROOT / cleaned.lstrip("/")
+    norm = cleaned.replace("\\\\", "/").lstrip("/")
+    if norm == "MyDrive" or norm.startswith("MyDrive/"):
+        return DRIVE_MOUNT_ROOT / norm
+    return MYDRIVE_ROOT / norm
+
+
+def _resolve_drive_dataset_zip(drive_data_path: Path) -> Path:
+    if drive_data_path.suffix.lower() == ".zip":
+        return drive_data_path
+    return drive_data_path / "data_set.zip"
 
 
 def _safe_extract_bundle_zip(zip_path: Path, dest_dir: Path) -> int:
@@ -2147,34 +2227,6 @@ def _extract_dataset_zip(zip_path: Path, dest_dir: Path) -> int:
     return extracted
 
 
-def _build_drive_dataset_zip_candidates(drive_project_path: Path, drive_data_path: Path):
-    candidates = [drive_project_path / "data_set.zip"]
-    is_zip_path = drive_data_path.suffix.lower() == ".zip"
-    if is_zip_path:
-        candidates.append(drive_data_path)
-    else:
-        if drive_data_path.name:
-            candidates.append(drive_data_path.with_name(drive_data_path.name + ".zip"))
-        candidates.append(drive_data_path / "data_set.zip")
-    deduped = []
-    for cand in candidates:
-        if cand not in deduped:
-            deduped.append(cand)
-    return deduped
-
-
-def _build_drive_dataset_dir_candidates(drive_project_path: Path, drive_data_path: Path):
-    candidates = []
-    if drive_data_path.suffix.lower() != ".zip":
-        candidates.append(drive_data_path)
-    candidates.append(drive_project_path / "data_set")
-    deduped = []
-    for cand in candidates:
-        if cand not in deduped:
-            deduped.append(cand)
-    return deduped
-
-
 def _mount_google_drive(_log, log_fh):
     global _mounted_rclone_here, _rclone_mount_proc, _staged_rclone_conf
     if DRIVE_MOUNT_METHOD == "none":
@@ -2187,7 +2239,7 @@ def _mount_google_drive(_log, log_fh):
             drive.mount(str(DRIVE_MOUNT_ROOT))
         return None
 
-    # rclone mount mode
+    # gdrive mount mode (internally powered by rclone)
     if not shutil.which("rclone"):
         _log("[rclone] Installing rclone...")
         rc_apt = _run_and_log(
@@ -2274,144 +2326,93 @@ def _mount_google_drive(_log, log_fh):
 def _prepare_dataset(rclone_cfg, _log, log_fh) -> None:
     global _pulled_drive_dataset_zip
     local_data_dir = WORK_DIR / "vision_training" / "data_set"
+    if local_data_dir.exists():
+        shutil.rmtree(local_data_dir)
 
-    # 1) Already populated inside WORK_DIR/vision_training/data_set
+    if DRIVE_MOUNT_METHOD == "none":
+        for local_zip in LOCAL_DATASET_ZIP_CANDIDATES:
+            if local_zip.is_file():
+                _log(f"Found local dataset zip: {{local_zip}}; extracting -> {{local_data_dir}}")
+                _extract_dataset_zip(local_zip, local_data_dir)
+                total_files = _count_dataset_files(local_data_dir)
+                img_count, cls_count = _count_dataset_stats(local_data_dir)
+                _log(
+                    f"Extracted {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
+                    f"from {{local_zip}} -> {{local_data_dir}}"
+                )
+                if total_files > 0:
+                    return
+                raise FileNotFoundError(
+                    f"Local dataset zip contained 0 dataset files: {{local_zip}}"
+                )
+        raise FileNotFoundError(
+            "No local dataset zip found (DRIVE_MOUNT_METHOD='none'). Checked: "
+            + ", ".join(str(p) for p in LOCAL_DATASET_ZIP_CANDIDATES)
+        )
+
+    # Strict Google Drive lookup ONLY at DRIVE_DATA_DIR (no auto-probing or unpacked dir fallback)
+    drive_data_path = _resolve_drive_path(DRIVE_DATA_DIR)
+    drive_zip = _resolve_drive_dataset_zip(drive_data_path)
+    if not drive_zip.is_file():
+        raise FileNotFoundError(
+            f"Google Drive dataset zip not found at configured --drive-data-dir path: {{drive_zip}} "
+            f"(DRIVE_DATA_DIR={{DRIVE_DATA_DIR!r}})."
+        )
+
+    _log(f"Found Google Drive dataset zip: {{drive_zip}}")
+    extract_src = drive_zip
+    pulled_fast = False
+    if DRIVE_MOUNT_METHOD == "gdrive" and rclone_cfg is not None:
+        try:
+            rel_drive = drive_zip.relative_to(MYDRIVE_ROOT).as_posix()
+            _log(
+                f"Pulling dataset zip via rclone copyto: "
+                f"{{RCLONE_REMOTE}}:{{rel_drive}} -> {{STAGED_DATASET_ZIP}}"
+            )
+            rc_pull = _run_and_log(
+                [
+                    "rclone",
+                    "copyto",
+                    f"{{RCLONE_REMOTE}}:{{rel_drive}}",
+                    str(STAGED_DATASET_ZIP),
+                    "--config",
+                    str(rclone_cfg),
+                    "--stats",
+                    "5s",
+                    "--stats-one-line",
+                ],
+                log_fh,
+            )
+            if rc_pull == 0 and STAGED_DATASET_ZIP.is_file():
+                pulled_fast = True
+                extract_src = STAGED_DATASET_ZIP
+                _pulled_drive_dataset_zip = STAGED_DATASET_ZIP
+            else:
+                _log(f"[rclone] copyto returned rc={{rc_pull}}; falling back to direct copy/read.")
+        except ValueError:
+            pulled_fast = False
+    if not pulled_fast:
+        try:
+            _log(f"Copying Google Drive dataset zip: {{drive_zip}} -> {{STAGED_DATASET_ZIP}}")
+            shutil.copy2(drive_zip, STAGED_DATASET_ZIP)
+            extract_src = STAGED_DATASET_ZIP
+            _pulled_drive_dataset_zip = STAGED_DATASET_ZIP
+        except OSError as exc:
+            _log(f"Local copy of {{drive_zip}} skipped ({{exc}}); reading zip directly.")
+            extract_src = drive_zip
+
+    _extract_dataset_zip(extract_src, local_data_dir)
     total_files = _count_dataset_files(local_data_dir)
     img_count, cls_count = _count_dataset_stats(local_data_dir)
+    _log(
+        f"Extracted {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
+        f"from {{drive_zip}} -> {{local_data_dir}}"
+    )
     if total_files > 0:
-        _log(
-            f"Using existing dataset in {{local_data_dir}}: "
-            f"{{total_files}} files ({{img_count}} dataset images across {{cls_count}} classes)."
-        )
         return
-
-    # 2) Local uploaded /content/data_set.zip (e.g. --drive-mount-method none)
-    for local_zip in LOCAL_DATASET_ZIP_CANDIDATES:
-        if local_zip.is_file():
-            _log(f"Found local dataset zip: {{local_zip}}; extracting -> {{local_data_dir}}")
-            _extract_dataset_zip(local_zip, local_data_dir)
-            total_files = _count_dataset_files(local_data_dir)
-            img_count, cls_count = _count_dataset_stats(local_data_dir)
-            _log(
-                f"Extracted {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
-                f"from {{local_zip}} -> {{local_data_dir}}"
-            )
-            if total_files > 0:
-                return
-            _log(f"Warning: {{local_zip}} contained 0 dataset files; continuing search.")
-
-    drive_zip_candidates = []
-    drive_dir_candidates = []
-    if DRIVE_MOUNT_METHOD != "none":
-        drive_project_path = _resolve_drive_path(DRIVE_PROJECT_DIR)
-        drive_data_path = _resolve_drive_path(DRIVE_DATA_DIR)
-        drive_zip_candidates = _build_drive_dataset_zip_candidates(drive_project_path, drive_data_path)
-        drive_dir_candidates = _build_drive_dataset_dir_candidates(drive_project_path, drive_data_path)
-
-        # 3) Mounted Drive data_set.zip candidates BEFORE unpacked Drive directories
-        for drive_zip in drive_zip_candidates:
-            if not drive_zip.is_file():
-                continue
-            _log(f"Found Google Drive dataset zip: {{drive_zip}}")
-            extract_src = drive_zip
-            pulled_fast = False
-            if DRIVE_MOUNT_METHOD == "rclone" and rclone_cfg is not None:
-                try:
-                    rel_drive = drive_zip.relative_to(MYDRIVE_ROOT).as_posix()
-                    _log(
-                        f"Pulling dataset zip via rclone copyto: "
-                        f"{{RCLONE_REMOTE}}:{{rel_drive}} -> {{STAGED_DATASET_ZIP}}"
-                    )
-                    rc_pull = _run_and_log(
-                        [
-                            "rclone",
-                            "copyto",
-                            f"{{RCLONE_REMOTE}}:{{rel_drive}}",
-                            str(STAGED_DATASET_ZIP),
-                            "--config",
-                            str(rclone_cfg),
-                            "--stats",
-                            "5s",
-                            "--stats-one-line",
-                        ],
-                        log_fh,
-                    )
-                    if rc_pull == 0 and STAGED_DATASET_ZIP.is_file():
-                        pulled_fast = True
-                        extract_src = STAGED_DATASET_ZIP
-                        _pulled_drive_dataset_zip = STAGED_DATASET_ZIP
-                    else:
-                        _log(f"[rclone] copyto returned rc={{rc_pull}}; falling back to direct copy/read.")
-                except ValueError:
-                    pulled_fast = False
-            if not pulled_fast:
-                try:
-                    _log(f"Copying Google Drive dataset zip: {{drive_zip}} -> {{STAGED_DATASET_ZIP}}")
-                    shutil.copy2(drive_zip, STAGED_DATASET_ZIP)
-                    extract_src = STAGED_DATASET_ZIP
-                    _pulled_drive_dataset_zip = STAGED_DATASET_ZIP
-                except OSError as exc:
-                    _log(f"Local copy of {{drive_zip}} skipped ({{exc}}); reading zip directly.")
-                    extract_src = drive_zip
-
-            _extract_dataset_zip(extract_src, local_data_dir)
-            total_files = _count_dataset_files(local_data_dir)
-            img_count, cls_count = _count_dataset_stats(local_data_dir)
-            _log(
-                f"Extracted {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
-                f"from {{drive_zip}} -> {{local_data_dir}}"
-            )
-            if total_files > 0:
-                return
-            _log(f"Warning: {{drive_zip}} contained 0 dataset files; checking remaining candidates.")
-
-        # 4) Fallback to unpacked Drive directory candidates
-        src_dir = next((p for p in drive_dir_candidates if _count_dataset_files(p) > 0), None)
-        if src_dir is not None:
-            _log(f"Syncing unpacked dataset from Google Drive: {{src_dir}} -> {{local_data_dir}}")
-            local_data_dir.mkdir(parents=True, exist_ok=True)
-            copied_fast = False
-            if DRIVE_MOUNT_METHOD == "rclone" and rclone_cfg is not None:
-                try:
-                    rel_drive = src_dir.relative_to(MYDRIVE_ROOT).as_posix()
-                    rc_copy = _run_and_log(
-                        [
-                            "rclone",
-                            "copy",
-                            f"{{RCLONE_REMOTE}}:{{rel_drive}}",
-                            str(local_data_dir),
-                            "--config",
-                            str(rclone_cfg),
-                            "--transfers",
-                            "16",
-                            "--checkers",
-                            "16",
-                            "--stats",
-                            "5s",
-                            "--stats-one-line",
-                        ],
-                        log_fh,
-                    )
-                    copied_fast = (rc_copy == 0)
-                except ValueError:
-                    copied_fast = False
-            if not copied_fast:
-                shutil.copytree(src_dir, local_data_dir, dirs_exist_ok=True)
-            total_files = _count_dataset_files(local_data_dir)
-            img_count, cls_count = _count_dataset_stats(local_data_dir)
-            _log(
-                f"Synced {{total_files}} dataset files ({{img_count}} dataset images across {{cls_count}} classes) "
-                f"from {{src_dir}} -> {{local_data_dir}}"
-            )
-            if total_files > 0:
-                return
-
     raise FileNotFoundError(
-        "No dataset files found. Checked:\\n"
-        f"  - extracted dataset dir: {{local_data_dir}}\\n"
-        f"  - local dataset zips: {{', '.join(str(p) for p in LOCAL_DATASET_ZIP_CANDIDATES)}}\\n"
-        f"  - Drive dataset zips: {{', '.join(str(p) for p in drive_zip_candidates) if drive_zip_candidates else '(Drive mount disabled)'}}\\n"
-        f"  - Drive dataset dirs: {{', '.join(str(p) for p in drive_dir_candidates) if drive_dir_candidates else '(Drive mount disabled)'}}"
+        f"Google Drive dataset zip contained 0 dataset files: {{drive_zip}} "
+        f"(DRIVE_DATA_DIR={{DRIVE_DATA_DIR!r}})."
     )
 
 
@@ -3101,16 +3102,16 @@ def run_colab_rest_training(
 
     stage = format_training_stages(stage)
     norm_mount = normalize_drive_mount_method(drive_mount_method)
-    norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "rclone" else str(rclone_remote).strip().rstrip(":")
+    norm_remote = normalize_rclone_remote(rclone_remote) if norm_mount == "gdrive" else str(rclone_remote).strip().rstrip(":")
     rclone_config_path: Optional[Path] = None
-    if norm_mount == "rclone":
+    if norm_mount == "gdrive":
         rclone_config_path = resolve_rclone_config_path(rclone_config)
         validate_rclone_config(rclone_config_path, norm_remote)
     elif norm_mount == "drive_mount":
         print(
             "WARNING: --drive-mount-method drive_mount calls google.colab.drive.mount(), "
             "which requires an interactive Colab browser UI and usually fails in headless REST API runtimes "
-            "(prefer --drive-mount-method rclone for headless runs).",
+            "(prefer --drive-mount-method gdrive for headless runs).",
             file=sys.stderr,
         )
 
@@ -3168,6 +3169,13 @@ def run_colab_rest_training(
         remote_status_path = _join_remote_path(prefix, "mahjong_cnn_work/train_status.json")
         remote_log_path = _join_remote_path(prefix, "mahjong_cnn_work/train.log")
 
+        session_id, kernel_id = jupyter.create_session()
+        print(f"Started remote Jupyter session={session_id}, kernel={kernel_id}")
+
+        print("Running pre-upload cleanup on Colab runtime...")
+        cleanup_script = build_remote_cleanup_script()
+        jupyter.execute_code(kernel_id, session_id, cleanup_script, timeout=min(120.0, timeout))
+
         size_mb = bundle_path.stat().st_size / (1024 * 1024)
         print(f"Uploading {bundle_path.name} ({size_mb:.2f} MB) -> {remote_bundle_path}...")
         jupyter.upload_file(bundle_path, remote_bundle_path)
@@ -3176,17 +3184,14 @@ def run_colab_rest_training(
                 ds_size_mb = dataset_zip_path.stat().st_size / (1024 * 1024)
                 print(f"Uploading {dataset_zip_path.name} ({ds_size_mb:.2f} MB) -> {remote_dataset_path}...")
                 jupyter.upload_file(dataset_zip_path, remote_dataset_path)
-        elif dataset_zip_path is not None:
+        else:
             print(
-                f"Skipping local {dataset_zip_path.name} upload "
+                f"Skipping local data_set.zip upload "
                 f"(dataset will be loaded from mounted Google Drive via '{norm_mount}')."
             )
         if rclone_config_path is not None:
             print(f"Uploading rclone config ({rclone_config_path}) -> {remote_rclone_path}...")
             jupyter.upload_file(rclone_config_path, remote_rclone_path)
-
-        session_id, kernel_id = jupyter.create_session()
-        print(f"Started remote Jupyter session={session_id}, kernel={kernel_id}")
 
         remote_script = build_remote_training_script(
             config_path=config_path,
@@ -3324,7 +3329,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=(
             "Path to JSON training parameter config file passed through to train_cnn.py "
             "(e.g. vision_training/configs/gpu_100epochs.json or vision_training/configs/tpu_100epochs.json; "
-            "no default, required unless --list-specs or --run-remote-tests is used)."
+            "no default, required unless --package-only, --list-specs, or --run-remote-tests is used)."
         ),
     )
     parser.add_argument(
@@ -3354,8 +3359,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--package-only",
         action="store_true",
         help=(
-            "Only build mahjong_cnn_bundle.zip (code/configs), data_set.zip (dataset images), "
-            "and patched colab_train_cnn.ipynb without launching."
+            "Only build mahjong_cnn_bundle.zip (code/configs), data_set.zip (dataset files), "
+            "and colab_train_cnn.ipynb without launching training (does not require --config)."
         ),
     )
     parser.add_argument(
@@ -3456,18 +3461,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--drive-mount-method",
-        choices=("none", "drive_mount", "rclone"),
+        choices=("none", "drive_mount", "gdrive"),
         default=None,
         help=(
-            "Google Drive mount method inside Colab: 'none' (default for REST launcher), "
+            "Google Drive mount method inside Colab: 'none' (default for REST launcher, uploads data_set.zip via Contents API), "
             "'drive_mount' (google.colab.drive.mount() for browser notebooks), or "
-            "'rclone' (headless rclone mount using rclone.conf)."
+            "'gdrive' (headless Google Drive mount via rclone using rclone.conf)."
         ),
     )
     parser.add_argument(
         "--rclone-remote",
         default=DEFAULT_RCLONE_REMOTE,
-        help=f"rclone Google Drive remote name when using --drive-mount-method rclone (default: {DEFAULT_RCLONE_REMOTE}).",
+        help=f"rclone Google Drive remote name when using --drive-mount-method gdrive (default: {DEFAULT_RCLONE_REMOTE}).",
     )
     parser.add_argument(
         "--rclone-config",
@@ -3478,8 +3483,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--drive-data-dir",
         default=DEFAULT_DRIVE_DATA_DIR,
         help=(
-            f"Dataset directory or .zip path on mounted Google Drive "
-            f"(default: {DEFAULT_DRIVE_DATA_DIR}; Drive data_set.zip candidates are checked before unpacked directories)."
+            f"Strict Google Drive dataset .zip path or directory containing data_set.zip "
+            f"(default: {DEFAULT_DRIVE_DATA_DIR}; no auto-probing or unpacked directory fallback)."
         ),
     )
     parser.add_argument(
@@ -3493,21 +3498,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     """Entry point for packaging and launching Mahjong Soul CNN training."""
     args = parse_args(argv)
-    if args.wait_retries < 0:
-        print(
-            f"ERROR: --wait-retries must be >= 0, got: {args.wait_retries}",
-            file=sys.stderr,
-        )
-        return 1
-    if not math.isfinite(args.wait_interval) or args.wait_interval < 0:
-        print(
-            f"ERROR: --wait-interval must be a finite number >= 0, got: {args.wait_interval}",
-            file=sys.stderr,
-        )
-        return 1
     token_file = Path(args.token_file).expanduser() if args.token_file else None
 
-    if args.list_specs:
+    if args.list_specs and not args.package_only:
         try:
             client = _create_rest_client(
                 access_token=args.access_token,
@@ -3521,32 +3514,44 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
-    if args.existing_runtime is not None and not args.existing_runtime.strip():
-        print("ERROR: --existing-runtime must not be empty.", file=sys.stderr)
-        return 1
-    if args.runtime_name is not None and not args.runtime_name.strip():
-        print("ERROR: --runtime-name must not be empty.", file=sys.stderr)
-        return 1
-    if args.existing_runtime and args.runtime_name:
-        print(
-            "ERROR: Cannot specify both --existing-runtime and --runtime-name. "
-            "Pass only one of them.",
-            file=sys.stderr,
-        )
-        return 1
-    if (args.existing_runtime or args.runtime_name) and not args.package_only and args.target != "colab":
-        print(
-            "ERROR: --existing-runtime and --runtime-name require --target colab.",
-            file=sys.stderr,
-        )
-        return 1
-
-    if args.run_remote_tests and not args.package_only and args.target != "colab":
-        print(
-            "ERROR: --run-remote-tests requires --target colab.",
-            file=sys.stderr,
-        )
-        return 1
+    if not args.package_only:
+        if args.wait_retries < 0:
+            print(
+                f"ERROR: --wait-retries must be >= 0, got: {args.wait_retries}",
+                file=sys.stderr,
+            )
+            return 1
+        if not math.isfinite(args.wait_interval) or args.wait_interval < 0:
+            print(
+                f"ERROR: --wait-interval must be a finite number >= 0, got: {args.wait_interval}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.existing_runtime is not None and not args.existing_runtime.strip():
+            print("ERROR: --existing-runtime must not be empty.", file=sys.stderr)
+            return 1
+        if args.runtime_name is not None and not args.runtime_name.strip():
+            print("ERROR: --runtime-name must not be empty.", file=sys.stderr)
+            return 1
+        if args.existing_runtime and args.runtime_name:
+            print(
+                "ERROR: Cannot specify both --existing-runtime and --runtime-name. "
+                "Pass only one of them.",
+                file=sys.stderr,
+            )
+            return 1
+        if (args.existing_runtime or args.runtime_name) and args.target != "colab":
+            print(
+                "ERROR: --existing-runtime and --runtime-name require --target colab.",
+                file=sys.stderr,
+            )
+            return 1
+        if args.run_remote_tests and args.target != "colab":
+            print(
+                "ERROR: --run-remote-tests requires --target colab.",
+                file=sys.stderr,
+            )
+            return 1
 
     try:
         normalized_stage = format_training_stages(args.stage)
@@ -3565,7 +3570,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         remote_config_arcname = resolve_bundle_config_arcname(resolved_config_path, repo_root)
-    elif not args.run_remote_tests:
+    elif not args.package_only and not args.run_remote_tests:
         print(
             "ERROR: Missing required --config argument.\n"
             "Pass a training parameter config JSON file, e.g.:\n"
@@ -3581,47 +3586,54 @@ def main(argv: Optional[List[str]] = None) -> int:
     effective_mount_method = normalize_drive_mount_method(args.drive_mount_method or "none")
     rclone_config = Path(args.rclone_config).expanduser() if args.rclone_config else None
 
-    try:
-        dataset_files = collect_dataset_files(data_dir)
-    except FileNotFoundError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+    need_dataset_zip = bool(
+        args.package_only or (args.target == "colab" and effective_mount_method == "none")
+    )
+    dataset_files: Optional[List[Tuple[Path, str]]] = None
+    if need_dataset_zip:
+        try:
+            dataset_files = collect_dataset_files(data_dir)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
-    if not args.package_only and len(dataset_files) == 0:
-        if args.target == "local" or effective_mount_method == "none":
+        if not args.package_only and len(dataset_files) == 0:
             print(
                 f"ERROR: No dataset files found in '{data_dir}'.\n"
-                "Training requires dataset files under '<data_dir>/tile/<mpsz_class>/*.png', "
-                "'<data_dir>/table/*', or flat '<data_dir>/<mpsz_class>/*.png'.\n"
+                "Training requires dataset files under '<data_dir>/tile/<mpsz_class>/*.png' "
+                "and/or '<data_dir>/table/*'.\n"
                 "Populate vision_training/data_set/ (or pass --data-dir <path>, "
-                "or mount Google Drive with --drive-mount-method rclone).",
+                "or mount Google Drive with --drive-mount-method gdrive).",
                 file=sys.stderr,
             )
             return 1
+    elif args.target == "local" and not data_dir.is_dir():
+        print(f"ERROR: Dataset directory not found: {data_dir}", file=sys.stderr)
+        return 1
 
-    try:
-        norm_remote = (
-            normalize_rclone_remote(args.rclone_remote)
-            if effective_mount_method == "rclone"
-            else str(args.rclone_remote).strip().rstrip(":")
-        )
-        if not args.package_only and args.target == "colab" and effective_mount_method == "rclone":
+    if not args.package_only and args.target == "colab" and effective_mount_method == "gdrive":
+        try:
+            norm_remote = normalize_rclone_remote(args.rclone_remote)
             cfg_path = resolve_rclone_config_path(rclone_config)
             validate_rclone_config(cfg_path, norm_remote)
-    except (ColabApiError, ValueError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        except (ColabApiError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     bundle_path, code_file_count = build_training_bundle(
         repo_root=repo_root,
         build_dir=build_dir,
         config_path=resolved_config_path,
     )
-    dataset_zip_path, dataset_file_count, class_count = build_dataset_zip(
-        data_dir=data_dir,
-        build_dir=build_dir,
-        dataset_files=dataset_files,
-    )
+    dataset_zip_path: Optional[Path] = None
+    dataset_file_count = 0
+    class_count = 0
+    if need_dataset_zip:
+        dataset_zip_path, dataset_file_count, class_count = build_dataset_zip(
+            data_dir=data_dir,
+            build_dir=build_dir,
+            dataset_files=dataset_files,
+        )
     notebook_path = patch_colab_notebook(
         template_path=repo_root / "vision_training" / "colab_train_cnn.ipynb",
         dest_path=build_dir / "colab_train_cnn.ipynb",
@@ -3635,20 +3647,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     bundle_size_mb = bundle_path.stat().st_size / (1024 * 1024)
-    dataset_size_mb = dataset_zip_path.stat().st_size / (1024 * 1024)
     print(
         f"Packaged {code_file_count} code/config files (0 dataset images) -> "
         f"{bundle_path} ({bundle_size_mb:.2f} MB)"
     )
-    if dataset_file_count == 0:
-        print(
-            f"Note: '{data_dir}' contains 0 dataset files; created empty archive -> "
-            f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
-        )
+    if dataset_zip_path is not None:
+        dataset_size_mb = dataset_zip_path.stat().st_size / (1024 * 1024)
+        if dataset_file_count == 0:
+            print(
+                f"Note: '{data_dir}' contains 0 dataset files; created empty archive -> "
+                f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
+            )
+        else:
+            print(
+                f"Packaged {dataset_file_count} dataset files ({class_count} tile classes) -> "
+                f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
+            )
     else:
         print(
-            f"Packaged {dataset_file_count} dataset files ({class_count} tile classes) -> "
-            f"{dataset_zip_path} ({dataset_size_mb:.2f} MB)"
+            f"Skipped data_set.zip packaging (not needed for --target {args.target}, "
+            f"--drive-mount-method {effective_mount_method})."
         )
     print(f"Configured notebook -> {notebook_path}")
 

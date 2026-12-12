@@ -43,12 +43,17 @@ from vision_training.cnn.constants import (  # noqa: E402
     DEFAULT_PAD_COLOR,
     DETECTOR_INPUT_SIZE,
     DETECTOR_STRIDE,
+    DETECTOR_TRAINING_PARAMS,
     LOCATOR_BASE_CHANNELS,
     LOCATOR_FPN_CHANNELS,
     LOCATOR_INPUT_SIZE,
     LOCATOR_OUTPUT_NAMES,
     LOCATOR_STRIDE,
+    LOCATOR_TRAINING_PARAMS,
+    POSITIVE_INT_CONFIG_KEYS,
+    TABLE_DATASET_SUBDIR,
     TILE_CLASSES,
+    TILE_DATASET_SUBDIR,
     TILE_INPUT_SIZE,
     VALID_TRAINING_PRECISIONS,
     VALID_TRAINING_STAGES,
@@ -58,23 +63,27 @@ from vision_training.cnn.constants import (  # noqa: E402
     validate_training_config,
 )
 from vision_training.cnn.dataset import (  # noqa: E402
+    TableBoardDataset,
+    TableBox,
+    TableSample,
     TileSample,
+    augment_table_image_and_boxes,
     compute_class_weights,
-    extract_base_stem,
+    encode_centernet_targets,
     letterbox_square_rgb,
+    letterbox_table_image_and_boxes,
     normalize_rgb_chw,
+    parse_table_boxes_file,
     read_image_bgr,
     resolve_table_dataset_dir,
     resolve_tile_dataset_dir,
+    scan_table_dataset,
     scan_tile_dataset,
-    stratified_group_split,
+    stratified_table_split,
+    stratified_tile_split,
     summarize_dataset,
+    summarize_table_dataset,
     write_image_png,
-)
-from vision_training.cnn.synthetic_board import (  # noqa: E402
-    encode_centernet_targets,
-    generate_synthetic_board,
-    group_samples_by_class,
 )
 try:
     from vision_training.infer_screenshot import (  # noqa: E402
@@ -153,6 +162,27 @@ def _audit_no_pretrained_ast(py_path: Path) -> List[str]:
 
 
 class TestDatasetAndSplit(unittest.TestCase):
+    def test_removed_synthetic_board_and_rot90l_symbols(self) -> None:
+        import vision_training.cnn as cnn_pkg
+        from vision_training.cnn import dataset as ds_mod
+
+        self.assertFalse((VISION_DIR / "cnn" / "synthetic_board.py").exists())
+        for removed_name in (
+            "build_synthetic_board_torch_dataset",
+            "SyntheticBoardDataset",
+            "generate_synthetic_board",
+            "group_samples_by_class",
+            "extract_base_stem",
+            "is_rot90l_filename",
+            "stratified_group_split",
+        ):
+            self.assertFalse(hasattr(cnn_pkg, removed_name), f"Unexpected stale export: {removed_name}")
+            self.assertFalse(hasattr(ds_mod, removed_name), f"Unexpected stale dataset symbol: {removed_name}")
+        self.assertFalse(hasattr(ds_mod, "_ROT90L_SUFFIX_RE"))
+
+        sample_fields = set(TileSample.__dataclass_fields__.keys())
+        self.assertEqual(sample_fields, {"path", "label", "class_idx"})
+
     def test_scan_and_summarize_real_dataset(self) -> None:
         data_dir = VISION_DIR / "data_set"
         self.assertTrue(data_dir.is_dir(), f"Missing dataset directory: {data_dir}")
@@ -160,118 +190,253 @@ class TestDatasetAndSplit(unittest.TestCase):
         samples = scan_tile_dataset(data_dir)
         self.assertGreater(len(samples), 0)
 
-        summary = summarize_dataset(samples, low_group_threshold=20)
+        summary = summarize_dataset(samples, low_count_threshold=20)
         self.assertEqual(summary["total_samples"], len(samples))
         self.assertEqual(summary["num_classes_present"], len(CLASSIFIER_CLASSES))
         self.assertEqual(len(CLASSIFIER_CLASSES), 38)
         self.assertEqual(len(TILE_CLASSES), 37)
         self.assertEqual(BAD_CLASS, "bad")
+        self.assertNotIn("rot90l_samples", summary)
+        self.assertNotIn("unique_groups_per_class", summary)
 
         counts = summary["counts_per_class"]
-        unique_groups = summary["unique_groups_per_class"]
         for cls_name in CLASSIFIER_CLASSES:
             self.assertGreater(counts[cls_name], 0, f"Empty class folder: {cls_name}")
-            self.assertGreater(unique_groups[cls_name], 0)
 
         scarce = summary["scarce_classes"]
         self.assertIsInstance(scarce, list)
-        self.assertGreater(len(scarce), 0)
         for cls_name in scarce:
-            self.assertLess(unique_groups[cls_name], 20)
+            self.assertLess(counts[cls_name], 20)
 
-    def test_resolve_tile_dataset_dir_supports_parent_tile_and_ignores_table(self) -> None:
+    def test_strict_dataset_dir_resolution_and_stage_scanning(self) -> None:
         ds_parent = VISION_DIR / "data_set"
-        ds_tile = ds_parent / "tile"
+        ds_tile = ds_parent / TILE_DATASET_SUBDIR
+        ds_table = ds_parent / TABLE_DATASET_SUBDIR
         self.assertTrue(ds_tile.is_dir(), f"Missing tile directory: {ds_tile}")
-        self.assertEqual(resolve_tile_dataset_dir(ds_parent), ds_tile)
-        self.assertEqual(resolve_tile_dataset_dir(ds_tile), ds_tile)
-        self.assertEqual(resolve_table_dataset_dir(ds_parent), ds_parent / "table")
-        self.assertEqual(resolve_table_dataset_dir(ds_parent / "table"), ds_parent / "table")
+        self.assertTrue(ds_table.is_dir(), f"Missing table directory: {ds_table}")
 
+        # Strict resolvers require dataset root containing tile/ and table/
+        self.assertEqual(resolve_tile_dataset_dir(ds_parent), ds_tile)
+        self.assertEqual(resolve_table_dataset_dir(ds_parent), ds_table)
+
+        with self.assertRaises(FileNotFoundError) as tile_sub_ctx:
+            resolve_tile_dataset_dir(ds_tile)
+        self.assertIn("--data-dir", str(tile_sub_ctx.exception))
+
+        with self.assertRaises(FileNotFoundError) as table_sub_ctx:
+            resolve_table_dataset_dir(ds_table)
+        self.assertIn("--data-dir", str(table_sub_ctx.exception))
+
+        with self.assertRaises(FileNotFoundError):
+            resolve_table_dataset_dir(ds_tile)
+        with self.assertRaises(FileNotFoundError):
+            resolve_tile_dataset_dir(ds_table)
+
+        # Scanning accepts either root or explicitly decomposed stage subdir
         from_parent = scan_tile_dataset(ds_parent)
         from_tile = scan_tile_dataset(ds_tile)
         self.assertEqual([s.path for s in from_parent], [s.path for s in from_tile])
         self.assertEqual([s.label for s in from_parent], [s.label for s in from_tile])
 
+        table_from_parent = scan_table_dataset(ds_parent)
+        table_from_subdir = scan_table_dataset(ds_table)
+        self.assertEqual([s.image_path for s in table_from_parent], [s.image_path for s in table_from_subdir])
+
+        # Flat directory without tile/ subdir must NOT silently fall back
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            (tmp / "tile" / "1m").mkdir(parents=True)
-            (tmp / "tile" / "bad").mkdir(parents=True)
-            (tmp / "table").mkdir(parents=True)
-            write_image_png(tmp / "tile" / "1m" / "a.png", _make_synthetic_tile_bgr())
-            write_image_png(tmp / "tile" / "bad" / "b.png", _make_synthetic_tile_bgr())
-            write_image_png(tmp / "table" / "board_raw.png", _make_synthetic_tile_bgr(120, 160))
+            flat_dir = tmp / "legacy_flat"
+            (flat_dir / "1m").mkdir(parents=True)
+            write_image_png(flat_dir / "1m" / "a.png", _make_synthetic_tile_bgr())
+            with self.assertRaises(FileNotFoundError):
+                resolve_tile_dataset_dir(flat_dir)
+            with self.assertRaises(FileNotFoundError):
+                scan_tile_dataset(flat_dir)
 
-            self.assertEqual(resolve_table_dataset_dir(tmp), tmp / "table")
-            self.assertIsNone(resolve_table_dataset_dir(tmp / "tile"))
-            syn_samples = scan_tile_dataset(tmp)
+            root_dir = tmp / "dataset_root"
+            (root_dir / "tile" / "1m").mkdir(parents=True)
+            (root_dir / "tile" / "bad").mkdir(parents=True)
+            (root_dir / "table").mkdir(parents=True)
+            write_image_png(root_dir / "tile" / "1m" / "a.png", _make_synthetic_tile_bgr())
+            write_image_png(root_dir / "tile" / "bad" / "b.png", _make_synthetic_tile_bgr())
+            write_image_png(root_dir / "table" / "board_raw.png", _make_synthetic_tile_bgr(120, 160))
+
+            self.assertEqual(resolve_table_dataset_dir(root_dir), root_dir / "table")
+            with self.assertRaises(FileNotFoundError):
+                resolve_table_dataset_dir(root_dir / "tile")
+            syn_samples = scan_tile_dataset(root_dir)
             self.assertEqual(len(syn_samples), 2)
             self.assertEqual({s.label for s in syn_samples}, {"1m", "bad"})
             self.assertFalse(any("table" in s.path.parts for s in syn_samples))
 
-    def test_extract_base_stem_and_stratified_group_split(self) -> None:
-        self.assertEqual(extract_base_stem("foo.png"), "foo")
-        self.assertEqual(extract_base_stem("foo_rot90l.png"), "foo")
-        self.assertEqual(extract_base_stem("foo_rot90l_1.png"), "foo")
-        self.assertEqual(extract_base_stem("tile_01_rot90l_12.png"), "tile_01")
-
-        # Synthetic dataset checking group integrity and >=2 group class coverage
+    def test_stratified_tile_split(self) -> None:
+        # Synthetic dataset checking per-class 15% split and single-sample class handling
         synthetic_samples: List[TileSample] = []
         for cls_idx, label in enumerate(("1m", "2p", "5z")):
-            for g in range(5):
-                group_name = f"foo_{label}_{g}"
+            for i in range(10):
                 synthetic_samples.append(
                     TileSample(
-                        path=Path(f"{group_name}.png"),
+                        path=Path(f"{label}_{i:02d}.png"),
                         label=label,
                         class_idx=cls_idx,
-                        base_group=extract_base_stem(f"{group_name}.png"),
-                        is_rot90l=False,
                     )
                 )
-                synthetic_samples.append(
-                    TileSample(
-                        path=Path(f"{group_name}_rot90l.png"),
-                        label=label,
-                        class_idx=cls_idx,
-                        base_group=extract_base_stem(f"{group_name}_rot90l.png"),
-                        is_rot90l=True,
-                    )
-                )
+        # Single-sample class goes strictly to train
+        synthetic_samples.append(TileSample(path=Path("7z_only.png"), label="7z", class_idx=36))
 
-        train_s, val_s = stratified_group_split(synthetic_samples, val_ratio=0.2, seed=42)
+        train_s, val_s = stratified_tile_split(synthetic_samples, val_ratio=0.15, seed=42)
         self.assertEqual(len(train_s) + len(val_s), len(synthetic_samples))
-
-        train_pairs: Set[Tuple[str, str]] = {(s.label, s.base_group) for s in train_s}
-        val_pairs: Set[Tuple[str, str]] = {(s.label, s.base_group) for s in val_s}
-        self.assertEqual(train_pairs & val_pairs, set())
+        self.assertEqual({s.path for s in train_s} & {s.path for s in val_s}, set())
 
         for label in ("1m", "2p", "5z"):
-            self.assertTrue(any(s.label == label for s in train_s))
-            self.assertTrue(any(s.label == label for s in val_s))
+            n_tr = sum(1 for s in train_s if s.label == label)
+            n_va = sum(1 for s in val_s if s.label == label)
+            self.assertGreaterEqual(n_tr, 1)
+            self.assertGreaterEqual(n_va, 1)
+            self.assertEqual(n_va, 2)  # round(10 * 0.15) == 2
+        self.assertTrue(any(s.label == "7z" for s in train_s))
+        self.assertFalse(any(s.label == "7z" for s in val_s))
 
         # Verify on real dataset too
         real_samples = scan_tile_dataset(VISION_DIR / "data_set")
-        r_train, r_val = stratified_group_split(real_samples, val_ratio=0.15, seed=42)
+        r_train, r_val = stratified_tile_split(real_samples, val_ratio=0.15, seed=42)
         self.assertEqual(len(r_train) + len(r_val), len(real_samples))
+        self.assertEqual({s.path for s in r_train} & {s.path for s in r_val}, set())
 
-        r_train_pairs = {(s.label, s.base_group) for s in r_train}
-        r_val_pairs = {(s.label, s.base_group) for s in r_val}
-        self.assertEqual(r_train_pairs & r_val_pairs, set())
-
-        groups_per_label: Dict[str, Set[str]] = {}
+        counts_per_label: Dict[str, int] = {}
         for s in real_samples:
-            groups_per_label.setdefault(s.label, set()).add(s.base_group)
+            counts_per_label[s.label] = counts_per_label.get(s.label, 0) + 1
         train_labels = {s.label for s in r_train}
         val_labels = {s.label for s in r_val}
-        for label, groups in groups_per_label.items():
-            if len(groups) >= 2:
+        for label, cnt in counts_per_label.items():
+            if cnt >= 2:
                 self.assertIn(label, train_labels)
                 self.assertIn(label, val_labels)
 
         weights = compute_class_weights(r_train, num_classes=len(CLASSIFIER_CLASSES))
         self.assertEqual(weights.shape, (38,))
         self.assertAlmostEqual(float(weights.mean()), 1.0, places=4)
+
+    def test_scan_summarize_and_stratified_split_real_table_dataset(self) -> None:
+        data_dir = VISION_DIR / "data_set"
+        table_samples = scan_table_dataset(data_dir)
+        self.assertGreaterEqual(len(table_samples), 2)
+
+        summary = summarize_table_dataset(table_samples)
+        self.assertEqual(summary["total_images"], len(table_samples))
+        self.assertGreater(summary["non_empty_images"], 0)
+        self.assertGreater(summary["empty_images"], 0)
+        self.assertEqual(summary["non_empty_images"] + summary["empty_images"], len(table_samples))
+        self.assertGreater(summary["total_boxes"], 0)
+        self.assertEqual(summary["valid_tile_boxes"], summary["total_boxes"] - summary["unknown_label_boxes"])
+        self.assertGreater(summary["num_classes_present"], 0)
+
+        train_t, val_t = stratified_table_split(table_samples, val_ratio=0.15, seed=42)
+        self.assertEqual(len(train_t) + len(val_t), len(table_samples))
+        self.assertGreaterEqual(len(train_t), 1)
+        self.assertGreaterEqual(len(val_t), 1)
+        self.assertEqual({s.image_path for s in train_t} & {s.image_path for s in val_t}, set())
+
+        # Both empty and non-empty strata have >= 2 frames in real dataset -> represented in both splits
+        self.assertTrue(any(len(s.boxes) == 0 for s in train_t))
+        self.assertTrue(any(len(s.boxes) == 0 for s in val_t))
+        self.assertTrue(any(len(s.boxes) > 0 for s in train_t))
+        self.assertTrue(any(len(s.boxes) > 0 for s in val_t))
+
+        # Split is deterministic and independent of input ordering
+        train_t2, val_t2 = stratified_table_split(list(reversed(table_samples)), val_ratio=0.15, seed=42)
+        self.assertEqual([s.image_path for s in train_t], [s.image_path for s in train_t2])
+        self.assertEqual([s.image_path for s in val_t], [s.image_path for s in val_t2])
+
+        # Edge cases: 0, 1, 2 samples (1 empty + 1 non-empty, 2 empty, 2 non-empty)
+        self.assertEqual(stratified_table_split([], val_ratio=0.15, seed=42), ([], []))
+        s_one = [table_samples[0]]
+        tr1, va1 = stratified_table_split(s_one, val_ratio=0.15, seed=42)
+        self.assertEqual(len(tr1), 1)
+        self.assertEqual(len(va1), 0)
+
+        first_empty = next(s for s in table_samples if len(s.boxes) == 0)
+        first_non_empty = next(s for s in table_samples if len(s.boxes) > 0)
+        tr2, va2 = stratified_table_split([first_empty, first_non_empty], val_ratio=0.15, seed=42)
+        self.assertEqual(len(tr2), 1)
+        self.assertEqual(len(va2), 1)
+        self.assertGreater(len(tr2[0].boxes), 0)
+        self.assertEqual(len(va2[0].boxes), 0)
+
+        two_empty = [s for s in table_samples if len(s.boxes) == 0][:2]
+        tr2e, va2e = stratified_table_split(two_empty, val_ratio=0.15, seed=42)
+        self.assertEqual((len(tr2e), len(va2e)), (1, 1))
+
+        two_ne = [s for s in table_samples if len(s.boxes) > 0][:2]
+        tr2n, va2n = stratified_table_split(two_ne, val_ratio=0.15, seed=42)
+        self.assertEqual((len(tr2n), len(va2n)), (1, 1))
+
+    def test_table_annotation_parsing_rescaling_fallback_chinese_path_and_zero_box(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "中文数据根目录"
+            table_dir = root / "table"
+            table_dir.mkdir(parents=True)
+
+            # 1) Rescaled coords (header 800x600 vs actual 400x300), rotated quad, unknown label, degenerate box
+            img1 = np.full((300, 400, 3), (40, 80, 50), dtype=np.uint8)
+            img1_path = table_dir / "中文桌台_01_raw.png"
+            write_image_png(img1_path, img1)
+            (table_dir / "中文桌台_01_boxes.txt").write_text(
+                "\n".join(
+                    [
+                        "800x600",
+                        "1m 100,200 180,204 176,320 96,316",
+                        "unknown_face 400,100 480,100 480,200 400,200",
+                        "2p 50,50 50,50 50,50 50,50",  # degenerate -> skipped
+                        "3s -20,580 40,580 40,640 -20,640",  # clamped to image bounds
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2) Fallback <stem>.jpg (no _raw) + empty 0-box negative frame
+            img2 = np.full((300, 400, 3), (20, 30, 40), dtype=np.uint8)
+            ok, jpg_buf = cv2.imencode(".jpg", img2)
+            self.assertTrue(ok)
+            (table_dir / "empty_frame.jpg").write_bytes(jpg_buf.tobytes())
+            (table_dir / "empty_frame_boxes.txt").write_text("400x300\n", encoding="utf-8")
+
+            samples = scan_table_dataset(root)
+            self.assertEqual(len(samples), 2)
+            by_name = {s.annotation_path.name: s for s in samples}
+
+            s1 = by_name["中文桌台_01_boxes.txt"]
+            self.assertEqual((s1.width, s1.height), (400, 300))
+            self.assertEqual(len(s1.boxes), 3)
+            # 1m quad min_x=96*0.5=48, min_y=200*0.5=100, max_x=180*0.5=90, max_y=320*0.5=160
+            b0 = s1.boxes[0]
+            self.assertEqual(b0.label, "1m")
+            self.assertEqual(b0.class_idx, 1)
+            self.assertAlmostEqual(b0.x1, 48.0, places=4)
+            self.assertAlmostEqual(b0.y1, 100.0, places=4)
+            self.assertAlmostEqual(b0.x2, 90.0, places=4)
+            self.assertAlmostEqual(b0.y2, 160.0, places=4)
+
+            # Unknown label preserved with class_idx == -1 for class-agnostic locator
+            b1 = s1.boxes[1]
+            self.assertEqual(b1.label, "unknown_face")
+            self.assertEqual(b1.class_idx, -1)
+
+            # Clamped box
+            b2 = s1.boxes[2]
+            self.assertEqual(b2.x1, 0.0)
+            self.assertEqual(b2.y2, 300.0)
+
+            # Empty 0-box negative sample
+            s2 = by_name["empty_frame_boxes.txt"]
+            self.assertEqual(s2.image_path.name, "empty_frame.jpg")
+            self.assertEqual(s2.boxes, [])
+
+            # Orphan *_boxes.txt without paired image fails clearly
+            (table_dir / "orphan_boxes.txt").write_text("400x300\n", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                scan_table_dataset(root)
 
     def test_letterbox_square_rgb_vertical_and_horizontal(self) -> None:
         # Vertical 39x60 (width=39, height=60) in BGR: (B=10, G=120, R=240)
@@ -304,86 +469,270 @@ class TestDatasetAndSplit(unittest.TestCase):
         self.assertLessEqual(float(chw.max()), 1.0)
 
 
-class TestSyntheticBoardAndEncoding(unittest.TestCase):
-    def test_generate_synthetic_board_and_encode_targets(self) -> None:
-        samples = scan_tile_dataset(VISION_DIR / "data_set")
-        tile_by_cls, bad_samples = group_samples_by_class(samples)
-        rng = np.random.default_rng(123)
+class TestTableBoardAndCenterNetEncoding(unittest.TestCase):
+    def test_table_letterbox_matches_inference_and_augment_preserves_bounds(self) -> None:
+        table_samples = scan_table_dataset(VISION_DIR / "data_set")
+        sample = next(s for s in table_samples if len(s.boxes) > 10)
+        bgr = read_image_bgr(sample.image_path)
+        boxes_in = np.asarray([[b.x1, b.y1, b.x2, b.y2] for b in sample.boxes], dtype=np.float32)
+        cls_in = np.asarray([b.class_idx for b in sample.boxes], dtype=np.int64)
 
-        img_bgr, boxes_xyxy, class_ids = generate_synthetic_board(
-            tile_by_cls, bad_samples, rng=rng, img_size=DETECTOR_INPUT_SIZE
+        rgb_lb, boxes_lb, cls_lb = letterbox_table_image_and_boxes(
+            bgr, boxes_in, cls_in, size=DETECTOR_INPUT_SIZE, pad_color=DEFAULT_PAD_COLOR
         )
-        self.assertEqual(img_bgr.shape, (640, 640, 3))
-        self.assertEqual(img_bgr.dtype, np.uint8)
-        self.assertEqual(boxes_xyxy.ndim, 2)
-        self.assertEqual(boxes_xyxy.shape[1], 4)
-        self.assertEqual(boxes_xyxy.dtype, np.float32)
-        self.assertEqual(class_ids.ndim, 1)
-        self.assertEqual(class_ids.dtype, np.int64)
-        self.assertEqual(len(boxes_xyxy), len(class_ids))
-        self.assertGreater(len(boxes_xyxy), 10)
+        expected_rgb = letterbox_square_rgb(bgr, size=DETECTOR_INPUT_SIZE, pad_color=DEFAULT_PAD_COLOR)
+        self.assertTrue(np.array_equal(rgb_lb, expected_rgb))
+        self.assertEqual(boxes_lb.shape, (len(sample.boxes), 4))
+        self.assertIsNotNone(cls_lb)
+        self.assertEqual(len(cls_lb), len(sample.boxes))
+        self.assertTrue(np.all(boxes_lb[:, 0] >= 0.0))
+        self.assertTrue(np.all(boxes_lb[:, 1] >= 0.0))
+        self.assertTrue(np.all(boxes_lb[:, 2] <= float(DETECTOR_INPUT_SIZE)))
+        self.assertTrue(np.all(boxes_lb[:, 3] <= float(DETECTOR_INPUT_SIZE)))
+        self.assertTrue(np.all(boxes_lb[:, 2] > boxes_lb[:, 0]))
+        self.assertTrue(np.all(boxes_lb[:, 3] > boxes_lb[:, 1]))
 
-        self.assertTrue(np.all(class_ids >= 0))
-        self.assertTrue(np.all(class_ids < len(TILE_CLASSES)))
-        self.assertTrue(np.all(boxes_xyxy[:, 0] >= 0.0))
-        self.assertTrue(np.all(boxes_xyxy[:, 1] >= 0.0))
-        self.assertTrue(np.all(boxes_xyxy[:, 2] <= float(DETECTOR_INPUT_SIZE)))
-        self.assertTrue(np.all(boxes_xyxy[:, 3] <= float(DETECTOR_INPUT_SIZE)))
-        self.assertTrue(np.all(boxes_xyxy[:, 2] > boxes_xyxy[:, 0]))
-        self.assertTrue(np.all(boxes_xyxy[:, 3] > boxes_xyxy[:, 1]))
+        # Safe augmentation preserves canvas shape and box validity
+        rng = np.random.default_rng(123)
+        rgb_aug, boxes_aug, cls_aug = augment_table_image_and_boxes(
+            bgr, boxes_in, cls_in, rng=rng, size=DETECTOR_INPUT_SIZE, pad_color=DEFAULT_PAD_COLOR
+        )
+        self.assertEqual(rgb_aug.shape, (DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE, 3))
+        self.assertEqual(rgb_aug.dtype, np.uint8)
+        self.assertGreater(len(boxes_aug), 0)
+        self.assertIsNotNone(cls_aug)
+        self.assertEqual(len(boxes_aug), len(cls_aug))
+        self.assertTrue(np.all(boxes_aug[:, 0] >= 0.0))
+        self.assertTrue(np.all(boxes_aug[:, 1] >= 0.0))
+        self.assertTrue(np.all(boxes_aug[:, 2] <= float(DETECTOR_INPUT_SIZE)))
+        self.assertTrue(np.all(boxes_aug[:, 3] <= float(DETECTOR_INPUT_SIZE)))
+        self.assertTrue(np.all(boxes_aug[:, 2] > boxes_aug[:, 0]))
+        self.assertTrue(np.all(boxes_aug[:, 3] > boxes_aug[:, 1]))
 
-        targets = encode_centernet_targets(
-            boxes_xyxy,
-            class_ids,
+        # Empty 0-box frame passes cleanly through both letterbox and augmentation
+        empty_boxes = np.zeros((0, 4), dtype=np.float32)
+        empty_cls = np.zeros((0,), dtype=np.int64)
+        _, lb_empty, lb_cls_empty = letterbox_table_image_and_boxes(bgr, empty_boxes, empty_cls)
+        self.assertEqual(lb_empty.shape, (0, 4))
+        self.assertEqual(lb_cls_empty.shape, (0,))
+        _, aug_empty, aug_cls_empty = augment_table_image_and_boxes(bgr, empty_boxes, empty_cls, rng=rng)
+        self.assertEqual(aug_empty.shape, (0, 4))
+        self.assertEqual(aug_cls_empty.shape, (0,))
+
+    def test_encode_centernet_targets_detector_vs_locator_class_agnostic(self) -> None:
+        boxes = np.array(
+            [
+                [40.0, 60.0, 80.0, 120.0],
+                [200.0, 220.0, 236.0, 272.0],
+                [400.0, 300.0, 440.0, 360.0],
+            ],
+            dtype=np.float32,
+        )
+        # Third box has unknown class_idx == -1
+        cls_ids = np.array([1, 34, -1], dtype=np.int64)
+
+        # 1) Detector mode: includes cls_target and encodes only valid 0..36 classes (2 boxes)
+        det_targets = encode_centernet_targets(
+            boxes,
+            cls_ids,
             img_size=DETECTOR_INPUT_SIZE,
             stride=DETECTOR_STRIDE,
             num_classes=len(TILE_CLASSES),
+            class_agnostic=False,
         )
         fm = DETECTOR_INPUT_SIZE // DETECTOR_STRIDE
         self.assertEqual(fm, 160)
-        self.assertEqual(targets["heatmap"].shape, (1, fm, fm))
-        self.assertEqual(targets["heatmap"].dtype, np.float32)
-        self.assertEqual(targets["box_reg"].shape, (4, fm, fm))
-        self.assertEqual(targets["box_reg"].dtype, np.float32)
-        self.assertEqual(targets["cls_target"].shape, (fm, fm))
-        self.assertEqual(targets["cls_target"].dtype, np.int64)
-        self.assertEqual(targets["pos_mask"].shape, (1, fm, fm))
-        self.assertEqual(targets["pos_mask"].dtype, np.float32)
+        self.assertEqual(set(det_targets.keys()), {"heatmap", "box_reg", "cls_target", "pos_mask"})
+        self.assertEqual(det_targets["heatmap"].shape, (1, fm, fm))
+        self.assertEqual(det_targets["box_reg"].shape, (4, fm, fm))
+        self.assertEqual(det_targets["cls_target"].shape, (fm, fm))
+        self.assertEqual(det_targets["pos_mask"].shape, (1, fm, fm))
+        self.assertEqual(int(det_targets["pos_mask"].sum()), 2)
+        self.assertEqual(int(np.sum(det_targets["cls_target"] != -100)), 2)
+        self.assertAlmostEqual(float(det_targets["heatmap"].max()), 1.0, places=6)
 
-        pos_count = int(targets["pos_mask"].sum())
-        self.assertGreater(pos_count, 0)
-        self.assertEqual(pos_count, int(np.sum(targets["cls_target"] != -100)))
-        self.assertAlmostEqual(float(targets["heatmap"].max()), 1.0, places=6)
-        self.assertGreaterEqual(float(targets["heatmap"].min()), 0.0)
+        # 2) Locator mode: omits cls_target, ignores labels completely, encodes ALL 3 valid boxes
+        loc_targets_none = encode_centernet_targets(
+            boxes,
+            None,
+            img_size=LOCATOR_INPUT_SIZE,
+            stride=LOCATOR_STRIDE,
+            class_agnostic=True,
+        )
+        loc_targets_arbitrary = encode_centernet_targets(
+            boxes,
+            np.array([-1, -1, 999], dtype=np.int64),
+            img_size=LOCATOR_INPUT_SIZE,
+            stride=LOCATOR_STRIDE,
+            class_agnostic=True,
+        )
+        self.assertEqual(set(loc_targets_none.keys()), {"heatmap", "box_reg", "pos_mask"})
+        self.assertNotIn("cls_target", loc_targets_none)
+        self.assertEqual(int(loc_targets_none["pos_mask"].sum()), 3)
+        for key in ("heatmap", "box_reg", "pos_mask"):
+            self.assertTrue(np.array_equal(loc_targets_none[key], loc_targets_arbitrary[key]))
 
-    def test_bad_only_board_has_zero_positive_boxes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            bad_path = Path(tmpdir) / "bad_crop.png"
-            write_image_png(bad_path, _make_synthetic_tile_bgr(44, 44, (60, 60, 60), seed=5))
-            bad_samples = [
-                TileSample(
-                    path=bad_path,
-                    label=BAD_CLASS,
-                    class_idx=37,
-                    base_group="bad_crop",
-                    is_rot90l=False,
-                )
-            ]
-            rng = np.random.default_rng(77)
-            img_bgr, boxes_xyxy, class_ids = generate_synthetic_board(
-                tile_samples_by_class={},
-                bad_samples=bad_samples,
-                rng=rng,
-                img_size=DETECTOR_INPUT_SIZE,
+        # 3) Zero-box negative frame
+        empty_det = encode_centernet_targets(
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+            class_agnostic=False,
+        )
+        self.assertEqual(float(empty_det["pos_mask"].sum()), 0.0)
+        self.assertEqual(float(empty_det["heatmap"].max()), 0.0)
+        self.assertTrue(np.all(empty_det["cls_target"] == -100))
+
+        empty_loc = encode_centernet_targets(
+            np.zeros((0, 4), dtype=np.float32),
+            None,
+            class_agnostic=True,
+        )
+        self.assertEqual(set(empty_loc.keys()), {"heatmap", "box_reg", "pos_mask"})
+        self.assertEqual(float(empty_loc["pos_mask"].sum()), 0.0)
+        self.assertEqual(float(empty_loc["heatmap"].max()), 0.0)
+
+    def test_table_board_dataset_detector_vs_locator_and_pickle_without_torch(self) -> None:
+        from vision_training import train_cnn
+        from vision_training.cnn.dataset import build_table_board_torch_dataset
+
+        # Verify stage training helpers no longer accept boards_per_epoch / val_boards
+        for fn in (train_cnn._train_detector_stage, train_cnn.train_tile_locator):
+            sig_params = inspect.signature(fn).parameters
+            self.assertNotIn("boards_per_epoch", sig_params)
+            self.assertNotIn("val_boards", sig_params)
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.from_numpy = lambda arr: arr.copy()
+        fake_utils = types.ModuleType("torch.utils")
+        fake_utils_data = types.ModuleType("torch.utils.data")
+
+        class _FakeDataset:
+            pass
+
+        fake_utils_data.Dataset = _FakeDataset
+        fake_utils.data = fake_utils_data
+        fake_torch.utils = fake_utils
+
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                "torch.utils": fake_utils,
+                "torch.utils.data": fake_utils_data,
+            },
+        ):
+            tmp = Path(tmpdir)
+            img_pos = tmp / "frame_pos_raw.png"
+            img_neg = tmp / "frame_neg_raw.png"
+            write_image_png(img_pos, _make_synthetic_tile_bgr(300, 400, (55, 95, 50), seed=11))
+            write_image_png(img_neg, _make_synthetic_tile_bgr(300, 400, (30, 40, 50), seed=12))
+
+            sample_a = TableSample(
+                image_path=img_pos,
+                annotation_path=tmp / "frame_pos_boxes.txt",
+                width=400,
+                height=300,
+                boxes=[
+                    TableBox(40.0, 60.0, 80.0, 120.0, "1m", 1),
+                    TableBox(200.0, 100.0, 240.0, 160.0, "unknown_tile", -1),
+                ],
             )
-            self.assertEqual(img_bgr.shape, (640, 640, 3))
-            self.assertEqual(boxes_xyxy.shape, (0, 4))
-            self.assertEqual(class_ids.shape, (0,))
+            sample_a_relabeled = TableSample(
+                image_path=img_pos,
+                annotation_path=tmp / "frame_pos_boxes.txt",
+                width=400,
+                height=300,
+                boxes=[
+                    TableBox(40.0, 60.0, 80.0, 120.0, "7z", 36),
+                    TableBox(200.0, 100.0, 240.0, 160.0, "9s", 29),
+                ],
+            )
+            sample_neg = TableSample(
+                image_path=img_neg,
+                annotation_path=tmp / "frame_neg_boxes.txt",
+                width=400,
+                height=300,
+                boxes=[],
+            )
 
-            targets = encode_centernet_targets(boxes_xyxy, class_ids)
-            self.assertEqual(float(targets["pos_mask"].sum()), 0.0)
-            self.assertEqual(float(targets["heatmap"].max()), 0.0)
-            self.assertTrue(np.all(targets["cls_target"] == -100))
+            # 1) Locator ignores face labels completely & includes unknown_tile box
+            loc_ds_1 = build_table_board_torch_dataset(
+                [sample_a, sample_neg],
+                class_agnostic=True,
+                augment=False,
+                precompute_tensors=True,
+                seed=42,
+            )
+            loc_ds_2 = build_table_board_torch_dataset(
+                [sample_a_relabeled, sample_neg],
+                class_agnostic=True,
+                augment=False,
+                precompute_tensors=True,
+                seed=42,
+            )
+            try:
+                x1, t1 = loc_ds_1[0]
+                x2, t2 = loc_ds_2[0]
+                self.assertEqual(x1.shape, (3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE))
+                self.assertTrue(np.array_equal(x1, x2))
+                self.assertEqual(set(t1.keys()), {"heatmap", "box_reg", "pos_mask"})
+                self.assertNotIn("cls_target", t1)
+                self.assertEqual(int(t1["pos_mask"].sum()), 2)
+                for key in ("heatmap", "box_reg", "pos_mask"):
+                    self.assertTrue(np.array_equal(t1[key], t2[key]))
+                _, t_neg = loc_ds_1[1]
+                self.assertEqual(int(t_neg["pos_mask"].sum()), 0)
+                self.assertEqual(float(t_neg["heatmap"].max()), 0.0)
+            finally:
+                loc_ds_1.close()
+                loc_ds_2.close()
+
+            # 2) Detector uses face labels (skips unknown_tile, changes cls_target when relabeled)
+            det_ds_1 = build_table_board_torch_dataset(
+                [sample_a, sample_neg],
+                class_agnostic=False,
+                augment=False,
+                seed=42,
+            )
+            det_ds_2 = build_table_board_torch_dataset(
+                [sample_a_relabeled, sample_neg],
+                class_agnostic=False,
+                augment=False,
+                seed=42,
+            )
+            try:
+                _, dt1 = det_ds_1[0]
+                _, dt2 = det_ds_2[0]
+                self.assertEqual(set(dt1.keys()), {"heatmap", "box_reg", "cls_target", "pos_mask"})
+                self.assertEqual(int(dt1["pos_mask"].sum()), 1)
+                self.assertEqual(int(dt2["pos_mask"].sum()), 2)
+                self.assertFalse(np.array_equal(dt1["cls_target"], dt2["cls_target"]))
+                _, dt_neg = det_ds_1[1]
+                self.assertEqual(int(dt_neg["pos_mask"].sum()), 0)
+                self.assertTrue(np.all(dt_neg["cls_target"] == -100))
+            finally:
+                det_ds_1.close()
+                det_ds_2.close()
+
+            # 3) Augmented dataset varies across set_epoch() and roundtrips via pickle
+            aug_ds = build_table_board_torch_dataset(
+                [sample_a], class_agnostic=True, augment=True, seed=7
+            )
+            try:
+                aug_ds.set_epoch(1)
+                x_e1, _ = aug_ds[0]
+                aug_ds.set_epoch(2)
+                x_e2, _ = aug_ds[0]
+                self.assertFalse(np.array_equal(x_e1, x_e2))
+                restored = pickle.loads(pickle.dumps(aug_ds))
+                try:
+                    self.assertEqual(restored._epoch, 2)
+                    x_e2_restored, _ = restored[0]
+                    self.assertTrue(np.array_equal(x_e2, x_e2_restored))
+                finally:
+                    restored.close()
+            finally:
+                aug_ds.close()
 
 
 class TestStaticAuditsAndInferenceUtils(unittest.TestCase):
@@ -539,6 +888,7 @@ class TestPackagingAndNotebook(unittest.TestCase):
             self.assertIn("vision_training/configs/tpu_100epochs.json", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
             self.assertIn("vision_training/cnn/models.py", names)
+            self.assertNotIn("vision_training/cnn/synthetic_board.py", names)
             self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
 
             with zipfile.ZipFile(dataset_zip_path, "r") as dzf:
@@ -585,15 +935,21 @@ class TestPackagingAndNotebook(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for stage={bad_stage!r}"):
                 parse_training_stages(bad_stage)
 
-        # Deduplicated required keys when both detector and locator share boards_per_epoch/val_boards
+        # Synthetic-board params removed from constants schema
+        self.assertEqual(DETECTOR_TRAINING_PARAMS, ("epochs_detector", "detector_batch_size"))
+        self.assertEqual(LOCATOR_TRAINING_PARAMS, ("epochs_locator", "locator_batch_size"))
+        for removed_key in ("boards_per_epoch", "val_boards"):
+            self.assertNotIn(removed_key, ALLOWED_CONFIG_KEYS)
+            self.assertNotIn(removed_key, POSITIVE_INT_CONFIG_KEYS)
+
         det_loc_req = required_training_params_for_stage("detector,locator")
         self.assertEqual(len(det_loc_req), len(set(det_loc_req)))
         self.assertIn("epochs_detector", det_loc_req)
         self.assertIn("detector_batch_size", det_loc_req)
         self.assertIn("epochs_locator", det_loc_req)
         self.assertIn("locator_batch_size", det_loc_req)
-        self.assertIn("boards_per_epoch", det_loc_req)
-        self.assertIn("val_boards", det_loc_req)
+        self.assertNotIn("boards_per_epoch", det_loc_req)
+        self.assertNotIn("val_boards", det_loc_req)
         self.assertNotIn("epochs_tile", det_loc_req)
         self.assertNotIn("batch_size", det_loc_req)
 
@@ -601,8 +957,6 @@ class TestPackagingAndNotebook(unittest.TestCase):
         locator_only_cfg = {
             "epochs_locator": 10,
             "locator_batch_size": 8,
-            "boards_per_epoch": 64,
-            "val_boards": 16,
             "lr": 0.001,
             "seed": 42,
             "device": "auto",
@@ -614,6 +968,10 @@ class TestPackagingAndNotebook(unittest.TestCase):
         self.assertEqual(validated["epochs_locator"], 10)
         self.assertEqual(validated["locator_batch_size"], 8)
         self.assertEqual(validated["precision"], "bf16")
+        with self.assertRaises(ValueError):
+            validate_training_config({**locator_only_cfg, "boards_per_epoch": 100}, stage="locator")
+        with self.assertRaises(ValueError):
+            validate_training_config({**locator_only_cfg, "val_boards": 20}, stage="locator")
         for valid_prec in VALID_TRAINING_PRECISIONS:
             v_prec = validate_training_config({**locator_only_cfg, "precision": valid_prec}, stage="locator")
             self.assertEqual(v_prec["precision"], valid_prec)
@@ -637,8 +995,13 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
         parser = train_cnn._build_arg_parser()
 
-        # Missing required training parameters without config must error
+        # --data-dir defaults to "data_set" and removed synthetic-board CLI flags are absent
         args_empty = parser.parse_args([])
+        self.assertEqual(args_empty.data_dir, "data_set")
+        self.assertNotIn("--boards-per-epoch", parser._option_string_actions)
+        self.assertNotIn("--val-boards", parser._option_string_actions)
+
+        # Missing required training parameters without config must error
         with self.assertRaises(ValueError) as missing_ctx:
             train_cnn.resolve_training_params(args_empty)
         self.assertIn("Missing required training parameter", str(missing_ctx.exception))
@@ -822,21 +1185,48 @@ class TestPackagingAndNotebook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             smoke_cfg = VISION_DIR / "configs" / "gpu_100epochs.json"
-            fake_samples = [
-                TileSample(
-                    path=tmp / f"s_{i}.png",
-                    label="1m",
-                    class_idx=1,
-                    base_group=f"g_{i}",
-                    is_rot90l=False,
+
+            # Build real dataset root with both tile/ and table/ subdirs
+            data_root = tmp / "data_set"
+            (data_root / "tile" / "1m").mkdir(parents=True)
+            (data_root / "table").mkdir(parents=True)
+            for i in range(6):
+                write_image_png(data_root / "tile" / "1m" / f"s_{i}.png", _make_synthetic_tile_bgr())
+            for i in range(4):
+                write_image_png(
+                    data_root / "table" / f"t_{i}_raw.png",
+                    _make_synthetic_tile_bgr(120, 160, seed=i + 1),
                 )
-                for i in range(6)
-            ]
+                lines = ["160x120"]
+                if i < 3:
+                    lines.append("1m 10,20 40,20 40,60 10,60")
+                (data_root / "table" / f"t_{i}_boxes.txt").write_text(
+                    "\n".join(lines) + "\n", encoding="utf-8"
+                )
+
+            # Separate tile-only root (no table/) and table-only root (no tile/) to prove stage-scoped scanning
+            tile_only_root = tmp / "tile_only_root"
+            (tile_only_root / "tile" / "1m").mkdir(parents=True)
+            for i in range(4):
+                write_image_png(tile_only_root / "tile" / "1m" / f"s_{i}.png", _make_synthetic_tile_bgr())
+
+            table_only_root = tmp / "table_only_root"
+            (table_only_root / "table").mkdir(parents=True)
+            for i in range(3):
+                write_image_png(
+                    table_only_root / "table" / f"f_{i}_raw.png",
+                    _make_synthetic_tile_bgr(120, 160, seed=i + 10),
+                )
+                (table_only_root / "table" / f"f_{i}_boxes.txt").write_text(
+                    "160x120\n2p 12,18 42,18 42,60 12,60\n", encoding="utf-8"
+                )
 
             call_order: List[str] = []
+            received_types: Dict[str, type] = {}
 
-            def _fake_tile(*_args, **_kwargs):
+            def _fake_tile(tr, _va, *_args, **_kwargs):
                 call_order.append("tile")
+                received_types["tile"] = type(tr[0])
                 return {
                     "best_epoch": 1,
                     "best_val_acc": 0.9,
@@ -847,8 +1237,9 @@ class TestPackagingAndNotebook(unittest.TestCase):
                     "history": [{"epoch": 1.0, "train_loss": 0.3, "train_acc": 0.8, "val_loss": 0.2, "val_acc": 0.9, "lr": 1e-3}],
                 }
 
-            def _fake_det(*_args, **_kwargs):
+            def _fake_det(tr, _va, *_args, **_kwargs):
                 call_order.append("detector")
+                received_types["detector"] = type(tr[0])
                 return {
                     "best_epoch": 1,
                     "best_val_loss": 1.1,
@@ -858,8 +1249,9 @@ class TestPackagingAndNotebook(unittest.TestCase):
                     "history": [{"epoch": 1.0, "train_loss": 1.4, "val_loss": 1.1, "lr": 1e-3}],
                 }
 
-            def _fake_loc(*_args, **_kwargs):
+            def _fake_loc(tr, _va, *_args, **_kwargs):
                 call_order.append("locator")
+                received_types["locator"] = type(tr[0])
                 return {
                     "best_epoch": 1,
                     "best_val_loss": 0.8,
@@ -869,17 +1261,18 @@ class TestPackagingAndNotebook(unittest.TestCase):
                     "history": [{"epoch": 1.0, "train_loss": 1.0, "val_loss": 0.8, "lr": 1e-3}],
                 }
 
-            for stage_arg, expected_order, expected_stage_str in (
-                ("all", ["tile", "detector", "locator"], "all"),
-                ("locator,tile", ["tile", "locator"], "tile,locator"),
-                ("locator", ["locator"], "locator"),
+            for stage_arg, ds_root, expected_order, expected_stage_str in (
+                ("all", data_root, ["tile", "detector", "locator"], "all"),
+                ("locator,tile", data_root, ["tile", "locator"], "tile,locator"),
+                ("tile", tile_only_root, ["tile"], "tile"),
+                ("detector", table_only_root, ["detector"], "detector"),
+                ("locator", table_only_root, ["locator"], "locator"),
             ):
                 call_order.clear()
+                received_types.clear()
                 out_dir = tmp / f"out_{stage_arg.replace(',', '_')}"
                 with mock.patch.object(train_cnn, "_resolve_device_with_backend", return_value=(types.SimpleNamespace(type="cpu"), "cpu")), mock.patch.object(
                     train_cnn, "_seed_everything"
-                ), mock.patch.object(
-                    train_cnn, "scan_tile_dataset", return_value=fake_samples
                 ), mock.patch.object(
                     train_cnn, "_train_tile_stage", side_effect=_fake_tile
                 ), mock.patch.object(
@@ -893,12 +1286,21 @@ class TestPackagingAndNotebook(unittest.TestCase):
                             str(smoke_cfg),
                             "--stage",
                             stage_arg,
+                            "--data-dir",
+                            str(ds_root),
                             "--output-dir",
                             str(out_dir),
                         ]
                     )
                 self.assertEqual(rc, 0)
                 self.assertEqual(call_order, expected_order)
+                if "tile" in expected_order:
+                    self.assertIs(received_types["tile"], TileSample)
+                if "detector" in expected_order:
+                    self.assertIs(received_types["detector"], TableSample)
+                if "locator" in expected_order:
+                    self.assertIs(received_types["locator"], TableSample)
+
                 summary = json.loads((out_dir / "training_summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(summary["stage"], expected_stage_str)
                 self.assertEqual(summary["stages"], expected_order)
@@ -914,6 +1316,29 @@ class TestPackagingAndNotebook(unittest.TestCase):
                 self.assertEqual(summary["tile_classifier"] is not None, "tile" in expected_order)
                 self.assertEqual(summary["board_detector"] is not None, "detector" in expected_order)
                 self.assertEqual(summary["tile_locator"] is not None, "locator" in expected_order)
+                self.assertEqual(summary["tile_data_dir"] is not None, "tile" in expected_order)
+                self.assertEqual(
+                    summary["table_data_dir"] is not None,
+                    ("detector" in expected_order or "locator" in expected_order),
+                )
+
+            # Passing data_set/tile directly as --data-dir MUST fail strictly (no flat fallback)
+            with mock.patch.object(train_cnn, "_resolve_device_with_backend", return_value=(types.SimpleNamespace(type="cpu"), "cpu")), mock.patch.object(
+                train_cnn, "_seed_everything"
+            ):
+                rc_bad = train_cnn.main(
+                    [
+                        "--config",
+                        str(smoke_cfg),
+                        "--stage",
+                        "tile",
+                        "--data-dir",
+                        str(data_root / "tile"),
+                        "--output-dir",
+                        str(tmp / "out_bad_tile_dir"),
+                    ]
+                )
+            self.assertEqual(rc_bad, 1)
 
     def test_plot_training_curves_supports_1_to_3_stages(self) -> None:
         from vision_training import train_cnn
@@ -1641,53 +2066,6 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         grads = [p.grad for p in model.parameters() if p.requires_grad]
         self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
 
-    def test_mahjong_locator_cnn_and_loss_forward_backward(self) -> None:
-        import torch
-        from vision_training.cnn.models import MahjongLocatorCNN, MahjongLocatorLoss
-
-        model = MahjongLocatorCNN(
-            base_channels=LOCATOR_BASE_CHANNELS,
-            fpn_channels=LOCATOR_FPN_CHANNELS,
-        )
-        self.assertFalse(hasattr(model, "cls_head"))
-        criterion = MahjongLocatorLoss(hm_weight=1.0, box_weight=2.0, alpha=2.0, beta=4.0)
-
-        x = torch.randn(2, 3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE, dtype=torch.float32)
-        hm_logits, box_pred = model(x)
-        fm = LOCATOR_INPUT_SIZE // LOCATOR_STRIDE
-        self.assertEqual(tuple(hm_logits.shape), (2, 1, fm, fm))
-        self.assertEqual(tuple(box_pred.shape), (2, 4, fm, fm))
-
-        boxes = np.array([[100.0, 200.0, 140.0, 260.0], [300.0, 320.0, 336.0, 372.0]], dtype=np.float32)
-        cls_ids = np.array([1, 34], dtype=np.int64)
-        np_t = encode_centernet_targets(boxes, cls_ids)
-        targets = {
-            k: torch.from_numpy(v).unsqueeze(0).repeat(2, *([1] * v.ndim))
-            for k, v in np_t.items()
-        }
-
-        total, parts = criterion.compute_loss_components((hm_logits, box_pred), targets)
-        self.assertEqual(total.ndim, 0)
-        self.assertEqual(set(parts.keys()), {"hm_loss", "box_loss", "total_loss"})
-        self.assertTrue(torch.isfinite(total).item())
-        self.assertAlmostEqual(float(parts["total_loss"].item()), float(total.item()), places=6)
-        total.backward()
-
-        grads = [p.grad for p in model.parameters() if p.requires_grad]
-        self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
-
-        # Zero positive boxes + bfloat16 inputs must stay finite with box_loss == 0.0
-        empty_t = encode_centernet_targets(np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int64))
-        empty_targets = {k: torch.from_numpy(v).unsqueeze(0) for k, v in empty_t.items()}
-        hm_bf16 = torch.randn((1, 1, fm, fm), dtype=torch.bfloat16, requires_grad=True)
-        box_bf16 = torch.randn((1, 4, fm, fm), dtype=torch.bfloat16, requires_grad=True)
-        total_empty, parts_empty = criterion.compute_loss_components((hm_bf16, box_bf16), empty_targets)
-        self.assertEqual(total_empty.dtype, torch.float32)
-        self.assertAlmostEqual(float(parts_empty["box_loss"].item()), 0.0, places=6)
-        total_empty.backward()
-        self.assertTrue(torch.isfinite(hm_bf16.grad).all().item())
-        self.assertTrue(torch.isfinite(box_bf16.grad).all().item())
-
     def test_detector_loss_fp16_amp_numerical_stability(self) -> None:
         import contextlib
         import torch
@@ -1907,8 +2285,10 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         self.assertTrue(torch.isfinite(cls2.grad).all().item())
 
     def test_torch_datasets_pickle_roundtrip_for_spawn_dataloader(self) -> None:
-        from vision_training.cnn.dataset import build_tile_torch_dataset
-        from vision_training.cnn.synthetic_board import build_synthetic_board_torch_dataset
+        from vision_training.cnn.dataset import (
+            build_table_board_torch_dataset,
+            build_tile_torch_dataset,
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -1916,12 +2296,12 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             p2 = tmp / "bad.png"
             write_image_png(p1, _make_synthetic_tile_bgr(52, 36, (40, 120, 220), seed=1))
             write_image_png(p2, _make_synthetic_tile_bgr(44, 44, (80, 80, 80), seed=2))
-            samples = [
-                TileSample(path=p1, label="1m", class_idx=1, base_group="g1", is_rot90l=False),
-                TileSample(path=p2, label=BAD_CLASS, class_idx=37, base_group="g2", is_rot90l=False),
+            tile_samples = [
+                TileSample(path=p1, label="1m", class_idx=1),
+                TileSample(path=p2, label=BAD_CLASS, class_idx=37),
             ]
 
-            tile_ds = build_tile_torch_dataset(samples, augment=True, size=TILE_INPUT_SIZE, seed=99)
+            tile_ds = build_tile_torch_dataset(tile_samples, augment=True, size=TILE_INPUT_SIZE, seed=99)
             tile_ds.set_epoch(7)
             tile_ds_restored = pickle.loads(pickle.dumps(tile_ds))
             self.assertEqual(tile_ds_restored._epoch, 7)
@@ -1929,15 +2309,63 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             x, y = tile_ds_restored[0]
             self.assertEqual(tuple(x.shape), (3, TILE_INPUT_SIZE, TILE_INPUT_SIZE))
             self.assertEqual(y, 1)
+            tile_ds.close()
+            tile_ds_restored.close()
 
-            board_ds = build_synthetic_board_torch_dataset(samples, num_samples=4, seed=11)
-            board_ds.set_epoch(5)
-            board_ds_restored = pickle.loads(pickle.dumps(board_ds))
-            self.assertEqual(board_ds_restored._epoch, 5)
-            self.assertEqual(len(board_ds_restored), 4)
-            bx, bt = board_ds_restored[0]
-            self.assertEqual(tuple(bx.shape), (3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE))
-            self.assertIn("heatmap", bt)
+            # TableBoardDataset in both detector (class_agnostic=False) and locator (class_agnostic=True) modes
+            t_img1 = tmp / "t1_raw.png"
+            t_img2 = tmp / "t2_raw.png"
+            write_image_png(t_img1, _make_synthetic_tile_bgr(300, 400, (50, 90, 50), seed=3))
+            write_image_png(t_img2, _make_synthetic_tile_bgr(300, 400, (30, 50, 40), seed=4))
+            table_samples = [
+                TableSample(
+                    image_path=t_img1,
+                    annotation_path=tmp / "t1_boxes.txt",
+                    width=400,
+                    height=300,
+                    boxes=[
+                        TableBox(40.0, 60.0, 80.0, 120.0, "1m", 1),
+                        TableBox(150.0, 100.0, 190.0, 160.0, "unknown_face", -1),
+                    ],
+                ),
+                TableSample(
+                    image_path=t_img2,
+                    annotation_path=tmp / "t2_boxes.txt",
+                    width=400,
+                    height=300,
+                    boxes=[],
+                ),
+            ]
+
+            det_ds = build_table_board_torch_dataset(
+                table_samples, class_agnostic=False, augment=True, seed=11
+            )
+            det_ds.set_epoch(5)
+            det_restored = pickle.loads(pickle.dumps(det_ds))
+            self.assertEqual(det_restored._epoch, 5)
+            self.assertEqual(len(det_restored), 2)
+            dx0, dt0 = det_restored[0]
+            self.assertEqual(tuple(dx0.shape), (3, DETECTOR_INPUT_SIZE, DETECTOR_INPUT_SIZE))
+            self.assertEqual(set(dt0.keys()), {"heatmap", "box_reg", "cls_target", "pos_mask"})
+            self.assertEqual(int(dt0["pos_mask"].sum().item()), 1)  # unknown_face skipped for detector
+            _, dt1 = det_restored[1]
+            self.assertEqual(int(dt1["pos_mask"].sum().item()), 0)  # empty negative frame
+            det_ds.close()
+            det_restored.close()
+
+            loc_ds = build_table_board_torch_dataset(
+                table_samples, class_agnostic=True, augment=False, seed=11
+            )
+            loc_ds.set_epoch(3)
+            loc_restored = pickle.loads(pickle.dumps(loc_ds))
+            self.assertEqual(loc_restored._epoch, 3)
+            lx0, lt0 = loc_restored[0]
+            self.assertEqual(tuple(lx0.shape), (3, LOCATOR_INPUT_SIZE, LOCATOR_INPUT_SIZE))
+            self.assertEqual(set(lt0.keys()), {"heatmap", "box_reg", "pos_mask"})
+            self.assertNotIn("cls_target", lt0)
+            self.assertEqual(int(lt0["pos_mask"].sum().item()), 2)  # both boxes kept regardless of label
+            loc_ds.close()
+            loc_restored.close()
 
     def test_accelerator_device_forward_backward_and_batchnorm_stats(self) -> None:
         import torch

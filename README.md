@@ -169,9 +169,9 @@ mahjongsoul-WhatShould-I-Play/
 │   ├── start_training.py         # 本地 / Colab REST API 统一训练启动与打包调度脚本
 │   ├── colab_runtime_manager.py  # Colab 算力单例守护进程管理工具（抢占、官方保活、长效训练保活、状态查询与退出清理）
 │   ├── clean_dataset.py          # 数据集清洗工具（视觉相似度去重与逆时针 90° 横置增强）
-│   ├── keepalive_data_set/       # Git 跟踪的独立轻量保活数据集（38 类 76 张 PNG，专供 long-keepalive 使用）
+│   ├── keepalive_data_set/       # Git 跟踪的独立轻量保活数据集（与 data_set/ 结构一致：tile/ 38 类 76 张 PNG + table/ 6 帧真实整桌截图与 *_boxes.txt，专供 long-keepalive 使用）
 │   ├── test/                     # vision_training 单元与流水线测试目录
-│   └── data_set/                 # 本地训练数据集根目录（tile/ 存放 37 种 MPSZ + bad 切片，table/ 存放整桌原图，图片默认 gitignored）
+│   └── data_set/                 # 本地训练数据集根目录（tile/ 存放 37 种 MPSZ + bad 切片供 tile 训练，table/ 存放真实整桌原图与 *_boxes.txt 供 detector/locator 训练，图片默认 gitignored）
 ├── pyproject.toml                # 项目元数据与依赖定义
 ├── requirements.txt              # pip 依赖清单
 ├── uv.lock                       # uv 依赖锁文件

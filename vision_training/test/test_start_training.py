@@ -93,13 +93,18 @@ class _LoopbackKernelWsServer:
         expected_token: str,
         *,
         fail_execution: bool = False,
+        fail_on_substring: str | None = None,
         stdout_text: str = "Training epoch 1/1\n",
+        event_log: list[tuple[str, str]] | None = None,
     ) -> None:
         self.expected_token = expected_token
         self.fail_execution = fail_execution
+        self.fail_on_substring = fail_on_substring
         self.stdout_text = stdout_text
+        self.event_log = event_log
         self.received_headers: dict[str, str] = {}
         self.received_code: str = ""
+        self.received_codes: list[str] = []
         self.pong_payloads: list[bytes] = []
 
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -165,6 +170,10 @@ class _LoopbackKernelWsServer:
             req_msg = json.loads(payload.decode("utf-8"))
             msg_id = req_msg["header"]["msg_id"]
             self.received_code = req_msg["content"]["code"]
+            self.received_codes.append(self.received_code)
+            if self.event_log is not None:
+                kind = "cleanup" if "_cleanup_content_root" in self.received_code else "train"
+                self.event_log.append(("EXEC", kind))
 
             # 1) Send a PING to verify client automatically replies with PONG
             _ws_send_server_frame(conn, 0x9, b"hb")
@@ -185,7 +194,10 @@ class _LoopbackKernelWsServer:
             _ws_send_server_frame(conn, 0x0, stream_msg[mid:], fin=True)
 
             # 3) Send execute_reply (or error) and idle status
-            if self.fail_execution:
+            should_fail = self.fail_execution and (
+                self.fail_on_substring is None or self.fail_on_substring in self.received_code
+            )
+            if should_fail:
                 err_msg = json.dumps(
                     {
                         "header": {"msg_id": "srv-2", "msg_type": "error"},
@@ -367,6 +379,7 @@ class _MockColabState:
         self.proxy_token = initial_token
         self.refreshed_token = "proxy-tok-2"
         self.calls: list[tuple[str, str, dict[str, str]]] = []
+        self.event_log: list[tuple[str, str]] = []
         self.created_runtimes: list[str] = []
         self.created_runtime_bodies: list[dict] = []
         self.deleted_runtimes: list[str] = []
@@ -679,6 +692,7 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 if hdrs.get("x-colab-runtime-proxy-token") != state.proxy_token:
                     self._send_json(401, {"error": {"message": "unauthorized"}})
                     return
+                state.event_log.append(("SESSION", "create"))
                 self._send_json(
                     200,
                     {
@@ -724,6 +738,7 @@ def _make_mock_colab_server(state: _MockColabState) -> ThreadingHTTPServer:
                 entries.append((chunk, raw))
                 if chunk is None or chunk == -1:
                     state.assembled_files[rel] = b"".join(part for _, part in entries)
+                    state.event_log.append(("UPLOAD", rel))
                 self._send_json(200, {"path": rel, "type": "file"})
                 return
 
@@ -930,6 +945,52 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     set(dzf.namelist()),
                     {"table/board_raw.png", "table/board_boxes.txt"},
                 )
+
+            # --package-only WITHOUT --config succeeds, emits all 3 files, leaves notebook TRAIN_CONFIG untouched,
+            # and ignores training-only parameters (e.g. bad --wait-retries, conflicting runtime flags, gdrive without rclone.conf)
+            no_cfg_build = tmp / "no_cfg_build"
+            with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.dict(
+                os.environ, {"RCLONE_CONFIG": "", "APPDATA": ""}, clear=False
+            ), mock.patch("vision_training.start_training.Path.home", return_value=tmp / "empty_home"):
+                rc_no_cfg = start_training.main(
+                    [
+                        "--package-only",
+                        "--target",
+                        "local",
+                        "--existing-runtime",
+                        "runtimes/r-1",
+                        "--runtime-name",
+                        "runtimes/r-2",
+                        "--run-remote-tests",
+                        "--wait-retries",
+                        "-5",
+                        "--wait-interval",
+                        "-1",
+                        "--drive-mount-method",
+                        "gdrive",
+                        "--data-dir",
+                        str(nested_data),
+                        "--build-dir",
+                        str(no_cfg_build),
+                    ]
+                )
+            self.assertEqual(rc_no_cfg, 0)
+            self.assertEqual(
+                sorted(p.name for p in no_cfg_build.iterdir()),
+                ["colab_train_cnn.ipynb", "data_set.zip", "mahjong_cnn_bundle.zip"],
+            )
+            no_cfg_nb = json.loads((no_cfg_build / "colab_train_cnn.ipynb").read_text(encoding="utf-8"))
+            no_cfg_blob = "\n".join(
+                "".join(c.get("source", []))
+                for c in no_cfg_nb.get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            self.assertIn('TRAIN_CONFIG = "vision_training/configs/gpu_100epochs.json"', no_cfg_blob)
+            self.assertIn('DRIVE_MOUNT_METHOD = "gdrive"', no_cfg_blob)
+            with zipfile.ZipFile(no_cfg_build / "mahjong_cnn_bundle.zip", "r") as bzf:
+                bnames = set(bzf.namelist())
+                self.assertNotIn("vision_training/cnn/synthetic_board.py", bnames)
+                self.assertIn("vision_training/train_cnn.py", bnames)
 
     def test_extract_dataset_zip_layouts_and_zip_slip(self) -> None:
         png = _build_minimal_png_bytes()
@@ -1202,6 +1263,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
     def test_websocket_execute_code_and_run_colab_rest_cleanup(self) -> None:
         ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Epoch 1 done\n")
         state = _MockColabState(ws.port)
+        ws.event_log = state.event_log
         srv = _make_mock_colab_server(state)
         srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
         srv_thread.start()
@@ -1235,7 +1297,20 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         )
                     self.assertEqual(rc, 0)
                     self.assertIn("Epoch 1 done", stdout_buf.getvalue())
-                    self.assertEqual(ws.pong_payloads, [b"hb"])
+                    self.assertEqual(ws.pong_payloads, [b"hb", b"hb"])
+                    self.assertEqual(len(ws.received_codes), 2)
+                    self.assertIn("_cleanup_content_root", ws.received_codes[0])
+                    self.assertIn("train_cnn.py", ws.received_codes[1])
+                    # Strict clean-before-upload order: create_session -> pre-upload cleanup -> upload -> training
+                    self.assertEqual(
+                        state.event_log,
+                        [
+                            ("SESSION", "create"),
+                            ("EXEC", "cleanup"),
+                            ("UPLOAD", "content/mahjong_cnn_bundle.zip"),
+                            ("EXEC", "train"),
+                        ],
+                    )
                     self.assertEqual(ws.received_headers.get("x-colab-runtime-proxy-token"), "proxy-tok-1")
                     self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
                     self.assertIn("runtimes/rt-created", state.deleted_runtimes)
@@ -1562,7 +1637,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 with mock.patch.object(
                     start_training.ColabJupyterClient,
                     "execute_code",
-                    side_effect=start_training._WebSocketDisconnectedError("dropped"),
+                    side_effect=[None, start_training._WebSocketDisconnectedError("dropped")],
                 ):
                     out_buf = io.StringIO()
                     with mock.patch.object(sys, "stdout", out_buf):
@@ -1585,11 +1660,27 @@ class TestColabRestApiLauncher(unittest.TestCase):
             ws.close()
 
     def test_drive_mount_method_normalization_and_notebook_patching(self) -> None:
+        self.assertEqual(start_training.DEFAULT_DRIVE_DATA_DIR, "MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip")
+        self.assertEqual(
+            start_training.DEFAULT_DRIVE_PROJECT_DIR,
+            "/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play",
+        )
+        default_cli = start_training.parse_args([])
+        self.assertIsNone(default_cli.drive_mount_method)
+        self.assertEqual(default_cli.drive_data_dir, "MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip")
+        self.assertEqual(default_cli.drive_project_dir, "/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play")
+        self.assertEqual(start_training.parse_args(["--drive-mount-method", "gdrive"]).drive_mount_method, "gdrive")
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                start_training.parse_args(["--drive-mount-method", "rclone"])
+
         self.assertEqual(start_training.normalize_drive_mount_method("none"), "none")
         self.assertEqual(start_training.normalize_drive_mount_method("drive_mount"), "drive_mount")
         self.assertEqual(start_training.normalize_drive_mount_method("drive.mount"), "drive_mount")
         self.assertEqual(start_training.normalize_drive_mount_method("drive.mount()"), "drive_mount")
-        self.assertEqual(start_training.normalize_drive_mount_method("rclone"), "rclone")
+        self.assertEqual(start_training.normalize_drive_mount_method("gdrive"), "gdrive")
+        with self.assertRaises(ValueError):
+            start_training.normalize_drive_mount_method("rclone")
         with self.assertRaises(ValueError):
             start_training.normalize_drive_mount_method("invalid-method")
 
@@ -1604,7 +1695,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             start_training.patch_colab_notebook(
                 template,
                 default_nb,
-                config_path="vision_training/configs/gpu_100epochs.json",
+                config_path=None,
                 stage="tile",
             )
             default_parsed = json.loads(default_nb.read_text(encoding="utf-8"))
@@ -1615,27 +1706,34 @@ class TestColabRestApiLauncher(unittest.TestCase):
             )
             self.assertIn('TRAIN_CONFIG = "vision_training/configs/gpu_100epochs.json"', default_blob)
             self.assertIn('DRIVE_MOUNT_METHOD = "drive_mount"', default_blob)
+            self.assertIn('DRIVE_DATA_DIR = "MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip"', default_blob)
+            self.assertIn('DRIVE_PROJECT_DIR = "/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play"', default_blob)
+            self.assertNotIn("synthetic_board", default_blob)
+            self.assertIn("scan_tile_dataset", default_blob)
+            self.assertIn("scan_table_dataset", default_blob)
 
-            rclone_nb = tmp / "rclone.ipynb"
+            gdrive_nb = tmp / "gdrive.ipynb"
             start_training.patch_colab_notebook(
                 template,
-                rclone_nb,
+                gdrive_nb,
                 config_path="vision_training/configs/tpu_100epochs.json",
                 stage="all",
-                drive_mount_method="rclone",
+                drive_mount_method="gdrive",
                 rclone_remote="my_gd:",
-                drive_data_dir="/content/drive/MyDrive/AI/custom_data",
+                drive_data_dir="MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip",
+                drive_project_dir="/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play",
             )
-            rclone_parsed = json.loads(rclone_nb.read_text(encoding="utf-8"))
-            rclone_blob = "\n".join(
+            gdrive_parsed = json.loads(gdrive_nb.read_text(encoding="utf-8"))
+            gdrive_blob = "\n".join(
                 "".join(c.get("source", []))
-                for c in rclone_parsed.get("cells", [])
+                for c in gdrive_parsed.get("cells", [])
                 if c.get("cell_type") == "code"
             )
-            self.assertIn('DRIVE_MOUNT_METHOD = "rclone"', rclone_blob)
-            self.assertIn('RCLONE_REMOTE = "my_gd"', rclone_blob)
-            self.assertIn('DRIVE_DATA_DIR = "/content/drive/MyDrive/AI/custom_data"', rclone_blob)
-            for idx, cell in enumerate(rclone_parsed.get("cells", [])):
+            self.assertIn('DRIVE_MOUNT_METHOD = "gdrive"', gdrive_blob)
+            self.assertIn('RCLONE_REMOTE = "my_gd"', gdrive_blob)
+            self.assertIn('DRIVE_DATA_DIR = "MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"', gdrive_blob)
+            self.assertIn('DRIVE_PROJECT_DIR = "/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"', gdrive_blob)
+            for idx, cell in enumerate(gdrive_parsed.get("cells", [])):
                 if cell.get("cell_type") == "code":
                     src = "".join(cell.get("source", []))
                     ast.parse(src, filename=f"patched_cell_{idx}")
@@ -1674,41 +1772,62 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertIn("rclone config", str(missing_ctx.exception))
 
     def test_build_remote_training_script_drive_mount_modes_ast(self) -> None:
-        for method in ("none", "drive_mount", "rclone"):
+        for method in ("none", "drive_mount", "gdrive"):
             script = start_training.build_remote_training_script(
                 config_path="vision_training/configs/gpu_100epochs.json",
                 stage="tile",
                 run_remote_tests=True,
                 drive_mount_method=method,
                 rclone_remote="gdrive:",
-                drive_data_dir="/content/drive/MyDrive/AI/data_set",
+                drive_data_dir="MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip",
             )
             ast.parse(script, filename=f"remote_{method}.py")
             self.assertIn(f"DRIVE_MOUNT_METHOD = {method!r}", script)
             self.assertIn("RUN_REMOTE_TESTS = True", script)
+        with self.assertRaises(ValueError):
+            start_training.build_remote_training_script(
+                config_path="vision_training/configs/gpu_100epochs.json",
+                stage="tile",
+                drive_mount_method="rclone",
+            )
+        cleanup_script = start_training.build_remote_cleanup_script()
+        ast.parse(cleanup_script, filename="remote_cleanup.py")
+        self.assertIn("_cleanup_content_root", cleanup_script)
+        self.assertIn("os.path.ismount", cleanup_script)
+        self.assertIn('entry.name == "drive"', cleanup_script)
+        self.assertIn('".git"', cleanup_script)
+        self.assertNotIn("DRIVE_MOUNT_METHOD", cleanup_script)
+
         default_script = start_training.build_remote_training_script(
             config_path="vision_training/configs/tpu_100epochs.json",
             stage="tile",
-            drive_mount_method="rclone",
+            drive_mount_method="gdrive",
             rclone_remote="gdrive",
         )
         ast.parse(default_script, filename="remote_default.py")
         self.assertIn("RUN_REMOTE_TESTS = False", default_script)
         self.assertIn("TRAIN_CONFIG = 'vision_training/configs/tpu_100epochs.json'", default_script)
+        self.assertIn("DRIVE_DATA_DIR = 'MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip'", default_script)
+        self.assertIn("DRIVE_PROJECT_DIR = '/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play'", default_script)
         self.assertIn("--config", default_script)
         self.assertIn("rclone", default_script)
         self.assertIn("copyto", default_script)
         self.assertIn("/content/data_set.zip", default_script)
         self.assertIn("_extract_dataset_zip", default_script)
         self.assertIn("_safe_extract_bundle_zip", default_script)
+        self.assertNotIn("_cleanup_content_root", default_script)
+        self.assertIn("_resolve_drive_dataset_zip", default_script)
+        self.assertNotIn("_build_drive_dataset_zip_candidates", default_script)
+        self.assertNotIn("_build_drive_dataset_dir_candidates", default_script)
         self.assertNotIn("zf.extractall(", default_script)
         self.assertIn("drive.mount", default_script)
         with self.assertRaises(ValueError):
             start_training.build_remote_training_script(config_path=None, stage="all", run_remote_tests=False)
 
-    def test_upload_behavior_none_vs_rclone_and_drive_mount(self) -> None:
+    def test_upload_behavior_none_vs_gdrive_and_drive_mount(self) -> None:
         ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="OK\n")
         state = _MockColabState(ws.port)
+        ws.event_log = state.event_log
         srv = _make_mock_colab_server(state)
         srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
         srv_thread.start()
@@ -1733,7 +1852,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     "_ws_channels_url",
                     lambda self, k, s: f"ws://127.0.0.1:{ws.port}/api/kernels/{k}/channels?session_id={s}",
                 ):
-                    # 1) --drive-mount-method none: uploads BOTH mahjong_cnn_bundle.zip AND data_set.zip
+                    # 1) --drive-mount-method none (and omitted default): packages & uploads BOTH bundle + data_set.zip
+                    state.event_log.clear()
                     rc_none = start_training.main(
                         [
                             "--config",
@@ -1755,9 +1875,20 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         ]
                     )
                     self.assertEqual(rc_none, 0)
+                    self.assertEqual(
+                        state.event_log,
+                        [
+                            ("SESSION", "create"),
+                            ("EXEC", "cleanup"),
+                            ("UPLOAD", "content/mahjong_cnn_bundle.zip"),
+                            ("UPLOAD", "content/data_set.zip"),
+                            ("EXEC", "train"),
+                        ],
+                    )
                     self.assertIn("content/mahjong_cnn_bundle.zip", state.assembled_files)
                     self.assertIn("content/data_set.zip", state.assembled_files)
                     self.assertNotIn("content/rclone.conf", state.assembled_files)
+                    self.assertTrue((tmp / "build_none" / "data_set.zip").is_file())
 
                     with zipfile.ZipFile(io.BytesIO(state.assembled_files["content/mahjong_cnn_bundle.zip"])) as bzf:
                         self.assertFalse(any(n.startswith("vision_training/data_set/") for n in bzf.namelist()))
@@ -1772,56 +1903,80 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             },
                         )
 
-                    # 2) --drive-mount-method rclone with NON-EMPTY local data_dir:
-                    #    uploads ONLY mahjong_cnn_bundle.zip + rclone.conf, NOT data_set.zip!
+                    # 2) --drive-mount-method gdrive with NON-EMPTY local data_dir:
+                    #    MUST NOT walk data_dir or package data_set.zip; runs pre-upload cleanup, then uploads ONLY bundle + rclone.conf!
                     state.assembled_files = {
                         "content/mahjong_cnn_outputs.zip": state.assembled_files["content/mahjong_cnn_outputs.zip"]
                     }
                     state.upload_chunks.clear()
+                    state.event_log.clear()
                     state.op_polls = 0
-                    rc_rclone = start_training.main(
+                    with mock.patch(
+                        "vision_training.start_training.collect_dataset_files",
+                        side_effect=AssertionError("collect_dataset_files must not be called in gdrive mode"),
+                    ), mock.patch(
+                        "vision_training.start_training.build_dataset_zip",
+                        side_effect=AssertionError("build_dataset_zip must not be called in gdrive mode"),
+                    ):
+                        rc_gdrive = start_training.main(
+                            [
+                                "--config",
+                                "vision_training/configs/gpu_100epochs.json",
+                                "--stage",
+                                "tile",
+                                "--data-dir",
+                                str(data_dir),
+                                "--build-dir",
+                                str(tmp / "build_gdrive"),
+                                "--output-dir",
+                                str(tmp / "out_gdrive"),
+                                "--drive-mount-method",
+                                "gdrive",
+                                "--rclone-remote",
+                                "gdrive",
+                                "--rclone-config",
+                                str(rclone_cfg),
+                                "--access-token",
+                                "tok-ok",
+                                "--api-base-url",
+                                f"http://127.0.0.1:{srv.server_port}",
+                            ]
+                        )
+                    self.assertEqual(rc_gdrive, 0)
+                    self.assertEqual(
+                        state.event_log,
                         [
-                            "--config",
-                            "vision_training/configs/gpu_100epochs.json",
-                            "--stage",
-                            "tile",
-                            "--data-dir",
-                            str(data_dir),
-                            "--build-dir",
-                            str(tmp / "build_rclone"),
-                            "--output-dir",
-                            str(tmp / "out_rclone"),
-                            "--drive-mount-method",
-                            "rclone",
-                            "--rclone-remote",
-                            "gdrive",
-                            "--rclone-config",
-                            str(rclone_cfg),
-                            "--access-token",
-                            "tok-ok",
-                            "--api-base-url",
-                            f"http://127.0.0.1:{srv.server_port}",
-                        ]
+                            ("SESSION", "create"),
+                            ("EXEC", "cleanup"),
+                            ("UPLOAD", "content/mahjong_cnn_bundle.zip"),
+                            ("UPLOAD", "content/rclone.conf"),
+                            ("EXEC", "train"),
+                        ],
                     )
-                    self.assertEqual(rc_rclone, 0)
                     self.assertIn("content/mahjong_cnn_bundle.zip", state.assembled_files)
                     self.assertEqual(state.assembled_files.get("content/rclone.conf"), rclone_bytes)
                     self.assertNotIn("content/data_set.zip", state.assembled_files)
                     self.assertNotIn("content/data_set.zip", state.upload_chunks)
-                    # Local build_dir still has all 3 split files
                     self.assertEqual(
-                        sorted(p.name for p in (tmp / "build_rclone").iterdir()),
-                        ["colab_train_cnn.ipynb", "data_set.zip", "mahjong_cnn_bundle.zip", "mahjong_cnn_outputs.zip"],
+                        sorted(p.name for p in (tmp / "build_gdrive").iterdir()),
+                        ["colab_train_cnn.ipynb", "mahjong_cnn_bundle.zip", "mahjong_cnn_outputs.zip"],
                     )
 
                     # 3) --drive-mount-method drive_mount with NON-EMPTY local data_dir:
-                    #    uploads ONLY mahjong_cnn_bundle.zip, NOT data_set.zip!
+                    #    MUST NOT walk data_dir or package data_set.zip; runs pre-upload cleanup, then uploads ONLY mahjong_cnn_bundle.zip!
                     state.assembled_files = {
                         "content/mahjong_cnn_outputs.zip": state.assembled_files["content/mahjong_cnn_outputs.zip"]
                     }
                     state.upload_chunks.clear()
+                    state.event_log.clear()
                     state.op_polls = 0
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                    with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch(
+                        "vision_training.start_training.collect_dataset_files",
+                        side_effect=AssertionError("collect_dataset_files must not be called in drive_mount mode"),
+                    ), mock.patch(
+                        "vision_training.start_training.build_dataset_zip",
+                        side_effect=AssertionError("build_dataset_zip must not be called in drive_mount mode"),
+                    ):
                         rc_dm = start_training.main(
                             [
                                 "--config",
@@ -1843,15 +1998,28 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             ]
                         )
                     self.assertEqual(rc_dm, 0)
+                    self.assertEqual(
+                        state.event_log,
+                        [
+                            ("SESSION", "create"),
+                            ("EXEC", "cleanup"),
+                            ("UPLOAD", "content/mahjong_cnn_bundle.zip"),
+                            ("EXEC", "train"),
+                        ],
+                    )
                     self.assertIn("content/mahjong_cnn_bundle.zip", state.assembled_files)
                     self.assertNotIn("content/data_set.zip", state.assembled_files)
                     self.assertNotIn("content/rclone.conf", state.assembled_files)
+                    self.assertEqual(
+                        sorted(p.name for p in (tmp / "build_dm").iterdir()),
+                        ["colab_train_cnn.ipynb", "mahjong_cnn_bundle.zip", "mahjong_cnn_outputs.zip"],
+                    )
         finally:
             srv.shutdown()
             srv.server_close()
             ws.close()
 
-    def test_remote_script_dataset_resolution_and_rclone_copyto_flow(self) -> None:
+    def test_remote_script_dataset_resolution_strict_lookup_and_startup_cleanup(self) -> None:
         png = _build_minimal_png_bytes()
 
         def _load_remote_helpers(
@@ -1875,6 +2043,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             exec(compile(prefix, "remote_helpers.py", "exec"), ns)
             ns["ROOT_DIR"] = root_dir
             ns["WORK_DIR"] = root_dir / "mahjong_cnn_work"
+            ns["OUTPUT_ZIP"] = root_dir / "mahjong_cnn_outputs.zip"
             ns["STAGED_DATASET_ZIP"] = root_dir / "data_set.zip"
             ns["LOCAL_DATASET_ZIP_CANDIDATES"] = [root_dir / "data_set.zip"]
             ns["MYDRIVE_ROOT"] = mydrive_root
@@ -1884,27 +2053,66 @@ class TestColabRestApiLauncher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
 
-            # Case 1: rclone mode prefers <DRIVE_PROJECT_DIR>/data_set.zip over unpacked Drive dirs
-            # and pulls via `rclone copyto <remote>:<rel_path> <staged_zip> --config <cfg>`
+            # 0) _resolve_drive_path handles all 3 formats without double MyDrive
+            ns0 = _load_remote_helpers(
+                drive_mount_method="gdrive",
+                drive_data_dir="MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip",
+                drive_project_dir="/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play",
+                root_dir=tmp / "case0" / "content",
+                mydrive_root=Path("/content/drive/MyDrive"),
+            )
+            self.assertEqual(
+                ns0["_resolve_drive_path"]("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+                Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            )
+            self.assertEqual(
+                ns0["_resolve_drive_path"]("MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+                Path("/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            )
+            self.assertEqual(
+                ns0["_resolve_drive_path"]("MyDrive"),
+                Path("/content/drive/MyDrive"),
+            )
+            self.assertEqual(
+                ns0["_resolve_drive_path"]("AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+                Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            )
+            self.assertEqual(
+                ns0["_resolve_drive_dataset_zip"](Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play")),
+                Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            )
+            self.assertEqual(
+                ns0["_resolve_drive_dataset_zip"](Path("/content/drive/MyDrive/AI/custom.zip")),
+                Path("/content/drive/MyDrive/AI/custom.zip"),
+            )
+
+            # Case 1: gdrive mode resolves MyDrive/... without double MyDrive, ignores pre-populated WORK_DIR
+            # and stale /content/data_set.zip, and pulls strictly via `rclone copyto`
             root1 = tmp / "case1" / "content"
             mydrive1 = tmp / "case1" / "drive" / "MyDrive"
             proj1 = mydrive1 / "AI" / "mahjongsoul-WhatShould-I-Play"
-            data1 = mydrive1 / "AI" / "data_set"
             proj1.mkdir(parents=True)
-            (data1 / "9m").mkdir(parents=True)
-            (data1 / "9m" / "from_unpacked.png").write_bytes(png)
             root1.mkdir(parents=True)
+
+            # Plant stale local data_set.zip AND stale WORK_DIR/vision_training/data_set (must NOT shadow Drive!)
+            with zipfile.ZipFile(root1 / "data_set.zip", "w") as zf:
+                zf.writestr("tile/9m/stale_local.png", png)
+            stale_work_ds = root1 / "mahjong_cnn_work" / "vision_training" / "data_set" / "tile" / "8m"
+            stale_work_ds.mkdir(parents=True)
+            (stale_work_ds / "stale_work.png").write_bytes(png)
 
             drive_zip1 = proj1 / "data_set.zip"
             with zipfile.ZipFile(drive_zip1, "w") as zf:
-                zf.writestr("1m/from_zip.png", png)
-                zf.writestr("data_set/2p/from_zip_2.png", png)
-                zf.writestr("vision_training/data_set/bad/from_zip_3.png", png)
+                zf.writestr("tile/1m/from_zip.png", png)
+                zf.writestr("data_set/tile/2p/from_zip_2.png", png)
+                zf.writestr("vision_training/data_set/tile/bad/from_zip_3.png", png)
+                zf.writestr("table/frame_raw.png", png)
+                zf.writestr("table/frame_boxes.txt", b"796x597\n")
 
             ns1 = _load_remote_helpers(
-                drive_mount_method="rclone",
-                drive_data_dir=str(data1),
-                drive_project_dir=str(proj1),
+                drive_mount_method="gdrive",
+                drive_data_dir="MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip",
+                drive_project_dir="/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play",
                 root_dir=root1,
                 mydrive_root=mydrive1,
             )
@@ -1926,168 +2134,268 @@ class TestColabRestApiLauncher(unittest.TestCase):
             ns1["_prepare_dataset"](cfg1, logs1.append, io.StringIO())
 
             self.assertEqual(len(recorded_cmds), 1)
-            self.assertEqual(recorded_cmds[0][:3], ["rclone", "copyto", "gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip"])
+            self.assertEqual(
+                recorded_cmds[0][:3],
+                ["rclone", "copyto", "gdrive:AI/mahjongsoul-WhatShould-I-Play/data_set.zip"],
+            )
             self.assertEqual(recorded_cmds[0][3], str(root1 / "data_set.zip"))
             self.assertIn("--config", recorded_cmds[0])
 
             work_ds1 = ns1["WORK_DIR"] / "vision_training" / "data_set"
-            self.assertTrue((work_ds1 / "1m" / "from_zip.png").is_file())
-            self.assertTrue((work_ds1 / "2p" / "from_zip_2.png").is_file())
-            self.assertTrue((work_ds1 / "bad" / "from_zip_3.png").is_file())
-            self.assertFalse((work_ds1 / "9m" / "from_unpacked.png").exists())
+            self.assertTrue((work_ds1 / "tile" / "1m" / "from_zip.png").is_file())
+            self.assertTrue((work_ds1 / "tile" / "2p" / "from_zip_2.png").is_file())
+            self.assertTrue((work_ds1 / "tile" / "bad" / "from_zip_3.png").is_file())
+            self.assertTrue((work_ds1 / "table" / "frame_raw.png").is_file())
+            self.assertTrue((work_ds1 / "table" / "frame_boxes.txt").is_file())
+            self.assertFalse((work_ds1 / "tile" / "9m" / "stale_local.png").exists())
             self.assertTrue(any("3 dataset images across 3 classes" in line for line in logs1))
 
-            # Case 2: rclone copyto failure falls back to direct copy/read on <DRIVE_DATA_DIR>.zip
+            # Case 2: Directory DRIVE_DATA_DIR checks ONLY <DRIVE_DATA_DIR>/data_set.zip;
+            # rclone copyto failure falls back to direct copy/read of that exact zip
             root2 = tmp / "case2" / "content"
             mydrive2 = tmp / "case2" / "drive" / "MyDrive"
-            proj2 = mydrive2 / "AI" / "proj"
-            data2 = mydrive2 / "AI" / "data_set"
-            proj2.mkdir(parents=True)
+            dir2 = mydrive2 / "AI" / "proj"
+            dir2.mkdir(parents=True)
             root2.mkdir(parents=True)
-            sibling_zip = mydrive2 / "AI" / "data_set.zip"
-            with zipfile.ZipFile(sibling_zip, "w") as zf:
-                zf.writestr("5z/haku.png", png)
+            exact_zip2 = dir2 / "data_set.zip"
+            with zipfile.ZipFile(exact_zip2, "w") as zf:
+                zf.writestr("tile/5z/haku.png", png)
 
             ns2 = _load_remote_helpers(
-                drive_mount_method="rclone",
-                drive_data_dir=str(data2),
-                drive_project_dir=str(proj2),
+                drive_mount_method="gdrive",
+                drive_data_dir="MyDrive/AI/proj",
+                drive_project_dir=str(dir2),
                 root_dir=root2,
                 mydrive_root=mydrive2,
             )
             ns2["_run_and_log"] = lambda cmd, log_fh: 1  # force rclone copyto failure
             logs2: list[str] = []
             ns2["_prepare_dataset"](cfg1, logs2.append, io.StringIO())
-            self.assertTrue((ns2["WORK_DIR"] / "vision_training" / "data_set" / "5z" / "haku.png").is_file())
+            self.assertTrue((ns2["WORK_DIR"] / "vision_training" / "data_set" / "tile" / "5z" / "haku.png").is_file())
             self.assertTrue(any("1 dataset images across 1 classes" in line for line in logs2))
 
-            # Case 3: <DRIVE_DATA_DIR> directly pointing to a .zip file
+            # Case 3: Relative path without MyDrive/ prefix (AI/custom_tiles.zip) resolves under MYDRIVE_ROOT
             root3 = tmp / "case3" / "content"
             mydrive3 = tmp / "case3" / "drive" / "MyDrive"
-            proj3 = mydrive3 / "AI" / "proj"
-            proj3.mkdir(parents=True)
+            (mydrive3 / "AI").mkdir(parents=True)
             root3.mkdir(parents=True)
             explicit_zip = mydrive3 / "AI" / "custom_tiles.zip"
             with zipfile.ZipFile(explicit_zip, "w") as zf:
-                zf.writestr("7z/chun.png", png)
+                zf.writestr("tile/7z/chun.png", png)
 
             ns3 = _load_remote_helpers(
                 drive_mount_method="drive_mount",
-                drive_data_dir=str(explicit_zip),
-                drive_project_dir=str(proj3),
+                drive_data_dir="AI/custom_tiles.zip",
+                drive_project_dir="/content/drive/MyDrive/AI",
                 root_dir=root3,
                 mydrive_root=mydrive3,
             )
             ns3["_prepare_dataset"](None, lambda _m: None, io.StringIO())
-            self.assertTrue((ns3["WORK_DIR"] / "vision_training" / "data_set" / "7z" / "chun.png").is_file())
+            self.assertTrue((ns3["WORK_DIR"] / "vision_training" / "data_set" / "tile" / "7z" / "chun.png").is_file())
 
-            # Case 4: Fallback to unpacked Drive directory when no zip exists
+            # Case 4: STRICT lookup — NO auto-probing, NO unpacked Drive dir fallback, NO Priority 1 WORK_DIR bypass!
             root4 = tmp / "case4" / "content"
             mydrive4 = tmp / "case4" / "drive" / "MyDrive"
             proj4 = mydrive4 / "AI" / "proj"
             data4 = mydrive4 / "AI" / "data_set"
             proj4.mkdir(parents=True)
-            (data4 / "3s").mkdir(parents=True)
-            (data4 / "3s" / "tile.png").write_bytes(png)
-            root4.mkdir(parents=True)
+            (data4 / "tile" / "3s").mkdir(parents=True)
+            (data4 / "tile" / "3s" / "unpacked_tile.png").write_bytes(png)
+            # Even if sibling data_set.zip AND proj/data_set.zip AND WORK_DIR/vision_training/data_set exist,
+            # missing <DRIVE_DATA_DIR>/data_set.zip MUST raise FileNotFoundError!
+            with zipfile.ZipFile(mydrive4 / "AI" / "data_set.zip", "w") as zf:
+                zf.writestr("tile/1m/sibling.png", png)
+            with zipfile.ZipFile(proj4 / "data_set.zip", "w") as zf:
+                zf.writestr("tile/1m/proj.png", png)
+            prepop4 = root4 / "mahjong_cnn_work" / "vision_training" / "data_set" / "tile" / "1m"
+            prepop4.mkdir(parents=True)
+            (prepop4 / "prepop.png").write_bytes(png)
 
             ns4 = _load_remote_helpers(
-                drive_mount_method="drive_mount",
-                drive_data_dir=str(data4),
-                drive_project_dir=str(proj4),
+                drive_mount_method="gdrive",
+                drive_data_dir="MyDrive/AI/data_set",
+                drive_project_dir="MyDrive/AI/proj",
                 root_dir=root4,
                 mydrive_root=mydrive4,
             )
-            logs4: list[str] = []
-            ns4["_prepare_dataset"](None, logs4.append, io.StringIO())
-            self.assertTrue((ns4["WORK_DIR"] / "vision_training" / "data_set" / "3s" / "tile.png").is_file())
-            self.assertTrue(any("1 dataset images across 1 classes" in line for line in logs4))
+            with self.assertRaises(FileNotFoundError) as err4:
+                ns4["_prepare_dataset"](cfg1, lambda _m: None, io.StringIO())
+            self.assertIn(str(data4 / "data_set.zip"), str(err4.exception))
 
-            # Case 5: Missing everywhere raises clear FileNotFoundError listing zip + dir paths
+            # Empty zip (0 dataset files) at exact DRIVE_DATA_DIR also raises FileNotFoundError immediately
+            empty_zip4 = mydrive4 / "AI" / "empty.zip"
+            with zipfile.ZipFile(empty_zip4, "w") as zf:
+                zf.writestr(".gitkeep", b"")
+            ns4_empty = _load_remote_helpers(
+                drive_mount_method="drive_mount",
+                drive_data_dir="MyDrive/AI/empty.zip",
+                drive_project_dir="MyDrive/AI/proj",
+                root_dir=root4,
+                mydrive_root=mydrive4,
+            )
+            with self.assertRaises(FileNotFoundError) as err4_empty:
+                ns4_empty["_prepare_dataset"](None, lambda _m: None, io.StringIO())
+            self.assertIn("0 dataset files", str(err4_empty.exception))
+
+            # Case 5: drive_mount_method='none' uses local data_set.zip and ignores Priority 1 WORK_DIR when zip is absent
             root5 = tmp / "case5" / "content"
-            mydrive5 = tmp / "case5" / "drive" / "MyDrive"
-            proj5 = mydrive5 / "AI" / "proj"
-            data5 = mydrive5 / "AI" / "data_set"
-            proj5.mkdir(parents=True)
-            root5.mkdir(parents=True)
-            ns5 = _load_remote_helpers(
-                drive_mount_method="rclone",
-                drive_data_dir=str(data5),
-                drive_project_dir=str(proj5),
+            prepop5 = root5 / "mahjong_cnn_work" / "vision_training" / "data_set" / "tile" / "1m"
+            prepop5.mkdir(parents=True)
+            (prepop5 / "prepop.png").write_bytes(png)
+            ns5_missing = _load_remote_helpers(
+                drive_mount_method="none",
+                drive_data_dir=start_training.DEFAULT_DRIVE_DATA_DIR,
+                drive_project_dir=start_training.DEFAULT_DRIVE_PROJECT_DIR,
                 root_dir=root5,
-                mydrive_root=mydrive5,
+                mydrive_root=tmp / "case5" / "drive" / "MyDrive",
             )
-            with self.assertRaises(FileNotFoundError) as err5:
-                ns5["_prepare_dataset"](cfg1, lambda _m: None, io.StringIO())
-            err_msg = str(err5.exception)
-            self.assertIn(str(proj5 / "data_set.zip"), err_msg)
-            self.assertIn(str(mydrive5 / "AI" / "data_set.zip"), err_msg)
-            self.assertIn(str(data5 / "data_set.zip"), err_msg)
-            self.assertIn(str(data5), err_msg)
+            with self.assertRaises(FileNotFoundError):
+                ns5_missing["_prepare_dataset"](None, lambda _m: None, io.StringIO())
 
-            # Case 6: Nested tile/<class>/ layout alongside table/ extracts both tile/ & table/ while ignoring table/ in _count_dataset_stats
-            root6 = tmp / "case6" / "content"
-            mydrive6 = tmp / "case6" / "drive" / "MyDrive"
-            proj6 = mydrive6 / "AI" / "proj"
-            proj6.mkdir(parents=True)
-            root6.mkdir(parents=True)
-            nested_zip6 = proj6 / "data_set.zip"
-            with zipfile.ZipFile(nested_zip6, "w") as zf:
-                zf.writestr("tile/1m/a.png", png)
-                zf.writestr("data_set/tile/bad/b.png", png)
-                zf.writestr("table/raw_board.png", png)
-                zf.writestr("table/raw_board_boxes.txt", b"0,0,10,10\n")
-            ns6 = _load_remote_helpers(
-                drive_mount_method="drive_mount",
-                drive_data_dir=str(mydrive6 / "AI" / "data_set"),
-                drive_project_dir=str(proj6),
-                root_dir=root6,
-                mydrive_root=mydrive6,
-            )
-            logs6: list[str] = []
-            ns6["_prepare_dataset"](None, logs6.append, io.StringIO())
-            work_ds6 = ns6["WORK_DIR"] / "vision_training" / "data_set"
-            self.assertTrue((work_ds6 / "tile" / "1m" / "a.png").is_file())
-            self.assertTrue((work_ds6 / "tile" / "bad" / "b.png").is_file())
-            self.assertTrue((work_ds6 / "table" / "raw_board.png").is_file())
-            self.assertTrue((work_ds6 / "table" / "raw_board_boxes.txt").is_file())
-            self.assertTrue(any("4 dataset files (2 dataset images across 2 classes)" in line for line in logs6))
-
-            # Case 7: Table-only data_set.zip (0 tile images) succeeds and extracts table/ files
-            root7 = tmp / "case7" / "content"
-            mydrive7 = tmp / "case7" / "drive" / "MyDrive"
-            proj7 = mydrive7 / "AI" / "proj"
-            proj7.mkdir(parents=True)
-            root7.mkdir(parents=True)
-            table_zip7 = proj7 / "data_set.zip"
-            with zipfile.ZipFile(table_zip7, "w") as zf:
+            with zipfile.ZipFile(root5 / "data_set.zip", "w") as zf:
                 zf.writestr("table/only_board.png", png)
-                zf.writestr("table/only_board_boxes.txt", b"1,2,3,4\n")
-            ns7 = _load_remote_helpers(
-                drive_mount_method="drive_mount",
-                drive_data_dir=str(mydrive7 / "AI" / "data_set"),
-                drive_project_dir=str(proj7),
-                root_dir=root7,
-                mydrive_root=mydrive7,
-            )
-            logs7: list[str] = []
-            ns7["_prepare_dataset"](None, logs7.append, io.StringIO())
-            work_ds7 = ns7["WORK_DIR"] / "vision_training" / "data_set"
-            self.assertTrue((work_ds7 / "table" / "only_board.png").is_file())
-            self.assertTrue((work_ds7 / "table" / "only_board_boxes.txt").is_file())
-            self.assertTrue(any("2 dataset files (0 dataset images across 0 classes)" in line for line in logs7))
+                zf.writestr("table/only_board_boxes.txt", b"796x597\n")
+            logs5: list[str] = []
+            ns5_missing["_prepare_dataset"](None, logs5.append, io.StringIO())
+            work_ds5 = ns5_missing["WORK_DIR"] / "vision_training" / "data_set"
+            self.assertTrue((work_ds5 / "table" / "only_board.png").is_file())
+            self.assertTrue((work_ds5 / "table" / "only_board_boxes.txt").is_file())
+            self.assertTrue(any("2 dataset files" in line for line in logs5))
 
-    def test_notebook_cell3_dataset_zip_helpers_and_zip_slip(self) -> None:
+            # Case 6: Pre-upload cleanup script (pure /content cleanup, zero per-mode whitelist)
+            # Wipes EVERYTHING under /content (including stale bundle/data_set.zip/rclone.conf/work/outputs)
+            # EXCEPT 'drive' and active mountpoints; includes .git safety guard.
+            def _load_cleanup_helpers(root_dir: Path) -> dict:
+                script = start_training.build_remote_cleanup_script()
+                tree = ast.parse(script, filename="remote_cleanup.py")
+                helper_nodes = [
+                    node
+                    for node in tree.body
+                    if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+                ]
+                helper_mod = ast.Module(body=helper_nodes, type_ignores=[])
+                ns: dict = {
+                    "ROOT_DIR": root_dir,
+                    "WORK_DIR": root_dir / "mahjong_cnn_work",
+                    "OUTPUT_ZIP": root_dir / "mahjong_cnn_outputs.zip",
+                }
+                exec(compile(helper_mod, "cleanup_helpers.py", "exec"), ns)
+                return ns
+
+            clean_root = tmp / "cleanup_pre_upload"
+            (clean_root / "drive" / "MyDrive").mkdir(parents=True)
+            (clean_root / "drive" / "MyDrive" / "keep.txt").write_text("drive", encoding="utf-8")
+            (clean_root / "custom_mount").mkdir()
+            (clean_root / "custom_mount" / "keep.txt").write_text("mnt", encoding="utf-8")
+            (clean_root / "mahjong_cnn_bundle.zip").write_bytes(b"stale_bundle")
+            (clean_root / "data_set.zip").write_bytes(b"stale_ds")
+            (clean_root / "rclone.conf").write_bytes(b"[gdrive]\n")
+            (clean_root / "mahjong_cnn_work").mkdir()
+            (clean_root / "mahjong_cnn_work" / "old.log").write_text("old", encoding="utf-8")
+            (clean_root / "mahjong_cnn_outputs.zip").write_bytes(b"old_out")
+            (clean_root / "sample_data").mkdir()
+            (clean_root / "sample_data" / "mnist.csv").write_text("1,2\n", encoding="utf-8")
+            (clean_root / "stale.txt").write_text("stale", encoding="utf-8")
+
+            ns_clean = _load_cleanup_helpers(clean_root)
+            real_ismount = os.path.ismount
+            custom_mount_str = str(clean_root / "custom_mount")
+            with mock.patch(
+                "os.path.ismount",
+                side_effect=lambda p: True if str(p) == custom_mount_str else real_ismount(p),
+            ):
+                removed = ns_clean["_cleanup_content_root"]()
+            self.assertEqual(
+                set(removed),
+                {
+                    "mahjong_cnn_bundle.zip",
+                    "data_set.zip",
+                    "rclone.conf",
+                    "mahjong_cnn_work",
+                    "mahjong_cnn_outputs.zip",
+                    "sample_data",
+                    "stale.txt",
+                },
+            )
+            self.assertEqual({p.name for p in clean_root.iterdir()}, {"drive", "custom_mount"})
+            self.assertTrue((clean_root / "drive" / "MyDrive" / "keep.txt").is_file())
+
+            # .git safety guard: preserves repo files and only cleans known staging artifacts
+            git_root = tmp / "cleanup_git_guard"
+            (git_root / ".git").mkdir(parents=True)
+            (git_root / "README.md").write_text("keep repo file", encoding="utf-8")
+            (git_root / "mahjong_cnn_bundle.zip").write_bytes(b"stale_bundle")
+            (git_root / "data_set.zip").write_bytes(b"stale_ds")
+            (git_root / "rclone.conf").write_bytes(b"[gdrive]\n")
+            (git_root / "mahjong_cnn_work").mkdir()
+            (git_root / "mahjong_cnn_work" / "old.log").write_text("old", encoding="utf-8")
+            (git_root / "mahjong_cnn_outputs.zip").write_bytes(b"old_out")
+            ns_git = _load_cleanup_helpers(git_root)
+            removed_git = ns_git["_cleanup_content_root"]()
+            self.assertEqual(
+                set(removed_git),
+                {
+                    "mahjong_cnn_work",
+                    "mahjong_cnn_outputs.zip",
+                    "mahjong_cnn_bundle.zip",
+                    "data_set.zip",
+                    "rclone.conf",
+                },
+            )
+            self.assertTrue((git_root / "README.md").is_file())
+            self.assertTrue((git_root / ".git").is_dir())
+            self.assertFalse((git_root / "data_set.zip").exists())
+            self.assertFalse((git_root / "rclone.conf").exists())
+            self.assertFalse((git_root / "mahjong_cnn_bundle.zip").exists())
+
+    def test_notebook_cell3_dataset_zip_helpers_cleanup_and_cell4_no_synthetic_board(self) -> None:
         nb_path = VISION_DIR / "colab_train_cnn.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        cell3_src = "".join(nb["cells"][2]["source"])
-        tree = ast.parse(cell3_src, filename="colab_cell_3.py")
-        self.assertIn("_extract_dataset_zip", cell3_src)
-        self.assertIn("_build_drive_dataset_zip_candidates", cell3_src)
-        self.assertIn("copyto", cell3_src)
-        self.assertNotIn("zf.extractall(", cell3_src)
 
-        # Extract imports + function defs from Cell 3 and runtime-test them
+        # Cell 1 (index 1, environment setup): pure pre-upload /content cleanup (no per-mode whitelist)
+        cell1_src = "".join(nb["cells"][1]["source"])
+        cell1_tree = ast.parse(cell1_src, filename="colab_cell_1.py")
+        self.assertIn("_cleanup_content_root", cell1_src)
+        self.assertIn("os.path.ismount", cell1_src)
+        self.assertIn('entry.name == "drive"', cell1_src)
+        self.assertIn('".git"', cell1_src)
+
+        # Cell 2 (index 2, Drive mount + dataset extraction): strict lookup, no per-mode cleanup whitelist
+        cell2_src = "".join(nb["cells"][2]["source"])
+        tree = ast.parse(cell2_src, filename="colab_cell_2.py")
+        self.assertIn("_extract_dataset_zip", cell2_src)
+        self.assertIn("_resolve_drive_dataset_zip", cell2_src)
+        self.assertNotIn("_cleanup_content_root", cell2_src)
+        self.assertIn("copyto", cell2_src)
+        self.assertNotIn("_build_drive_dataset_zip_candidates", cell2_src)
+        self.assertNotIn("_build_drive_dataset_dir_candidates", cell2_src)
+        self.assertNotIn("zf.extractall(", cell2_src)
+
+        # Cell 3 (index 3) must parse cleanly, NOT import synthetic_board, and inspect real tile/ & table/ datasets
+        cell3_src = "".join(nb["cells"][3]["source"])
+        ast.parse(cell3_src, filename="colab_cell_3.py")
+        self.assertNotIn("synthetic_board", cell3_src)
+        self.assertNotIn("generate_synthetic_board", cell3_src)
+        self.assertIn("scan_tile_dataset", cell3_src)
+        self.assertIn("scan_table_dataset", cell3_src)
+
+        # Extract helper defs from Cell 1 (excluding `import torch` which is Colab-only) and runtime-test pure pre-upload cleanup
+        c1_helper_nodes = [
+            node
+            for node in cell1_tree.body
+            if isinstance(node, ast.FunctionDef)
+            or (
+                isinstance(node, (ast.Import, ast.ImportFrom))
+                and not (isinstance(node, ast.Import) and any(a.name == "torch" for a in node.names))
+            )
+        ]
+        c1_ns: dict = {
+            "BUNDLE_NAME": "mahjong_cnn_bundle.zip",
+            "DATASET_ZIP_NAME": "data_set.zip",
+        }
+        exec(compile(ast.Module(body=c1_helper_nodes, type_ignores=[]), "cell1_helpers.py", "exec"), c1_ns)
+
+        # Extract imports + function defs from Cell 2 (index 2) and runtime-test them
         helper_nodes = [
             node
             for node in tree.body
@@ -2096,27 +2404,71 @@ class TestColabRestApiLauncher(unittest.TestCase):
         helper_mod = ast.Module(body=helper_nodes, type_ignores=[])
         ns: dict = {
             "IMAGE_EXTENSIONS": start_training.IMAGE_EXTENSIONS,
+            "BUNDLE_NAME": "mahjong_cnn_bundle.zip",
             "DATASET_ZIP_NAME": "data_set.zip",
+            "RCLONE_CONFIG_PATH": "/content/rclone.conf",
+            "DRIVE_MOUNT_ROOT": Path("/content/drive"),
             "MYDRIVE_ROOT": Path("/content/drive/MyDrive"),
         }
-        exec(compile(helper_mod, "cell3_helpers.py", "exec"), ns)
+        exec(compile(helper_mod, "cell2_helpers.py", "exec"), ns)
 
-        zip_cands = ns["_build_drive_dataset_zip_candidates"](
-            Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play"),
-            Path("/content/drive/MyDrive/AI/data_set"),
+        self.assertEqual(ns["_normalize_mount_method"]("drive_mount"), "drive_mount")
+        self.assertEqual(ns["_normalize_mount_method"]("gdrive"), "gdrive")
+        self.assertEqual(ns["_normalize_mount_method"]("none"), "none")
+        with self.assertRaises(ValueError):
+            ns["_normalize_mount_method"]("rclone")
+
+        self.assertEqual(
+            ns["_resolve_drive_path"]("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
         )
         self.assertEqual(
-            zip_cands,
-            [
-                Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
-                Path("/content/drive/MyDrive/AI/data_set.zip"),
-                Path("/content/drive/MyDrive/AI/data_set/data_set.zip"),
-            ],
+            ns["_resolve_drive_path"]("MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            Path("/content/drive/MyDrive/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+        )
+        self.assertEqual(
+            ns["_resolve_drive_path"]("AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+            Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+        )
+        self.assertEqual(
+            ns["_resolve_drive_dataset_zip"](Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play")),
+            Path("/content/drive/MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip"),
+        )
+        self.assertEqual(
+            ns["_resolve_drive_dataset_zip"](Path("/content/drive/MyDrive/AI/custom.zip")),
+            Path("/content/drive/MyDrive/AI/custom.zip"),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             png = _build_minimal_png_bytes()
+
+            # Pure pre-upload cleanup in Cell 1 wipes ALL stale files and preserves ONLY drive/ + active mountpoints
+            nb_root = tmp / "nb_content"
+            (nb_root / "drive" / "MyDrive").mkdir(parents=True)
+            (nb_root / "mahjong_cnn_bundle.zip").write_bytes(b"stale_bundle")
+            (nb_root / "data_set.zip").write_bytes(b"stale_ds")
+            (nb_root / "rclone.conf").write_bytes(b"[gdrive]\n")
+            (nb_root / "stale_dir").mkdir()
+            (nb_root / "stale_dir" / "junk.txt").write_text("x", encoding="utf-8")
+            c1_ns["ROOT_DIR"] = nb_root
+            removed = c1_ns["_cleanup_content_root"]()
+            self.assertEqual(
+                set(removed),
+                {"mahjong_cnn_bundle.zip", "data_set.zip", "rclone.conf", "stale_dir"},
+            )
+            self.assertEqual({p.name for p in nb_root.iterdir()}, {"drive"})
+
+            # .git safety guard in Cell 1
+            nb_git = tmp / "nb_git"
+            (nb_git / ".git").mkdir(parents=True)
+            (nb_git / "README.md").write_text("keep", encoding="utf-8")
+            (nb_git / "data_set.zip").write_bytes(b"stale")
+            c1_ns["ROOT_DIR"] = nb_git
+            removed_git = c1_ns["_cleanup_content_root"]()
+            self.assertEqual(removed_git, ["data_set.zip"])
+            self.assertTrue((nb_git / "README.md").is_file())
+
             good_zip = tmp / "ds.zip"
             with zipfile.ZipFile(good_zip, "w") as zf:
                 zf.writestr("0m/red5.png", png)
@@ -2226,7 +2578,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
             srv.server_close()
             ws.close()
 
-    def test_run_colab_rest_training_rclone_uploads_config_and_allows_empty_local_dataset(self) -> None:
+    def test_run_colab_rest_training_gdrive_uploads_config_and_skips_local_dataset_dir(self) -> None:
         ws = _LoopbackKernelWsServer("proxy-tok-1", fail_execution=False, stdout_text="Mounted ok\n")
         state = _MockColabState(ws.port)
         srv = _make_mock_colab_server(state)
@@ -2235,8 +2587,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
-                empty_data = tmp / "empty_data"
-                empty_data.mkdir()
+                missing_data = tmp / "nonexistent_local_data_dir"
                 build_dir = tmp / "build"
                 out_dir = tmp / "outputs"
                 rclone_cfg = tmp / "rclone.conf"
@@ -2253,13 +2604,13 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             "--stage",
                             "tile",
                             "--data-dir",
-                            str(empty_data),
+                            str(missing_data),
                             "--build-dir",
                             str(build_dir),
                             "--output-dir",
                             str(out_dir),
                             "--drive-mount-method",
-                            "rclone",
+                            "gdrive",
                             "--rclone-remote",
                             "missing_remote",
                             "--rclone-config",
@@ -2274,7 +2625,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
                 self.assertIn("missing_remote", err_buf.getvalue())
                 self.assertEqual(state.created_runtimes, [])
 
-                # Valid rclone.conf allows empty local dataset, uploads rclone.conf, and patches script
+                # Valid rclone.conf works even if local data_dir does not exist, uploads rclone.conf,
+                # never builds data_set.zip, and patches script with DRIVE_MOUNT_METHOD = 'gdrive'
                 with mock.patch.object(
                     start_training.ColabJupyterClient,
                     "_ws_channels_url",
@@ -2287,19 +2639,19 @@ class TestColabRestApiLauncher(unittest.TestCase):
                             "--stage",
                             "tile",
                             "--data-dir",
-                            str(empty_data),
+                            str(missing_data),
                             "--build-dir",
                             str(build_dir),
                             "--output-dir",
                             str(out_dir),
                             "--drive-mount-method",
-                            "rclone",
+                            "gdrive",
                             "--rclone-remote",
                             "gdrive",
                             "--rclone-config",
                             str(rclone_cfg),
                             "--drive-data-dir",
-                            "AI/data_set",
+                            "MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip",
                             "--access-token",
                             "tok-ok",
                             "--api-base-url",
@@ -2307,10 +2659,15 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         ]
                     )
                 self.assertEqual(rc_ok, 0)
+                self.assertFalse((build_dir / "data_set.zip").exists())
                 self.assertEqual(state.assembled_files.get("content/rclone.conf"), rclone_bytes)
-                self.assertIn("DRIVE_MOUNT_METHOD = 'rclone'", ws.received_code)
+                self.assertNotIn("content/data_set.zip", state.assembled_files)
+                self.assertIn("DRIVE_MOUNT_METHOD = 'gdrive'", ws.received_code)
                 self.assertIn("RCLONE_REMOTE = 'gdrive'", ws.received_code)
-                self.assertIn("DRIVE_DATA_DIR = 'AI/data_set'", ws.received_code)
+                self.assertIn(
+                    "DRIVE_DATA_DIR = 'MyDrive/AI/mahjongsoul-WhatShould-I-Play/data_set.zip'",
+                    ws.received_code,
+                )
                 self.assertIn("TRAIN_CONFIG = 'vision_training/configs/gpu_100epochs.json'", ws.received_code)
                 self.assertEqual((out_dir / "tile_cnn.onnx").read_bytes(), b"FAKE_ONNX_MODEL")
                 self.assertIn("runtimes/rt-created", state.deleted_runtimes)
@@ -2320,8 +2677,8 @@ class TestColabRestApiLauncher(unittest.TestCase):
             ws.close()
 
     def test_config_required_validation_and_external_config_passthrough(self) -> None:
-        # Missing --config fails fast for normal launch, --package-only, and --target local
-        for argv in ([], ["--package-only"], ["--target", "local"]):
+        # Missing --config fails fast for normal launch and --target local (but NOT --package-only)
+        for argv in ([], ["--target", "local"]):
             err_buf = io.StringIO()
             with mock.patch.object(sys, "stderr", err_buf):
                 rc = start_training.main(argv)
@@ -2379,15 +2736,13 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertIn("Missing required training parameter", err_bad.getvalue())
 
-            # Locator-only config passes --stage locator and fails --stage all
+            # Locator-only config passes --stage locator and fails --stage all (no boards_per_epoch / val_boards)
             locator_cfg = tmp / "locator_only.json"
             locator_cfg.write_text(
                 json.dumps(
                     {
                         "epochs_locator": 4,
                         "locator_batch_size": 8,
-                        "boards_per_epoch": 32,
-                        "val_boards": 8,
                         "lr": 0.001,
                         "seed": 42,
                         "device": "auto",
@@ -2460,9 +2815,17 @@ class TestColabRestApiLauncher(unittest.TestCase):
             self.assertNotIn("sample_game.png", remote_script)
 
             # Local training forwards --config and normalized --stage directly to train_cnn.py
+            # and MUST NOT walk data_dir or package data_set.zip
+            local_build_dir = tmp / "build_local"
             with mock.patch("vision_training.start_training.importlib.util.find_spec", return_value=object()), mock.patch(
                 "vision_training.start_training.subprocess.run"
-            ) as mock_run:
+            ) as mock_run, mock.patch(
+                "vision_training.start_training.collect_dataset_files",
+                side_effect=AssertionError("collect_dataset_files must not be called for --target local"),
+            ), mock.patch(
+                "vision_training.start_training.build_dataset_zip",
+                side_effect=AssertionError("build_dataset_zip must not be called for --target local"),
+            ):
                 mock_run.return_value = mock.Mock(returncode=0)
                 rc_loc = start_training.main(
                     [
@@ -2475,10 +2838,11 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         "--data-dir",
                         str(data_dir),
                         "--build-dir",
-                        str(build_dir),
+                        str(local_build_dir),
                     ]
                 )
             self.assertEqual(rc_loc, 0)
+            self.assertFalse((local_build_dir / "data_set.zip").exists())
             called_cmd = mock_run.call_args[0][0]
             self.assertIn("--config", called_cmd)
             self.assertEqual(called_cmd[called_cmd.index("--config") + 1], str(custom_cfg))
@@ -3214,6 +3578,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                     state.deleted_runtimes.clear()
                     state.deleted_sessions.clear()
                     ws.fail_execution = True
+                    ws.fail_on_substring = "train_cnn.py"
                     out_fail = io.StringIO()
                     err_fail = io.StringIO()
                     with mock.patch.object(sys, "stdout", out_fail), mock.patch.object(sys, "stderr", err_fail):

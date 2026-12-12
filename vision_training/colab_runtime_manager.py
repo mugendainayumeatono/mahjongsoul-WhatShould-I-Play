@@ -51,6 +51,7 @@ from vision_training.start_training import (  # noqa: E402
     COLAB_CLIENT_AGENT,
     DEFAULT_ACCELERATOR_WAIT_INTERVAL,
     DEFAULT_ACCELERATOR_WAIT_RETRIES,
+    IMAGE_EXTENSIONS,
     TOKEN_REFRESH_MARGIN_SECONDS,
     ColabApiError,
     ColabJupyterClient,
@@ -61,7 +62,7 @@ from vision_training.start_training import (  # noqa: E402
     _extract_runtime_variant,
     _join_remote_path,
     _parse_rfc3339,
-    collect_dataset_images,
+    collect_dataset_files,
     is_retryable_provisioning_error,
     patch_colab_notebook,
     print_runtime_specs,
@@ -1442,6 +1443,81 @@ class _ThreadLocalStreamRouter:
 # ---------------------------------------------------------------------------
 
 
+def _collect_and_validate_keepalive_dataset(
+    data_dir: Path,
+) -> Tuple[List[Tuple[Path, str]], Dict[str, int]]:
+    """Collect all keep-alive dataset files (``tile/`` + ``table/``) and validate ``table/`` for detector training."""
+    resolved_dir = Path(data_dir).expanduser().resolve()
+    dataset_files = collect_dataset_files(resolved_dir)
+    if not dataset_files:
+        raise ValueError(f"Keep-alive dataset directory contains no dataset files: {resolved_dir}")
+
+    tile_classes: set[str] = set()
+    tile_image_count = 0
+    table_file_count = 0
+    table_image_count = 0
+    table_annotation_count = 0
+    total_image_count = 0
+    table_images_by_parent: Dict[PurePosixPath, Dict[str, str]] = {}
+    table_box_files: List[Tuple[PurePosixPath, str]] = []
+
+    for file_path, rel_arc in dataset_files:
+        norm_rel = rel_arc.replace("\\", "/").lstrip("/")
+        rel_posix = PurePosixPath(norm_rel)
+        parts = rel_posix.parts
+        is_image = file_path.suffix.lower() in IMAGE_EXTENSIONS
+        if is_image:
+            total_image_count += 1
+
+        if len(parts) >= 3 and parts[0] == "tile" and is_image:
+            tile_classes.add(parts[1])
+            tile_image_count += 1
+        elif len(parts) >= 2 and parts[0] == "table":
+            table_file_count += 1
+            if is_image:
+                table_image_count += 1
+                stem = rel_posix.stem
+                base_stem = stem[:-4] if stem.endswith("_raw") else stem
+                parent_map = table_images_by_parent.setdefault(rel_posix.parent, {})
+                if base_stem not in parent_map or stem.endswith("_raw"):
+                    parent_map[base_stem] = norm_rel
+            elif rel_posix.name.endswith("_boxes.txt"):
+                table_annotation_count += 1
+                base_stem = rel_posix.name[: -len("_boxes.txt")]
+                table_box_files.append((rel_posix.parent, base_stem))
+
+    table_dir = resolved_dir / "table"
+    if not table_dir.is_dir():
+        raise ValueError(
+            f"Keep-alive dataset is missing required 'table/' subdirectory for detector training: {resolved_dir}"
+        )
+
+    paired_table_samples = sum(
+        1
+        for parent, base_stem in table_box_files
+        if base_stem in table_images_by_parent.get(parent, {})
+    )
+    if table_image_count == 0 or table_annotation_count == 0 or paired_table_samples == 0:
+        raise ValueError(
+            f"Keep-alive dataset 'table/' directory must contain paired table images and '*_boxes.txt' "
+            f"annotations for detector training: {table_dir} "
+            f"(found images={table_image_count}, boxes={table_annotation_count}, paired={paired_table_samples})."
+        )
+
+    dataset_stats = {
+        "dataset_files": len(dataset_files),
+        "dataset_images": total_image_count,
+        "dataset_classes": len(tile_classes),
+        "tile_images": tile_image_count,
+        "tile_classes": len(tile_classes),
+        "table_files": table_file_count,
+        "table_images": table_image_count,
+        "table_annotations": table_annotation_count,
+        "table_samples": paired_table_samples,
+    }
+    return dataset_files, dataset_stats
+
+
 def build_keepalive_training_package(
     repo_root: Path,
     staging_dir: Path,
@@ -1450,7 +1526,7 @@ def build_keepalive_training_package(
     config_path: Optional[Path] = None,
     accelerator: Optional[str] = None,
 ) -> Tuple[Path, Dict[str, int]]:
-    """Package training code, validated config, independent keep-alive dataset, and patched notebook.
+    """Package training code, validated config, independent keep-alive dataset (tile/ + table/), and patched notebook.
 
     Writes ``<staging_dir>/keepalive_training_package.zip`` and NEVER touches
     ``vision_training/build/`` or ``vision_training/outputs/``.
@@ -1482,9 +1558,7 @@ def build_keepalive_training_package(
     )
 
     validate_training_config(resolved_config_path, stage="detector")
-    dataset_images = collect_dataset_images(resolved_data_dir)
-    if not dataset_images:
-        raise ValueError(f"Keep-alive dataset directory contains no images: {resolved_data_dir}")
+    dataset_files, dataset_stats = _collect_and_validate_keepalive_dataset(resolved_data_dir)
 
     config_arcname = resolve_bundle_config_arcname(resolved_config_path, resolved_repo)
     staged_nb_path = resolved_staging / "colab_train_cnn.ipynb"
@@ -1499,7 +1573,6 @@ def build_keepalive_training_package(
 
     package_path = resolved_staging / KEEPALIVE_PACKAGE_FILENAME
     code_count = 0
-    dataset_classes: set[str] = set()
     total_files = 0
 
     try:
@@ -1521,15 +1594,10 @@ def build_keepalive_training_package(
             zf.write(staged_nb_path, arcname="vision_training/colab_train_cnn.ipynb")
             total_files += 1
 
-            # 4) Independent keep-alive dataset (NO Google Drive dependency)
-            for img_path, rel_arc in dataset_images:
+            # 4) Independent keep-alive dataset (full tile/ + table/ including *_boxes.txt; NO Google Drive dependency)
+            for file_path, rel_arc in dataset_files:
                 norm_rel = rel_arc.replace("\\", "/").lstrip("/")
-                zf.write(img_path, arcname=f"vision_training/keepalive_data_set/{norm_rel}")
-                parts = PurePosixPath(norm_rel).parts
-                if len(parts) >= 3 and parts[0] == "tile":
-                    dataset_classes.add(parts[1])
-                elif len(parts) >= 2 and parts[0] != "table":
-                    dataset_classes.add(parts[0])
+                zf.write(file_path, arcname=f"vision_training/keepalive_data_set/{norm_rel}")
                 total_files += 1
     finally:
         try:
@@ -1539,8 +1607,7 @@ def build_keepalive_training_package(
 
     stats = {
         "code_files": code_count,
-        "dataset_images": len(dataset_images),
-        "dataset_classes": len(dataset_classes),
+        **dataset_stats,
         "total_files": total_files,
     }
     return package_path, stats
@@ -3149,8 +3216,7 @@ class _SingletonRuntimeDaemon:
 
         # Validate dataset & config up front before mutating daemon state.
         validate_training_config(Path(config_path), stage="detector")
-        if not collect_dataset_images(Path(data_dir)):
-            raise ValueError(f"Keep-alive dataset directory contains no images: {data_dir}")
+        _collect_and_validate_keepalive_dataset(Path(data_dir))
 
         auth = _AuthConfig(
             access_token=str(req.get("access_token")).strip() if req.get("access_token") else None,
@@ -3443,7 +3509,10 @@ class _SingletonRuntimeDaemon:
                 self._append_long_keepalive_log(
                     log_path,
                     f"Built {pkg_path.name} (code={pkg_stats['code_files']}, "
-                    f"images={pkg_stats['dataset_images']}, classes={pkg_stats['dataset_classes']}).",
+                    f"files={pkg_stats['dataset_files']}, "
+                    f"table_samples={pkg_stats['table_samples']}, "
+                    f"tile_images={pkg_stats['tile_images']}, "
+                    f"tile_classes={pkg_stats['tile_classes']}).",
                 )
 
                 if cancel_event.is_set() or self._shutdown_event.is_set():
@@ -4882,8 +4951,7 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
 
         # Validate config and dataset locally before any network or daemon calls.
         validate_training_config(config_path, stage="detector")
-        if not collect_dataset_images(data_dir):
-            raise ValueError(f"Keep-alive dataset directory contains no images: {data_dir}")
+        _collect_and_validate_keepalive_dataset(data_dir)
 
         target_name: Optional[str] = None
         raw_runtime: Optional[Dict[str, Any]] = None

@@ -47,7 +47,9 @@ from vision_training.cnn.constants import (
     LOCATOR_OUTPUT_NAMES,
     LOCATOR_STRIDE,
     LOCATOR_TRAINING_PARAMS,
+    TABLE_DATASET_SUBDIR,
     TILE_CLASSES,
+    TILE_DATASET_SUBDIR,
     TILE_INPUT_SIZE,
     TILE_TRAINING_PARAMS,
     VALID_TRAINING_PRECISIONS,
@@ -58,13 +60,20 @@ from vision_training.cnn.constants import (
     validate_training_config,
 )
 from vision_training.cnn.dataset import (
+    TableSample,
     TileSample,
+    build_table_board_torch_dataset,
     build_tile_torch_dataset,
     compute_class_weights,
     read_image_bgr,
+    resolve_table_dataset_dir,
+    resolve_tile_dataset_dir,
+    scan_table_dataset,
     scan_tile_dataset,
-    stratified_group_split,
+    stratified_table_split,
+    stratified_tile_split,
     summarize_dataset,
+    summarize_table_dataset,
     write_image_png,
 )
 from vision_training.cnn.models import (
@@ -74,7 +83,6 @@ from vision_training.cnn.models import (
     create_locator_loss,
     create_tile_cnn,
 )
-from vision_training.cnn.synthetic_board import build_synthetic_board_torch_dataset
 
 
 def _has_tpu_hardware_env() -> bool:
@@ -1568,13 +1576,11 @@ def _train_tile_stage(
 
 
 def _train_detector_stage(
-    train_samples: Sequence[TileSample],
-    val_samples: Sequence[TileSample],
+    train_samples: Sequence[TableSample],
+    val_samples: Sequence[TableSample],
     output_dir: Path,
     *,
     epochs: int,
-    boards_per_epoch: int,
-    val_boards: int,
     batch_size: int,
     lr: float,
     seed: int,
@@ -1588,6 +1594,9 @@ def _train_detector_stage(
     import torch
     from torch.utils.data import DataLoader
 
+    if not train_samples:
+        raise ValueError("Board detector stage requires at least 1 training table sample.")
+
     resolved_prec = (
         precision_info
         if precision_info is not None
@@ -1595,39 +1604,47 @@ def _train_detector_stage(
     )
     is_tpu = _is_tpu_device(device)
     print(
-        f"\n=== Stage 2: Board Detector (train_boards={boards_per_epoch}/epoch, "
-        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, "
+        f"\n=== Stage 2: Board Detector ({len(train_samples)} train tables, "
+        f"{len(val_samples)} val tables, epochs={epochs}, batch_size={batch_size}, "
         f"device={device}, precision={resolved_prec['effective']}) ==="
     )
 
     pin_mem = device.type == "cuda"
-    train_dl_kwargs = _dataloader_kwargs_for_device(device, num_workers, persistent=True, prefetch_factor=4)
-    val_workers = min(num_workers, 2) if num_workers > 0 else 0
+    train_workers = min(num_workers, max(1, len(train_samples))) if num_workers > 0 else 0
+    train_dl_kwargs = _dataloader_kwargs_for_device(device, train_workers, persistent=True, prefetch_factor=4)
+    val_precompute = len(val_samples) <= 64
+    val_workers = 0 if val_precompute else (min(num_workers, 2) if num_workers > 0 else 0)
     val_dl_kwargs = _dataloader_kwargs_for_device(device, val_workers, persistent=True, prefetch_factor=2)
 
-    train_ds = build_synthetic_board_torch_dataset(
+    train_ds = build_table_board_torch_dataset(
         train_samples,
-        num_samples=boards_per_epoch,
+        class_agnostic=False,
+        augment=True,
         img_size=DETECTOR_INPUT_SIZE,
         stride=DETECTOR_STRIDE,
         seed=seed,
+        cache_images=(len(train_samples) <= 256),
+        precompute_tensors=False,
     )
     train_drop_last = bool(is_tpu and len(train_ds) >= batch_size)
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=num_workers,
+        num_workers=train_workers,
         pin_memory=pin_mem,
         drop_last=train_drop_last,
         **train_dl_kwargs,
     )
-    val_ds = build_synthetic_board_torch_dataset(
+    val_ds = build_table_board_torch_dataset(
         val_samples,
-        num_samples=val_boards,
+        class_agnostic=False,
+        augment=False,
         img_size=DETECTOR_INPUT_SIZE,
         stride=DETECTOR_STRIDE,
         seed=seed + 99999,
+        cache_images=(len(val_samples) <= 256),
+        precompute_tensors=val_precompute,
     )
     val_loader = DataLoader(
         val_ds,
@@ -1668,6 +1685,7 @@ def _train_detector_stage(
         "persistent_workers": bool(train_dl_kwargs.get("persistent_workers", False)),
         "prefetch_factor": train_dl_kwargs.get("prefetch_factor"),
         "device_prefetch": bool(is_tpu),
+        "val_precomputed_in_ram": bool(val_precompute),
         "optimizer_foreach": bool(optimizer_foreach),
     }
     if is_tpu:
@@ -1801,8 +1819,9 @@ def _train_detector_stage(
                 f"({elapsed:.1f}s | data={data_sec:.2f}s step={step_sec:.2f}s {samples_per_sec:.1f}/s)"
             )
 
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
+            eval_loss = val_loss if val_total > 0 else tr_loss
+            if eval_loss < best_val_loss:
+                best_val_loss = eval_loss
                 best_epoch = epoch
                 torch.save(
                     {
@@ -1813,7 +1832,7 @@ def _train_detector_stage(
                         "input_size": DETECTOR_INPUT_SIZE,
                         "stride": DETECTOR_STRIDE,
                         "epoch": epoch,
-                        "val_loss": val_loss,
+                        "val_loss": eval_loss,
                         "precision": resolved_prec["effective"],
                         "from_scratch": True,
                     },
@@ -1853,13 +1872,11 @@ def _train_detector_stage(
 
 
 def train_tile_locator(
-    train_samples: Sequence[TileSample],
-    val_samples: Sequence[TileSample],
+    train_samples: Sequence[TableSample],
+    val_samples: Sequence[TableSample],
     output_dir: Path,
     *,
     epochs: int,
-    boards_per_epoch: int,
-    val_boards: int,
     batch_size: int,
     lr: float,
     seed: int,
@@ -1874,6 +1891,9 @@ def train_tile_locator(
     import torch
     from torch.utils.data import DataLoader
 
+    if not train_samples:
+        raise ValueError("Tile locator stage requires at least 1 training table sample.")
+
     resolved_prec = (
         precision_info
         if precision_info is not None
@@ -1881,39 +1901,47 @@ def train_tile_locator(
     )
     is_tpu = _is_tpu_device(device)
     print(
-        f"\n=== Stage 3: Tile Locator (train_boards={boards_per_epoch}/epoch, "
-        f"val_boards={val_boards}, epochs={epochs}, batch_size={batch_size}, "
+        f"\n=== Stage 3: Tile Locator ({len(train_samples)} train tables, "
+        f"{len(val_samples)} val tables, epochs={epochs}, batch_size={batch_size}, "
         f"device={device}, precision={resolved_prec['effective']}) ==="
     )
 
     pin_mem = device.type == "cuda"
-    train_dl_kwargs = _dataloader_kwargs_for_device(device, num_workers, persistent=True, prefetch_factor=4)
-    val_workers = min(num_workers, 2) if num_workers > 0 else 0
+    train_workers = min(num_workers, max(1, len(train_samples))) if num_workers > 0 else 0
+    train_dl_kwargs = _dataloader_kwargs_for_device(device, train_workers, persistent=True, prefetch_factor=4)
+    val_precompute = len(val_samples) <= 64
+    val_workers = 0 if val_precompute else (min(num_workers, 2) if num_workers > 0 else 0)
     val_dl_kwargs = _dataloader_kwargs_for_device(device, val_workers, persistent=True, prefetch_factor=2)
 
-    train_ds = build_synthetic_board_torch_dataset(
+    train_ds = build_table_board_torch_dataset(
         train_samples,
-        num_samples=boards_per_epoch,
+        class_agnostic=True,
+        augment=True,
         img_size=LOCATOR_INPUT_SIZE,
         stride=LOCATOR_STRIDE,
         seed=seed,
+        cache_images=(len(train_samples) <= 256),
+        precompute_tensors=False,
     )
     train_drop_last = bool(is_tpu and len(train_ds) >= batch_size)
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=num_workers,
+        num_workers=train_workers,
         pin_memory=pin_mem,
         drop_last=train_drop_last,
         **train_dl_kwargs,
     )
-    val_ds = build_synthetic_board_torch_dataset(
+    val_ds = build_table_board_torch_dataset(
         val_samples,
-        num_samples=val_boards,
+        class_agnostic=True,
+        augment=False,
         img_size=LOCATOR_INPUT_SIZE,
         stride=LOCATOR_STRIDE,
         seed=seed + 99999,
+        cache_images=(len(val_samples) <= 256),
+        precompute_tensors=val_precompute,
     )
     val_loader = DataLoader(
         val_ds,
@@ -1957,6 +1985,7 @@ def train_tile_locator(
         "persistent_workers": bool(train_dl_kwargs.get("persistent_workers", False)),
         "prefetch_factor": train_dl_kwargs.get("prefetch_factor"),
         "device_prefetch": bool(is_tpu),
+        "val_precomputed_in_ram": bool(val_precompute),
         "optimizer_foreach": bool(optimizer_foreach),
     }
     if is_tpu:
@@ -2083,8 +2112,9 @@ def train_tile_locator(
                 f"({elapsed:.1f}s | data={data_sec:.2f}s step={step_sec:.2f}s {samples_per_sec:.1f}/s)"
             )
 
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
+            eval_loss = val_loss if val_total > 0 else tr_loss
+            if eval_loss < best_val_loss:
+                best_val_loss = eval_loss
                 best_epoch = epoch
                 torch.save(
                     {
@@ -2096,7 +2126,7 @@ def train_tile_locator(
                         "stride": LOCATOR_STRIDE,
                         "output_names": list(LOCATOR_OUTPUT_NAMES),
                         "epoch": epoch,
-                        "val_loss": val_loss,
+                        "val_loss": eval_loss,
                         "precision": resolved_prec["effective"],
                         "from_scratch": True,
                     },
@@ -2389,6 +2419,19 @@ def _resolve_config_path(raw_path: str) -> Path:
     return cwd_candidate
 
 
+def _resolve_data_dir(raw_path: str) -> Path:
+    candidate = Path(raw_path)
+    if candidate.is_absolute() or candidate.exists():
+        return candidate
+    vision_candidate = Path(__file__).resolve().parent / candidate
+    if vision_candidate.is_dir():
+        return vision_candidate
+    repo_candidate = _REPO_ROOT / candidate
+    if repo_candidate.is_dir():
+        return repo_candidate
+    return candidate
+
+
 def load_training_config(config_path: Path) -> Dict[str, Any]:
     """Load and validate a JSON training parameter config file (without enforcing required keys yet)."""
     if not config_path.is_file():
@@ -2449,8 +2492,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--data-dir",
-        default="vision_training/data_set",
-        help="Dataset root directory containing tile/<class>/ (or direct <class>/ folders; default: vision_training/data_set).",
+        default="data_set",
+        help=(
+            f"Dataset root directory containing '{TILE_DATASET_SUBDIR}/' (for tile) and "
+            f"'{TABLE_DATASET_SUBDIR}/' (for detector/locator) subdirectories "
+            "(default: data_set; do not pass data_set/tile)."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -2465,18 +2512,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epochs-tile", type=int, default=None, help="Tile CNN epochs (overrides config).")
     parser.add_argument("--epochs-detector", type=int, default=None, help="Detector epochs (overrides config).")
     parser.add_argument("--epochs-locator", type=int, default=None, help="Locator epochs (overrides config).")
-    parser.add_argument(
-        "--boards-per-epoch",
-        type=int,
-        default=None,
-        help="Synthetic training boards per epoch for detector/locator (overrides config).",
-    )
-    parser.add_argument(
-        "--val-boards",
-        type=int,
-        default=None,
-        help="Synthetic validation boards for detector/locator (overrides config).",
-    )
     parser.add_argument("--batch-size", type=int, default=None, help="Tile classifier batch size (overrides config).")
     parser.add_argument(
         "--detector-batch-size",
@@ -2561,7 +2596,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     export_onnx = bool(training_params["export_onnx"])
     tpu_compile_mode = str(getattr(args, "tpu_compile", "auto") or "auto").strip().lower()
 
-    data_dir = Path(args.data_dir)
+    data_dir = _resolve_data_dir(args.data_dir)
     output_dir = Path(args.output_dir)
 
     try:
@@ -2592,21 +2627,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if tpu_cache_dir:
         print(f"TPU persistent compilation cache: {tpu_cache_dir}")
 
-    samples = scan_tile_dataset(data_dir)
-    if not samples:
-        print(f"Error: no training images found in {data_dir}", file=sys.stderr)
+    need_tile = "tile" in selected_stages
+    need_table = ("detector" in selected_stages) or ("locator" in selected_stages)
+
+    tile_dir: Optional[Path] = None
+    table_dir: Optional[Path] = None
+    tile_dataset_summary: Optional[Dict[str, Any]] = None
+    table_dataset_summary: Optional[Dict[str, Any]] = None
+    tile_train_samples: List[TileSample] = []
+    tile_val_samples: List[TileSample] = []
+    table_train_samples: List[TableSample] = []
+    table_val_samples: List[TableSample] = []
+
+    try:
+        if need_tile:
+            tile_dir = resolve_tile_dataset_dir(data_dir)
+            tile_samples = scan_tile_dataset(tile_dir)
+            if not tile_samples:
+                print(f"Error: no tile training images found in {tile_dir}", file=sys.stderr)
+                return 1
+            tile_dataset_summary = summarize_dataset(tile_samples)
+            tile_train_samples, tile_val_samples = stratified_tile_split(
+                tile_samples, val_ratio=0.15, seed=seed
+            )
+            print(
+                f"Scanned {len(tile_samples)} tile crops from {tile_dir} -> "
+                f"train={len(tile_train_samples)}, val={len(tile_val_samples)}"
+            )
+            scarce = tile_dataset_summary.get("scarce_classes")
+            if scarce:
+                print(f"Note: scarce tile classes (<20 samples): {scarce}")
+
+        if need_table:
+            table_dir = resolve_table_dataset_dir(data_dir)
+            table_samples = scan_table_dataset(table_dir)
+            if not table_samples:
+                print(f"Error: no table training samples found in {table_dir}", file=sys.stderr)
+                return 1
+            table_dataset_summary = summarize_table_dataset(table_samples)
+            table_train_samples, table_val_samples = stratified_table_split(
+                table_samples, val_ratio=0.15, seed=seed
+            )
+            print(
+                f"Scanned {len(table_samples)} table frames "
+                f"({table_dataset_summary['non_empty_images']} non-empty, "
+                f"{table_dataset_summary['empty_images']} empty, "
+                f"{table_dataset_summary['total_boxes']} boxes) from {table_dir} -> "
+                f"train={len(table_train_samples)}, val={len(table_val_samples)}"
+            )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
-    dataset_summary = summarize_dataset(samples)
-    train_samples, val_samples = stratified_group_split(
-        samples, val_ratio=0.15, seed=seed
-    )
-    print(
-        f"Scanned {len(samples)} crops from {data_dir} -> "
-        f"train={len(train_samples)}, val={len(val_samples)}"
-    )
-    scarce = dataset_summary.get("scarce_classes") or dataset_summary.get("low_count_classes")
-    if scarce:
-        print(f"Note: scarce classes (<20 base groups): {scarce}")
 
     _save_labels_json(output_dir)
     start_ts = time.perf_counter()
@@ -2618,8 +2689,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if "tile" in selected_stages:
             tile_res = _train_tile_stage(
-                train_samples,
-                val_samples,
+                tile_train_samples,
+                tile_val_samples,
                 output_dir,
                 epochs=int(training_params["epochs_tile"]),
                 batch_size=int(training_params["batch_size"]),
@@ -2635,12 +2706,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if "detector" in selected_stages:
             det_res = _train_detector_stage(
-                train_samples,
-                val_samples,
+                table_train_samples,
+                table_val_samples,
                 output_dir,
                 epochs=int(training_params["epochs_detector"]),
-                boards_per_epoch=int(training_params["boards_per_epoch"]),
-                val_boards=int(training_params["val_boards"]),
                 batch_size=int(training_params["detector_batch_size"]),
                 lr=lr,
                 seed=seed,
@@ -2654,12 +2723,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if "locator" in selected_stages:
             locator_res = train_tile_locator(
-                train_samples,
-                val_samples,
+                table_train_samples,
+                table_val_samples,
                 output_dir,
                 epochs=int(training_params["epochs_locator"]),
-                boards_per_epoch=int(training_params["boards_per_epoch"]),
-                val_boards=int(training_params["val_boards"]),
                 batch_size=int(training_params["locator_batch_size"]),
                 lr=lr,
                 seed=seed,
@@ -2712,9 +2779,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "resource_stats": resource_stats,
         "seed": seed,
         "data_dir": str(data_dir),
+        "tile_data_dir": str(tile_dir) if tile_dir is not None else None,
+        "table_data_dir": str(table_dir) if table_dir is not None else None,
         "output_dir": str(output_dir),
-        "dataset_summary": dataset_summary,
-        "split_counts": {"train": len(train_samples), "val": len(val_samples)},
+        "dataset_summary": tile_dataset_summary,
+        "table_dataset_summary": table_dataset_summary,
+        "split_counts": {
+            "tile": {"train": len(tile_train_samples), "val": len(tile_val_samples)} if need_tile else None,
+            "table": {"train": len(table_train_samples), "val": len(table_val_samples)} if need_table else None,
+        },
         "tile_classifier": tile_res,
         "board_detector": det_res,
         "tile_locator": locator_res,

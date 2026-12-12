@@ -2024,8 +2024,8 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
                 # 4) Feed all three outputs directly into start_training.main(["--existing-runtime", ...])
                 data_dir = tmp / "data_set"
-                (data_dir / "1m").mkdir(parents=True)
-                (data_dir / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+                (data_dir / "tile" / "1m").mkdir(parents=True)
+                (data_dir / "tile" / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
 
                 expected_keep_line = (
                     f"Keeping externally managed Colab runtime alive: {expected_name} "
@@ -2047,7 +2047,9 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                         self.state.deleted_runtimes.clear()
                         self.state.deleted_sessions.clear()
                         ws.fail_execution = should_fail
+                        ws.fail_on_substring = "RUNTIME_VARIANT" if should_fail else None
                         ws.received_code = ""
+                        ws.received_codes.clear()
 
                         build_dir = tmp / f"build_{label}"
                         out_dir = tmp / f"out_{label}"
@@ -2721,49 +2723,113 @@ class TestKeepAliveAssets(unittest.TestCase):
         )
 
     def test_keepalive_dataset_covers_all_classes_with_split(self) -> None:
-        from vision_training.cnn.constants import CLASSIFIER_CLASSES
-        from vision_training.cnn.dataset import scan_tile_dataset, stratified_group_split
+        import cv2
+        import numpy as np
+        from vision_training.cnn.constants import CLASSIFIER_CLASSES, TILE_CLASSES
+        from vision_training.cnn.dataset import (
+            scan_table_dataset,
+            scan_tile_dataset,
+            stratified_table_split,
+            stratified_tile_split,
+        )
 
         data_dir = VISION_DIR / "keepalive_data_set"
         self.assertTrue(data_dir.is_dir())
-        samples = scan_tile_dataset(data_dir)
-        labels = {s.label for s in samples}
+        # Canonical layout matching vision_training/data_set/: tile/ and table/ only
+        self.assertEqual({p.name for p in data_dir.iterdir() if p.is_dir()}, {"tile", "table"})
+
+        # 1) Tile dataset: all 38 classes, >=2 images per class, 15% stratified split
+        tile_samples = scan_tile_dataset(data_dir)
+        labels = {s.label for s in tile_samples}
         self.assertEqual(labels, set(CLASSIFIER_CLASSES))
         self.assertEqual(len(CLASSIFIER_CLASSES), 38)
-        groups: dict[str, set[str]] = {}
-        for s in samples:
-            groups.setdefault(s.label, set()).add(s.base_group)
+        per_class_counts: dict[str, int] = {}
+        for s in tile_samples:
+            per_class_counts[s.label] = per_class_counts.get(s.label, 0) + 1
         for label in CLASSIFIER_CLASSES:
-            self.assertGreaterEqual(len(groups.get(label, set())), 2, msg=f"class {label} needs >=2 base groups")
-        train, val = stratified_group_split(samples, val_ratio=0.15, seed=42)
+            self.assertGreaterEqual(per_class_counts.get(label, 0), 2, msg=f"class {label} needs >=2 samples")
+        train, val = stratified_tile_split(tile_samples, val_ratio=0.15, seed=42)
         self.assertGreater(len(train), 0)
         self.assertGreater(len(val), 0)
         self.assertEqual({s.label for s in train}, set(CLASSIFIER_CLASSES))
         self.assertEqual({s.label for s in val}, set(CLASSIFIER_CLASSES))
-        # Git-tracked & small: never ignored, well under 1 MB
-        total = sum(p.stat().st_size for p in data_dir.rglob("*.png"))
+
+        # 2) Table dataset: 5 non-empty + 1 empty real 796x597 frames with *_boxes.txt annotations
+        table_dir = data_dir / "table"
+        jpg_files = sorted(table_dir.glob("keepalive_*_raw.jpg"))
+        box_files = sorted(table_dir.glob("keepalive_*_boxes.txt"))
+        self.assertEqual(len(jpg_files), 6)
+        self.assertEqual(len(box_files), 6)
+        non_empty_frames = 0
+        empty_frames = 0
+        covered_table_labels: set[str] = set()
+        for jpg_path, box_path in zip(jpg_files, box_files):
+            img = cv2.imdecode(np.fromfile(str(jpg_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(img, msg=f"Failed to decode {jpg_path}")
+            self.assertEqual(img.shape[:2], (597, 796), msg=f"Expected 796x597 for {jpg_path}")
+            lines = [ln.strip() for ln in box_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertGreaterEqual(len(lines), 1)
+            self.assertEqual(lines[0], "796x597")
+            if len(lines) == 1:
+                empty_frames += 1
+            else:
+                non_empty_frames += 1
+                for ln in lines[1:]:
+                    covered_table_labels.add(ln.split()[0])
+        self.assertEqual(non_empty_frames, 5)
+        self.assertEqual(empty_frames, 1)
+        self.assertTrue(covered_table_labels.issubset(set(TILE_CLASSES)))
+        self.assertGreaterEqual(len(covered_table_labels), 30)
+
+        table_samples = scan_table_dataset(data_dir)
+        self.assertEqual(len(table_samples), 6)
+        t_train, t_val = stratified_table_split(table_samples, val_ratio=0.15, seed=42)
+        self.assertGreaterEqual(len(t_train), 4)
+        self.assertGreaterEqual(len(t_val), 1)
+        self.assertEqual(len(t_train) + len(t_val), 6)
+
+        # 3) Git-tracked & compact: never ignored, total footprint under 1 MB
+        total = sum(p.stat().st_size for p in data_dir.rglob("*") if p.is_file())
         self.assertLess(total, 1_000_000)
-        proc = subprocess.run(
-            ["git", "check-ignore", "-q", str(data_dir / "1m" / "keepalive_01.png")],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            check=False,
-        )
-        self.assertNotEqual(proc.returncode, 0, msg="keepalive_data_set must not be git-ignored")
+        for sample_path in (
+            data_dir / "tile" / "1m" / "keepalive_01.png",
+            data_dir / "table" / "keepalive_01_raw.jpg",
+            data_dir / "table" / "keepalive_01_boxes.txt",
+        ):
+            self.assertTrue(sample_path.is_file(), msg=f"Missing expected asset: {sample_path}")
+            proc = subprocess.run(
+                ["git", "check-ignore", "-q", str(sample_path)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, msg=f"{sample_path} must not be git-ignored")
 
     def test_keepalive_config_validates(self) -> None:
         cfg_path = VISION_DIR / "configs" / "keepalive_detector_5epochs.json"
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(raw["epochs_detector"], 5)
-        self.assertEqual(raw["boards_per_epoch"], 400)
-        self.assertEqual(raw["val_boards"], 60)
+        self.assertEqual(raw["detector_batch_size"], 4)
+        self.assertNotIn("boards_per_epoch", raw)
+        self.assertNotIn("val_boards", raw)
         self.assertIs(raw["export_onnx"], False)
         validated = start_training.validate_training_config(cfg_path, stage="detector")
         self.assertEqual(validated["epochs_detector"], 5)
-        self.assertEqual(validated["boards_per_epoch"], 400)
-        self.assertEqual(validated["val_boards"], 60)
+        self.assertEqual(validated["detector_batch_size"], 4)
+        self.assertNotIn("boards_per_epoch", validated)
+        self.assertNotIn("val_boards", validated)
         self.assertIs(validated["export_onnx"], False)
         start_training.validate_training_config(cfg_path, stage="all")
+
+        # Legacy synthetic-board keys must be rejected by the updated schema
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy_cfg = Path(tmpdir) / "legacy_keepalive.json"
+            legacy_cfg.write_text(
+                json.dumps({**raw, "boards_per_epoch": 400, "val_boards": 60}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                start_training.validate_training_config(legacy_cfg, stage="detector")
 
     @staticmethod
     def _snapshot(path: Path) -> list[tuple[str, int, int]] | None:
@@ -2786,24 +2852,44 @@ class TestKeepAliveAssets(unittest.TestCase):
             self.assertIsInstance(stats, dict)
             for value in stats.values():
                 self.assertIsInstance(value, int)
+            self.assertEqual(stats["tile_images"], 76)
+            self.assertEqual(stats["tile_classes"], 38)
+            self.assertEqual(stats["dataset_classes"], 38)
+            self.assertEqual(stats["table_images"], 6)
+            self.assertEqual(stats["table_annotations"], 6)
+            self.assertEqual(stats["table_samples"], 6)
+            self.assertEqual(stats["table_files"], 12)
+            self.assertEqual(stats["dataset_images"], 82)
+            self.assertEqual(stats["dataset_files"], 88)
             with zipfile.ZipFile(pkg_path) as zf:
                 names = set(zf.namelist())
                 nb_name = next(n for n in names if n.endswith("colab_train_cnn.ipynb"))
                 notebook = json.loads(zf.read(nb_name).decode("utf-8"))
-            # Training code
+            # Training code (no deleted synthetic_board.py)
             self.assertIn("vision_training/train_cnn.py", names)
             self.assertTrue(any(n.startswith("vision_training/cnn/") and n.endswith(".py") for n in names))
+            self.assertNotIn("vision_training/cnn/synthetic_board.py", names)
             # Validated config
             self.assertIn("vision_training/configs/keepalive_detector_5epochs.json", names)
-            # Independent dataset for ALL 38 classes, never the Drive/full data_set
+            # Independent dataset: BOTH tile/<class>/*.png (38 classes) AND table/*_raw.jpg + *_boxes.txt
             from vision_training.cnn.constants import CLASSIFIER_CLASSES
 
-            ds_entries = [n for n in names if n.startswith("vision_training/keepalive_data_set/") and n.endswith(".png")]
+            tile_entries = [
+                n for n in names if n.startswith("vision_training/keepalive_data_set/tile/") and n.endswith(".png")
+            ]
             self.assertEqual(
-                {n.split("/")[2] for n in ds_entries},
+                {n.split("/")[3] for n in tile_entries},
                 set(CLASSIFIER_CLASSES),
             )
-            self.assertGreaterEqual(len(ds_entries), 76)
+            self.assertGreaterEqual(len(tile_entries), 76)
+            table_img_entries = [
+                n for n in names if n.startswith("vision_training/keepalive_data_set/table/") and n.endswith("_raw.jpg")
+            ]
+            table_box_entries = [
+                n for n in names if n.startswith("vision_training/keepalive_data_set/table/") and n.endswith("_boxes.txt")
+            ]
+            self.assertEqual(len(table_img_entries), 6)
+            self.assertEqual(len(table_box_entries), 6)
             self.assertFalse(any(n.startswith("vision_training/data_set/") for n in names))
             self.assertFalse(any("rclone" in n.lower() for n in names))
             self.assertFalse(any(n.endswith("data_set.zip") for n in names))
@@ -2816,6 +2902,39 @@ class TestKeepAliveAssets(unittest.TestCase):
             self.assertIn("keepalive_detector_5epochs.json", code_blob)
         self.assertEqual(self._snapshot(VISION_DIR / "build"), build_before)
         self.assertEqual(self._snapshot(VISION_DIR / "outputs"), outputs_before)
+
+    def test_build_keepalive_training_package_rejects_missing_table_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            staging = tmp / "staging"
+
+            # 1) Missing table/ subdirectory altogether (tile-only dataset)
+            tile_only = tmp / "tile_only"
+            (tile_only / "tile" / "1m").mkdir(parents=True)
+            (tile_only / "tile" / "1m" / "a.png").write_bytes(_build_minimal_png_bytes())
+            with self.assertRaisesRegex(ValueError, "table/"):
+                crm.build_keepalive_training_package(REPO_ROOT, staging, data_dir=tile_only)
+
+            # 2) table/ has image but no *_boxes.txt annotation
+            no_boxes = tmp / "no_boxes"
+            (no_boxes / "table").mkdir(parents=True)
+            (no_boxes / "table" / "sample_raw.png").write_bytes(_build_minimal_png_bytes())
+            with self.assertRaisesRegex(ValueError, "_boxes.txt"):
+                crm.build_keepalive_training_package(REPO_ROOT, staging, data_dir=no_boxes)
+
+            # 3) table/ has *_boxes.txt with no matching image
+            no_image = tmp / "no_image"
+            (no_image / "table").mkdir(parents=True)
+            (no_image / "table" / "sample_boxes.txt").write_text("796x597\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "paired"):
+                crm.build_keepalive_training_package(REPO_ROOT, staging, data_dir=no_image)
+
+            # 4) CLI long-keepalive rejects tile-only --data-dir locally before touching daemon/network
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf):
+                rc = crm.main(["long-keepalive", "--arm", "--data-dir", str(tile_only)])
+            self.assertEqual(rc, 1)
+            self.assertIn("table/", err_buf.getvalue())
 
     def test_build_keepalive_training_script_gpu_and_tpu(self) -> None:
         import ast
@@ -3048,13 +3167,21 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertTrue(self.state.training_finished.wait(timeout=60.0), msg="Cycle #1 never completed")
         self.assertGreaterEqual(time.monotonic() - t0, 1.9)
 
-        # Uploaded package: code + independent dataset, no rclone.conf / Drive / bundle zips
+        # Uploaded package: code + independent dataset (tile/ + table/), no rclone.conf / Drive / bundle zips
         self.assertIn("content/keepalive_training_package.zip", self.state.assembled_files)
         pkg_raw = self.state.assembled_files["content/keepalive_training_package.zip"]
         with zipfile.ZipFile(io.BytesIO(pkg_raw)) as zf:
             pkg_names = set(zf.namelist())
         self.assertIn("vision_training/train_cnn.py", pkg_names)
-        self.assertTrue(any(n.startswith("vision_training/keepalive_data_set/") for n in pkg_names))
+        self.assertTrue(
+            any(n.startswith("vision_training/keepalive_data_set/tile/") and n.endswith(".png") for n in pkg_names)
+        )
+        self.assertTrue(
+            any(n.startswith("vision_training/keepalive_data_set/table/") and n.endswith("_raw.jpg") for n in pkg_names)
+        )
+        self.assertTrue(
+            any(n.startswith("vision_training/keepalive_data_set/table/") and n.endswith("_boxes.txt") for n in pkg_names)
+        )
         uploaded = set(self.state.upload_chunks)
         self.assertFalse(any("rclone" in p for p in uploaded), msg=str(uploaded))
         self.assertNotIn("content/mahjong_cnn_bundle.zip", uploaded)
@@ -3065,6 +3192,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertGreaterEqual(len(train_execs), 1)
         code = train_execs[0]["code"]
         self.assertIn("detector", code)
+        self.assertIn("vision_training/keepalive_data_set", code)
         self.assertIn("keepalive_detector_5epochs.json", code)
         self.assertIn("keepalive_training_package.zip", code)
         self.assertNotIn("drive.mount", code)

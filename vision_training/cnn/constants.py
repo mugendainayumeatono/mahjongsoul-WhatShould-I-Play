@@ -66,22 +66,16 @@ TILE_TRAINING_PARAMS: Tuple[str, ...] = (
 )
 DETECTOR_TRAINING_PARAMS: Tuple[str, ...] = (
     "epochs_detector",
-    "boards_per_epoch",
-    "val_boards",
     "detector_batch_size",
 )
 LOCATOR_TRAINING_PARAMS: Tuple[str, ...] = (
     "epochs_locator",
-    "boards_per_epoch",
-    "val_boards",
     "locator_batch_size",
 )
 ALLOWED_CONFIG_KEYS: Tuple[str, ...] = (
     "epochs_tile",
     "epochs_detector",
     "epochs_locator",
-    "boards_per_epoch",
-    "val_boards",
     "batch_size",
     "detector_batch_size",
     "locator_batch_size",
@@ -97,8 +91,6 @@ POSITIVE_INT_CONFIG_KEYS = frozenset(
         "epochs_tile",
         "epochs_detector",
         "epochs_locator",
-        "boards_per_epoch",
-        "val_boards",
         "batch_size",
         "detector_batch_size",
         "locator_batch_size",

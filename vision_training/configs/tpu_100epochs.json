@@ -2,8 +2,6 @@
   "epochs_tile": 100,
   "epochs_detector": 100,
   "epochs_locator": 100,
-  "boards_per_epoch": 400,
-  "val_boards": 60,
   "batch_size": 128,
   "detector_batch_size": 32,
   "locator_batch_size": 32,
