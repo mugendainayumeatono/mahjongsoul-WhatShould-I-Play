@@ -106,7 +106,7 @@ def _find_daemon_pids(marker: str) -> list[int]:
                 cmdline = (entry / "cmdline").read_bytes()
             except OSError:
                 continue
-            if b"_singleton-daemon" in cmdline and marker_b in cmdline:
+            if b"_sd" in cmdline and marker_b in cmdline:
                 pid = int(entry.name)
                 if pid != os.getpid() and _pid_running(pid):
                     pids.append(pid)
@@ -141,7 +141,7 @@ def _find_daemon_pids(marker: str) -> list[int]:
             if (
                 isinstance(pid, int)
                 and pid != os.getpid()
-                and "_singleton-daemon" in cmd
+                and "_sd" in cmd
                 and marker in cmd
                 and _pid_running(pid)
             ):
@@ -1050,13 +1050,13 @@ class _CrmMockServerMixin:
         _kill_daemons_under(Path(state_dir))
 
     def _auth(self, token: str = "tok-ok") -> list[str]:
-        return ["--access-token", token, "--api-base-url", self.base_url]
+        return ["--acc-tok", token, "--api", self.base_url]
 
     def _wait_job_terminal(self, state_dir: Path, job_id: str, timeout: float = 15.0) -> dict:
         deadline = time.monotonic() + timeout
         rec: dict = {}
         while time.monotonic() < deadline:
-            rc_st, out_st, err_st = self._run_cli(["status", job_id, "--state-dir", str(state_dir), "--json"])
+            rc_st, out_st, err_st = self._run_cli(["status", job_id, "--state", str(state_dir), "-j"])
             self.assertEqual(rc_st, 0, msg=err_st)
             rec = json.loads(out_st)
             if rec["effective_status"] in ("succeeded", "failed", "stopped", "exited"):
@@ -1068,11 +1068,11 @@ class _CrmMockServerMixin:
         rc, out, err = self._run_cli(
             [
                 "acquire",
-                "--accelerator",
+                "--accel",
                 accelerator,
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *extra,
                 *self._auth(token),
             ]
@@ -1083,7 +1083,7 @@ class _CrmMockServerMixin:
         return launch
 
     def _list_json(self, state_dir: Path, *extra: str) -> list[dict]:
-        rc, out, err = self._run_cli(["list", "--json", "--state-dir", str(state_dir), *extra, *self._auth()])
+        rc, out, err = self._run_cli(["list", "-j", "--state", str(state_dir), *extra, *self._auth()])
         self.assertEqual(rc, 0, msg=err)
         return json.loads(out)
 
@@ -1109,12 +1109,12 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         rc, out, err = self._run_cli(
             [
                 "specs",
-                "--json",
-                "--access-token",
+                "-j",
+                "--acc-tok",
                 "tok-after",
-                "--quota-project",
+                "--quota",
                 "proj-after",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1128,14 +1128,14 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.state.calls.clear()
         rc2, out2, err2 = self._run_cli(
             [
-                "--access-token",
+                "--acc-tok",
                 "tok-before",
-                "--quota-project",
+                "--quota",
                 "proj-before",
-                "--api-base-url",
+                "--api",
                 self.base_url,
                 "list",
-                "--json",
+                "-j",
             ]
         )
         self.assertEqual(rc2, 0, msg=err2)
@@ -1144,7 +1144,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(hdrs_before.get("authorization"), "Bearer tok-before")
         self.assertEqual(hdrs_before.get("x-goog-user-project"), "proj-before")
 
-        # 3) --token-file resolution
+        # 3) --tok resolution
         self.state.calls.clear()
         with tempfile.TemporaryDirectory() as tmpdir:
             tok_file = Path(tmpdir) / "creds.json"
@@ -1172,10 +1172,10 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 rc3, _, err3 = self._run_cli(
                     [
                         "list",
-                        "--json",
-                        "--token-file",
+                        "-j",
+                        "--tok",
                         str(tok_file),
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -1190,19 +1190,19 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
-                    "--foreground",
-                    "--accelerator",
+                    "--fore",
+                    "--accel",
                     "T4",
-                    "--high-mem",
-                    "--runtime-id",
+                    "--high",
+                    "--rt",
                     "my-t4-rt",
-                    "--wait-timeout",
+                    "--wait-t",
                     "180",
-                    "--out-file",
+                    "--out",
                     str(out_file),
-                    "--access-token",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1232,7 +1232,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 out,
             )
 
-            # Verify --out-file content
+            # Verify --out content
             self.assertTrue(out_file.is_file())
             saved = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(saved["name"], "runtimes/rt-created-1")
@@ -1249,13 +1249,13 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc2, out2, err2 = self._run_cli(
                 [
                     "acquire",
-                    "--foreground",
-                    "--accelerator",
+                    "--fore",
+                    "--accel",
                     "V5E1",
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1266,17 +1266,17 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertEqual(parsed2["shape"], "SHAPE_STANDARD")
             self.assertEqual(self.state.deleted_runtimes, [])
 
-            # Verify --accelerator AUTO selects top eligible GPU (L4) and never deletes
+            # Verify --accel AUTO selects top eligible GPU (L4) and never deletes
             rc3, out3, err3 = self._run_cli(
                 [
                     "acquire",
-                    "--foreground",
-                    "--accelerator",
+                    "--fore",
+                    "--accel",
                     "AUTO",
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1304,21 +1304,21 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 rc, out, err = self._run_cli(
                     [
                         "acquire",
-                        "--foreground",
-                        "--accelerator",
+                        "--fore",
+                        "--accel",
                         "V6E1",
-                        "--wait-interval",
+                        "--wait-i",
                         "12.5",
-                        "--wait-retries",
+                        "--wait-r",
                         "5",
-                        "--wait-timeout",
+                        "--wait-t",
                         "240",
-                        "--out-file",
+                        "--out",
                         str(out_file),
-                        "--json",
-                        "--access-token",
+                        "-j",
+                        "--acc-tok",
                         "tok-ok",
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -1359,15 +1359,15 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
-                    "--foreground",
-                    "--accelerator",
+                    "--fore",
+                    "--accel",
                     "V6E1",
-                    "--wait-retries",
+                    "--wait-r",
                     "10",
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1394,16 +1394,16 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc2, _, err2 = self._run_cli(
                 [
                     "acquire",
-                    "--foreground",
-                    "--accelerator",
+                    "--fore",
+                    "--accel",
                     "V6E1",
-                    "--wait-interval",
+                    "--wait-i",
                     "5",
-                    "--wait-retries",
+                    "--wait-r",
                     "2",
-                    "--access-token",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1414,15 +1414,15 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
     def test_acquire_invalid_wait_args_fail_before_network(self) -> None:
         bad_arg_cases = (
-            ["--accelerator", "T4", "--wait-timeout", "0"],
-            ["--accelerator", "T4", "--wait-timeout", "-10"],
-            ["--accelerator", "T4", "--wait-timeout", "nan"],
-            ["--accelerator", "T4", "--wait-timeout", "inf"],
-            ["--accelerator", "T4", "--wait-interval", "-1"],
-            ["--accelerator", "T4", "--wait-interval", "nan"],
-            ["--accelerator", "T4", "--wait-interval", "inf"],
-            ["--accelerator", "T4", "--wait-retries", "-1"],
-            ["--accelerator", "   "],
+            ["--accel", "T4", "--wait-t", "0"],
+            ["--accel", "T4", "--wait-t", "-10"],
+            ["--accel", "T4", "--wait-t", "nan"],
+            ["--accel", "T4", "--wait-t", "inf"],
+            ["--accel", "T4", "--wait-i", "-1"],
+            ["--accel", "T4", "--wait-i", "nan"],
+            ["--accel", "T4", "--wait-i", "inf"],
+            ["--accel", "T4", "--wait-r", "-1"],
+            ["--accel", "   "],
             [],
         )
         for flags in bad_arg_cases:
@@ -1431,9 +1431,9 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 [
                     "acquire",
                     *flags,
-                    "--access-token",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1446,19 +1446,19 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         # 1) Empty list across all 3 output modes
         self.state.set_runtimes([])
         rc_empty_h, out_empty_h, err = self._run_cli(
-            ["list", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["list", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc_empty_h, 0, msg=err)
         self.assertIn("No active Colab runtimes found", out_empty_h)
 
         rc_empty_j, out_empty_j, _ = self._run_cli(
-            ["list", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["list", "-j", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc_empty_j, 0)
         self.assertEqual(json.loads(out_empty_j), [])
 
         rc_empty_n, out_empty_n, _ = self._run_cli(
-            ["list", "--names-only", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["list", "--names", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc_empty_n, 0)
         self.assertEqual(out_empty_n, "")
@@ -1487,7 +1487,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
         # Default human table + usage hints
         rc_tbl, out_tbl, _ = self._run_cli(
-            ["list", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["list", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc_tbl, 0)
         self.assertIn("runtimes/rt-gpu-t4", out_tbl)
@@ -1496,20 +1496,20 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.assertIn("--existing-runtime", out_tbl)
         self.assertIn("colab_runtime_manager.py release", out_tbl)
 
-        # Filter by --accelerator (case-insensitive) + --json + --out-file
+        # Filter by --accel (case-insensitive) + -j + --out
         with tempfile.TemporaryDirectory() as tmpdir:
             out_file = Path(tmpdir) / "sub" / "tpu_list.json"
             rc_acc, out_acc, _ = self._run_cli(
                 [
                     "list",
-                    "--accelerator",
+                    "--accel",
                     "v5e1",
-                    "--json",
-                    "--out-file",
+                    "-j",
+                    "--out",
                     str(out_file),
-                    "--access-token",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1521,16 +1521,16 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertEqual(arr[0]["accelerator"], "V5E1")
             self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), arr)
 
-            # Also verify --out-file works in human table mode
+            # Also verify --out works in human table mode
             human_out_file = Path(tmpdir) / "all_human.json"
             rc_hum_out, out_hum_out, _ = self._run_cli(
                 [
                     "list",
-                    "--out-file",
+                    "--out",
                     str(human_out_file),
-                    "--access-token",
+                    "--acc-tok",
                     "tok-ok",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -1538,16 +1538,16 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertIn("Saved 3 runtime record(s)", out_hum_out)
             self.assertEqual(len(json.loads(human_out_file.read_text(encoding="utf-8"))), 3)
 
-        # Filter by --variant accepting VARIANT_GPU and lowercase cpu + --names-only
+        # Filter by --var accepting VARIANT_GPU and lowercase cpu + --names
         rc_var1, out_var1, _ = self._run_cli(
             [
                 "list",
-                "--variant",
+                "--var",
                 "VARIANT_GPU",
-                "--names-only",
-                "--access-token",
+                "--names",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1557,22 +1557,22 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         rc_var2, out_var2, _ = self._run_cli(
             [
                 "list",
-                "--variant",
+                "--var",
                 "tpu",
-                "--names-only",
-                "--access-token",
+                "--names",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
         self.assertEqual(rc_var2, 0)
         self.assertEqual(out_var2.strip().splitlines(), ["runtimes/rt-tpu-v5e1"])
 
-        # --json and --names-only are mutually exclusive
+        # -j and --names are mutually exclusive
         with mock.patch.object(sys, "stderr", io.StringIO()):
             with self.assertRaises(SystemExit) as ctx:
-                crm.parse_args(["list", "--json", "--names-only"])
+                crm.parse_args(["list", "-j", "--names"])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_get_by_full_name_bare_id_and_json_file(self) -> None:
@@ -1595,7 +1595,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
         # 1) Full resource name (human output)
         rc1, out1, err1 = self._run_cli(
-            ["get", "runtimes/rt-gpu-1", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["get", "runtimes/rt-gpu-1", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc1, 0, msg=err1)
         self.assertIn("runtimes/rt-gpu-1", out1)
@@ -1603,9 +1603,9 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.assertIn("GPU", out1)
         self.assertIn("--existing-runtime runtimes/rt-gpu-1", out1)
 
-        # 2) Bare ID via `inspect` alias with `--json`
+        # 2) Bare ID via `inspect` alias with `-j`
         rc2, out2, err2 = self._run_cli(
-            ["get", "rt-tpu-2", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["get", "rt-tpu-2", "-j", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc2, 0, msg=err2)
         parsed2 = json.loads(out2)
@@ -1628,27 +1628,27 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             )
 
             rc3, out3, err3 = self._run_cli(
-                ["get", str(dict_file), "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+                ["get", str(dict_file), "-j", "--acc-tok", "tok-ok", "--api", self.base_url]
             )
             self.assertEqual(rc3, 0, msg=err3)
             self.assertEqual(json.loads(out3)["name"], "runtimes/rt-gpu-1")
 
             rc4, out4, err4 = self._run_cli(
-                ["get", str(one_list_file), "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+                ["get", str(one_list_file), "-j", "--acc-tok", "tok-ok", "--api", self.base_url]
             )
             self.assertEqual(rc4, 0, msg=err4)
             self.assertEqual(json.loads(out4)["name"], "runtimes/rt-tpu-2")
 
             self.state.calls.clear()
             rc5, _, err5 = self._run_cli(
-                ["get", str(two_list_file), "--access-token", "tok-ok", "--api-base-url", self.base_url]
+                ["get", str(two_list_file), "--acc-tok", "tok-ok", "--api", self.base_url]
             )
             self.assertEqual(rc5, 1)
             self.assertIn("ERROR:", err5)
             self.assertEqual(self.state.calls, [])
 
             rc6, _, err6 = self._run_cli(
-                ["get", str(tmp / "missing.json"), "--access-token", "tok-ok", "--api-base-url", self.base_url]
+                ["get", str(tmp / "missing.json"), "--acc-tok", "tok-ok", "--api", self.base_url]
             )
             self.assertEqual(rc6, 1)
             self.assertIn("not found", err6.lower())
@@ -1680,10 +1680,10 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                         str(list_file),
                         str(single_file),
                         "rt-3",
-                        "--json",
-                        "--access-token",
+                        "-j",
+                        "--acc-tok",
                         "tok-ok",
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -1698,7 +1698,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         # Single target via `delete` alias in human mode
         self.state.deleted_runtimes.clear()
         rc_del, out_del, err_del = self._run_cli(
-            ["release", "runtimes/rt-solo", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["release", "runtimes/rt-solo", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc_del, 0, msg=err_del)
         self.assertEqual(self.state.deleted_runtimes, ["runtimes/rt-solo"])
@@ -1713,17 +1713,17 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             ]
         )
 
-        # 1) --all with --accelerator filter
+        # 1) -a with --accel filter
         rc1, out1, err1 = self._run_cli(
             [
                 "release",
-                "--all",
-                "--accelerator",
+                "-a",
+                "--accel",
                 "v5e1",
-                "--json",
-                "--access-token",
+                "-j",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1731,18 +1731,18 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(json.loads(out1), {"released": ["runtimes/rt-v5e1"], "failed": []})
         self.assertEqual(self.state.deleted_runtimes, ["runtimes/rt-v5e1"])
 
-        # 2) --all with --variant filter
+        # 2) -a with --var filter
         self.state.deleted_runtimes.clear()
         rc2, out2, err2 = self._run_cli(
             [
                 "release",
-                "--all",
-                "--variant",
+                "-a",
+                "--var",
                 "VARIANT_GPU",
-                "--json",
-                "--access-token",
+                "-j",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1750,10 +1750,10 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(json.loads(out2), {"released": ["runtimes/rt-t4", "runtimes/rt-l4"], "failed": []})
         self.assertEqual(self.state.deleted_runtimes, ["runtimes/rt-t4", "runtimes/rt-l4"])
 
-        # 3) --all without filters releases everything
+        # 3) -a without filters releases everything
         self.state.deleted_runtimes.clear()
         rc3, out3, err3 = self._run_cli(
-            ["release", "--all", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["release", "-a", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc3, 0, msg=err3)
         self.assertEqual(
@@ -1762,18 +1762,18 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         )
         self.assertIn("3 released, 0 failed", out3)
 
-        # 4) --all with 0 matches returns exit code 0 in both JSON and human modes
+        # 4) -a with 0 matches returns exit code 0 in both JSON and human modes
         self.state.deleted_runtimes.clear()
         rc4, out4, err4 = self._run_cli(
             [
                 "release",
-                "--all",
-                "--accelerator",
+                "-a",
+                "--accel",
                 "H100",
-                "--json",
-                "--access-token",
+                "-j",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1784,12 +1784,12 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         rc5, out5, err5 = self._run_cli(
             [
                 "release",
-                "--all",
-                "--accelerator",
+                "-a",
+                "--accel",
                 "H100",
-                "--access-token",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1804,10 +1804,10 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 "release",
                 "rt-ok",
                 "rt-bad",
-                "--json",
-                "--access-token",
+                "-j",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1824,9 +1824,9 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 "release",
                 "rt-ok",
                 "rt-bad",
-                "--access-token",
+                "--acc-tok",
                 "tok-ok",
-                "--api-base-url",
+                "--api",
                 self.base_url,
             ]
         )
@@ -1839,20 +1839,20 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             empty_json = Path(tmpdir) / "empty.json"
             empty_json.write_text("[]", encoding="utf-8")
             invalid_cases = (
-                ["release"],  # missing targets and no --all
-                ["release", "rt-1", "--all"],  # conflicting target + --all
-                ["release", "rt-1", "--accelerator", "T4"],  # filter without --all
-                ["release", "rt-1", "--variant", "GPU"],  # filter without --all
-                ["release", "rt-1", "--wait-timeout", "0"],
-                ["release", "rt-1", "--wait-timeout", "-5"],
-                ["release", "rt-1", "--wait-timeout", "nan"],
-                ["release", "rt-1", "--wait-timeout", "inf"],
+                ["release"],  # missing targets and no -a
+                ["release", "rt-1", "-a"],  # conflicting target + -a
+                ["release", "rt-1", "--accel", "T4"],  # filter without -a
+                ["release", "rt-1", "--var", "GPU"],  # filter without -a
+                ["release", "rt-1", "--wait-t", "0"],
+                ["release", "rt-1", "--wait-t", "-5"],
+                ["release", "rt-1", "--wait-t", "nan"],
+                ["release", "rt-1", "--wait-t", "inf"],
                 ["release", str(empty_json)],
             )
             for cmd in invalid_cases:
                 self.state.calls.clear()
                 rc, out, err = self._run_cli(
-                    [*cmd, "--access-token", "tok-ok", "--api-base-url", self.base_url]
+                    [*cmd, "--acc-tok", "tok-ok", "--api", self.base_url]
                 )
                 self.assertEqual(rc, 1, msg=f"Expected rc=1 for cmd={cmd}")
                 self.assertEqual(out, "")
@@ -1861,7 +1861,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
     def test_specs_human_and_json(self) -> None:
         rc1, out1, err1 = self._run_cli(
-            ["specs", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["specs", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc1, 0, msg=err1)
         self.assertIn("Available Google Colab Runtime Specs:", out1)
@@ -1870,7 +1870,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         self.assertIn("T4", out1)
 
         rc2, out2, err2 = self._run_cli(
-            ["specs", "--json", "--access-token", "tok-ok", "--api-base-url", self.base_url]
+            ["specs", "-j", "--acc-tok", "tok-ok", "--api", self.base_url]
         )
         self.assertEqual(rc2, 0, msg=err2)
         parsed = json.loads(out2)
@@ -1934,19 +1934,19 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 acquired_file = tmp / "acquired_runtime.json"
                 listed_file = tmp / "listed_runtimes.json"
 
-                # 1) Acquire TPU runtime via colab_runtime_manager.main (--foreground --out-file + --json)
+                # 1) Acquire TPU runtime via colab_runtime_manager.main (--fore --out + -j)
                 rc_acq, out_acq, err_acq = self._run_cli(
                     [
                         "acquire",
-                        "--foreground",
-                        "--accelerator",
+                        "--fore",
+                        "--accel",
                         "V5E1",
-                        "--out-file",
+                        "--out",
                         str(acquired_file),
-                        "--json",
-                        "--access-token",
+                        "-j",
+                        "--acc-tok",
                         oauth_token,
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -1964,16 +1964,16 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                     self.assertNotIn(oauth_token, text)
                     self.assertNotIn(proxy_token, text)
 
-                # 2) Query via colab_runtime_manager.main list --out-file and list --names-only
+                # 2) Query via colab_runtime_manager.main list --out and list --names
                 rc_list, out_list, err_list = self._run_cli(
                     [
                         "list",
-                        "--out-file",
+                        "--out",
                         str(listed_file),
-                        "--json",
-                        "--access-token",
+                        "-j",
+                        "--acc-tok",
                         oauth_token,
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -1990,10 +1990,10 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 rc_names, out_names, err_names = self._run_cli(
                     [
                         "list",
-                        "--names-only",
-                        "--access-token",
+                        "--names",
+                        "--acc-tok",
                         oauth_token,
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -2111,15 +2111,15 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                         if expected_rc == 0:
                             self.assertTrue((out_dir / "tile_cnn.onnx").is_file())
 
-                # 5) Explicitly release via colab_runtime_manager.main using acquired --out-file
+                # 5) Explicitly release via colab_runtime_manager.main using acquired --out
                 rc_rel, out_rel, err_rel = self._run_cli(
                     [
                         "release",
                         str(acquired_file),
-                        "--json",
-                        "--access-token",
+                        "-j",
+                        "--acc-tok",
                         oauth_token,
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -2133,10 +2133,10 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                 rc_after, out_after, err_after = self._run_cli(
                     [
                         "list",
-                        "--json",
-                        "--access-token",
+                        "-j",
+                        "--acc-tok",
                         oauth_token,
-                        "--api-base-url",
+                        "--api",
                         self.base_url,
                     ]
                 )
@@ -2162,22 +2162,22 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     "V5E1",
-                    "--wait-interval",
+                    "--wait-i",
                     "0.05",
-                    "--wait-retries",
+                    "--wait-r",
                     "5",
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--log-file",
+                    "--log",
                     str(log_file),
-                    "--out-file",
+                    "--out",
                     str(out_file),
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     secret_token,
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -2198,9 +2198,9 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
                     [
                         "status",
                         job_id,
-                        "--state-dir",
+                        "--state",
                         str(state_dir),
-                        "--json",
+                        "-j",
                     ]
                 )
                 self.assertEqual(rc_st, 0, msg=err_st)
@@ -2222,12 +2222,12 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
             # Human-readable table & detail outputs show `succeeded (2/6)` in STATUS / status
             rc_tbl, out_tbl, err_tbl = self._run_cli(
-                ["status", "--state-dir", str(state_dir)]
+                ["status", "--state", str(state_dir)]
             )
             self.assertEqual(rc_tbl, 0, msg=err_tbl)
             self.assertIn("succeeded (2/6)", out_tbl)
             rc_det, out_det, err_det = self._run_cli(
-                ["status", job_id, "--state-dir", str(state_dir)]
+                ["status", job_id, "--state", str(state_dir)]
             )
             self.assertEqual(rc_det, 0, msg=err_det)
             self.assertIn("succeeded (2/6)", out_det)
@@ -2247,7 +2247,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertNotIn(secret_token, state_raw)
             self.assertNotIn("secret-proxy-token", state_raw)
 
-            # Saved --out-file feeds directly into start_training.resolve_existing_runtime
+            # Saved --out feeds directly into start_training.resolve_existing_runtime
             self.assertTrue(out_file.is_file())
             rest_client = start_training.ColabRestClient(
                 access_token=secret_token,
@@ -2271,17 +2271,17 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc1, out1, err1 = self._run_cli(
                 [
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     "V5E1",
-                    "--wait-interval",
+                    "--wait-i",
                     "5",
-                    "--wait-retries",
+                    "--wait-r",
                     "50",
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--access-token",
+                    "--acc-tok",
                     "tok-stop-1",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -2295,7 +2295,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             running_jobs: list[dict] = []
             while time.monotonic() < deadline_run:
                 rc_list1, out_list1, _ = self._run_cli(
-                    ["status", "--running-only", "--state-dir", str(state_dir), "--json"]
+                    ["status", "--run", "--state", str(state_dir), "-j"]
                 )
                 self.assertEqual(rc_list1, 0)
                 running_jobs = json.loads(out_list1)
@@ -2320,19 +2320,19 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertTrue(running_jobs[0]["alive"])
 
             rc_tbl_run, out_tbl_run, err_tbl_run = self._run_cli(
-                ["status", "--state-dir", str(state_dir)]
+                ["status", "--state", str(state_dir)]
             )
             self.assertEqual(rc_tbl_run, 0, msg=err_tbl_run)
             self.assertIn(f"running ({job1_attempt}/51)", out_tbl_run)
 
-            # 2) Stop single running job via `acquire --stop` without needing --job-id
+            # 2) Stop single running job via `acquire -s` without needing --job
             rc_stop1, out_stop1, err_stop1 = self._run_cli(
                 [
                     "acquire",
-                    "--stop",
-                    "--state-dir",
+                    "-s",
+                    "--state",
                     str(state_dir),
-                    "--json",
+                    "-j",
                 ]
             )
             self.assertEqual(rc_stop1, 0, msg=err_stop1)
@@ -2346,7 +2346,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertEqual(self.state.deleted_runtimes, [])
 
             rc_st1, out_st1, _ = self._run_cli(
-                ["status", job1_id, "--state-dir", str(state_dir), "--json"]
+                ["status", job1_id, "--state", str(state_dir), "-j"]
             )
             self.assertEqual(rc_st1, 0)
             st1_rec = json.loads(out_st1)
@@ -2360,14 +2360,14 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertIn("[STOPPED ", job1_log.read_text(encoding="utf-8"))
 
             rc_tbl_stop, out_tbl_stop, _ = self._run_cli(
-                ["status", "--state-dir", str(state_dir)]
+                ["status", "--state", str(state_dir)]
             )
             self.assertEqual(rc_tbl_stop, 0)
             self.assertIn(f"stopped ({stopped_attempt}/51)", out_tbl_stop)
 
             # Stopping an already-stopped job explicitly via stop-acquire reports already_stopped & exits 0
             rc_again, out_again, err_again = self._run_cli(
-                ["stop", job1_id, "--state-dir", str(state_dir), "--json"]
+                ["stop", job1_id, "--state", str(state_dir), "-j"]
             )
             self.assertEqual(rc_again, 0, msg=err_again)
             again_payload = json.loads(out_again)
@@ -2379,18 +2379,18 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc_a, out_a, err_a = self._run_cli(
                 [
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     "V5E1",
-                    "--wait-interval",
+                    "--wait-i",
                     "5",
-                    "--wait-retries",
+                    "--wait-r",
                     "50",
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-a",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -2400,55 +2400,55 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc_b, out_b, err_b = self._run_cli(
                 [
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     "L4",
-                    "--wait-interval",
+                    "--wait-i",
                     "5",
-                    "--wait-retries",
+                    "--wait-r",
                     "50",
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-b",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
             self.assertEqual(rc_b, 0, msg=err_b)
             job_b = json.loads(out_b)["job_id"]
 
-            # Ambiguous `acquire --stop` without --job-id or --all fails with exit 1 listing candidates
+            # Ambiguous `acquire -s` without --job or -a fails with exit 1 listing candidates
             rc_ambig, _, err_ambig = self._run_cli(
-                ["acquire", "--stop", "--state-dir", str(state_dir)]
+                ["acquire", "-s", "--state", str(state_dir)]
             )
             self.assertEqual(rc_ambig, 1)
             self.assertIn(job_a, err_ambig)
             self.assertIn(job_b, err_ambig)
 
-            # Filtered `acquire --stop --accelerator L4` stops only job_b
+            # Filtered `acquire -s --accel L4` stops only job_b
             rc_filt, out_filt, err_filt = self._run_cli(
-                ["acquire", "--stop", "--accelerator", "L4", "--state-dir", str(state_dir), "--json"]
+                ["acquire", "-s", "--accel", "L4", "--state", str(state_dir), "-j"]
             )
             self.assertEqual(rc_filt, 0, msg=err_filt)
             filt_payload = json.loads(out_filt)
             self.assertEqual([x["job_id"] for x in filt_payload["stopped"]], [job_b])
 
-            # `stop-acquire --all` stops the remaining job_a (human output)
+            # `stop-acquire -a` stops the remaining job_a (human output)
             rc_all, out_all, err_all = self._run_cli(
-                ["stop", "--all", "--state-dir", str(state_dir)]
+                ["stop", "-a", "--state", str(state_dir)]
             )
             self.assertEqual(rc_all, 0, msg=err_all)
             self.assertIn(job_a, out_all)
 
             # Stopping when 0 jobs running returns exit 0 cleanly
-            rc_none, out_none, _ = self._run_cli(["stop", "--state-dir", str(state_dir)])
+            rc_none, out_none, _ = self._run_cli(["stop", "--state", str(state_dir)])
             self.assertEqual(rc_none, 0)
             self.assertIn("No running acquire daemon jobs found", out_none)
 
             # All acquire jobs were stopped, yet the SAME singleton daemon is still alive
             for jid in (job_a, job_b):
-                rc_j, out_j, _ = self._run_cli(["status", jid, "--state-dir", str(state_dir), "--json"])
+                rc_j, out_j, _ = self._run_cli(["status", jid, "--state", str(state_dir), "-j"])
                 self.assertEqual(rc_j, 0)
                 rec_j = json.loads(out_j)
                 self.assertEqual(rec_j["effective_status"], "stopped")
@@ -2459,7 +2459,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
 
             # 4) `exit` shuts the singleton daemon down cleanly
             rc_exit, out_exit, err_exit = self._run_cli(
-                ["exit", "--state-dir", str(state_dir), "--json", *self._auth()]
+                ["exit", "--state", str(state_dir), "-j", *self._auth()]
             )
             self.assertEqual(rc_exit, 0, msg=err_exit)
             exit_payload = json.loads(out_exit)
@@ -2483,16 +2483,16 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     "V6E1",
-                    "--wait-retries",
+                    "--wait-r",
                     "5",
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-403",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -2503,7 +2503,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rec = None
             while time.monotonic() < deadline:
                 rc_st, out_st, _ = self._run_cli(
-                    ["status", job_id, "--state-dir", str(state_dir), "--json"]
+                    ["status", job_id, "--state", str(state_dir), "-j"]
                 )
                 self.assertEqual(rc_st, 0)
                 rec = json.loads(out_st)
@@ -2523,7 +2523,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertIn("HTTP 403", log_text)
 
             rc_tbl_fail, out_tbl_fail, _ = self._run_cli(
-                ["status", "--state-dir", str(state_dir)]
+                ["status", "--state", str(state_dir)]
             )
             self.assertEqual(rc_tbl_fail, 0)
             self.assertIn("failed (1/6)", out_tbl_fail)
@@ -2532,21 +2532,21 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
         with self._daemon_tmpdir() as tmpdir:
             state_dir = Path(tmpdir) / "rm_state"
             bad_cases = (
-                ["acquire", "--stop", "--foreground", "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--out-file", str(Path(tmpdir) / "x.json"), "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--high-mem", "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--runtime-id", "abc", "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--log-file", str(Path(tmpdir) / "x.log"), "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--all", "--job-id", "j1", "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--job-id", "j1", "--accelerator", "T4", "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--stop-timeout", "0", "--state-dir", str(state_dir)],
-                ["acquire", "--stop", "--job-id", "does-not-exist", "--state-dir", str(state_dir)],
-                ["acquire", "--accelerator", "T4", "--all", "--state-dir", str(state_dir)],
-                ["acquire", "--accelerator", "T4", "--job-id", "j1", "--state-dir", str(state_dir)],
-                ["stop", "--all", "j1", "--state-dir", str(state_dir)],
-                ["stop", "j1", "--accelerator", "T4", "--state-dir", str(state_dir)],
-                ["stop", "--stop-timeout", "-1", "--state-dir", str(state_dir)],
-                ["status", "missing-job", "--state-dir", str(state_dir)],
+                ["acquire", "-s", "--fore", "--state", str(state_dir)],
+                ["acquire", "-s", "--out", str(Path(tmpdir) / "x.json"), "--state", str(state_dir)],
+                ["acquire", "-s", "--high", "--state", str(state_dir)],
+                ["acquire", "-s", "--rt", "abc", "--state", str(state_dir)],
+                ["acquire", "-s", "--log", str(Path(tmpdir) / "x.log"), "--state", str(state_dir)],
+                ["acquire", "-s", "-a", "--job", "j1", "--state", str(state_dir)],
+                ["acquire", "-s", "--job", "j1", "--accel", "T4", "--state", str(state_dir)],
+                ["acquire", "-s", "--stop-t", "0", "--state", str(state_dir)],
+                ["acquire", "-s", "--job", "does-not-exist", "--state", str(state_dir)],
+                ["acquire", "--accel", "T4", "-a", "--state", str(state_dir)],
+                ["acquire", "--accel", "T4", "--job", "j1", "--state", str(state_dir)],
+                ["stop", "-a", "j1", "--state", str(state_dir)],
+                ["stop", "j1", "--accel", "T4", "--state", str(state_dir)],
+                ["stop", "--stop-t", "-1", "--state", str(state_dir)],
+                ["status", "missing-job", "--state", str(state_dir)],
             )
             for argv in bad_cases:
                 rc, _, err = self._run_cli(argv)
@@ -2561,15 +2561,15 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
-                    "--foreground",
-                    "--accelerator",
+                    "--fore",
+                    "--accel",
                     "T4",
-                    "--log-file",
+                    "--log",
                     str(fg_log),
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-fg",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -2581,7 +2581,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertIn("Provisioning Colab runtime", fg_log_text)
             self.assertIn("runtimes/rt-created-1", fg_log_text)
 
-            rc_empty, out_empty, _ = self._run_cli(["status", "--state-dir", str(state_dir)])
+            rc_empty, out_empty, _ = self._run_cli(["status", "--state", str(state_dir)])
             self.assertEqual(rc_empty, 0)
             self.assertIn("No acquire daemon jobs found.", out_empty)
 
@@ -2653,7 +2653,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             self.assertNotEqual(ctx.exception.code, 0, msg=f"Removed alias {alias!r} should fail")
 
     def test_acquire_default_wait_interval_and_100_total_attempts(self) -> None:
-        parsed = crm.parse_args(["acquire", "--accelerator", "V5E1"])
+        parsed = crm.parse_args(["acquire", "--accel", "V5E1"])
         self.assertEqual(parsed.wait_interval, 3.0)
         self.assertEqual(parsed.wait_retries, 99)
 
@@ -2664,14 +2664,14 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rc, out, err = self._run_cli(
                 [
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     "V5E1",
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--json",
-                    "--access-token",
+                    "-j",
+                    "--acc-tok",
                     "tok-defaults",
-                    "--api-base-url",
+                    "--api",
                     self.base_url,
                 ]
             )
@@ -2686,7 +2686,7 @@ class TestColabRuntimeManagerCLI(_CrmMockServerMixin, unittest.TestCase):
             rec = None
             while time.monotonic() < deadline:
                 rc_st, out_st, _ = self._run_cli(
-                    ["status", job_id, "--state-dir", str(state_dir), "--json"]
+                    ["status", job_id, "--state", str(state_dir), "-j"]
                 )
                 self.assertEqual(rc_st, 0)
                 rec = json.loads(out_st)
@@ -2929,10 +2929,10 @@ class TestKeepAliveAssets(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "paired"):
                 crm.build_keepalive_training_package(REPO_ROOT, staging, data_dir=no_image)
 
-            # 4) CLI long-keepalive rejects tile-only --data-dir locally before touching daemon/network
+            # 4) CLI long-keepalive rejects tile-only --data locally before touching daemon/network
             err_buf = io.StringIO()
             with mock.patch.object(sys, "stderr", err_buf):
-                rc = crm.main(["long-keepalive", "--arm", "--data-dir", str(tile_only)])
+                rc = crm.main(["long-keepalive", "--ar", "--data", str(tile_only)])
             self.assertEqual(rc, 1)
             self.assertIn("table/", err_buf.getvalue())
 
@@ -3035,7 +3035,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(_find_daemon_pids(str(state_dir)), [daemon_pid])
 
         # Human status shows the daemon summary header
-        rc_h, out_h, err_h = self._run_cli(["status", "--state-dir", str(state_dir)])
+        rc_h, out_h, err_h = self._run_cli(["status", "--state", str(state_dir)])
         self.assertEqual(rc_h, 0, msg=err_h)
         self.assertIn(str(daemon_pid), out_h)
 
@@ -3055,11 +3055,11 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
                     sys.executable,
                     str(script),
                     "acquire",
-                    "--accelerator",
+                    "--accel",
                     acc,
-                    "--state-dir",
+                    "--state",
                     str(state_dir),
-                    "--json",
+                    "-j",
                     *self._auth("tok-concurrent"),
                 ],
                 cwd=str(REPO_ROOT),
@@ -3147,11 +3147,11 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
             [
                 "long-keepalive",
                 rt_name,
-                "--interval",
+                "--int",
                 "2",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3160,7 +3160,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         daemon_pid = _daemon_pid(state_dir)
         self.assertTrue(_pid_running(daemon_pid))
 
-        # Default: does NOT start immediately (waits --interval before Cycle #1)
+        # Default: does NOT start immediately (waits --int before Cycle #1)
         time.sleep(0.8)
         self.assertFalse(self.state.training_started.is_set())
         self.assertNotIn("content/keepalive_training_package.zip", self.state.upload_chunks)
@@ -3218,7 +3218,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self._assert_no_secrets(state_dir, (secret, self.state.proxy_token), out, err)
 
         rc_c, out_c, err_c = self._run_cli(
-            ["cancel-long-keepalive", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["cancel-long-keepalive", "--state", str(state_dir), "-j"]
         )
         self.assertEqual(rc_c, 0, msg=err_c)
         self.assertTrue(_pid_running(daemon_pid))
@@ -3228,7 +3228,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # 0 active runtimes -> automatically pre-arms on the singleton daemon
         rc0, out0, err0 = self._run_cli(
-            ["long-keepalive", "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
+            ["long-keepalive", "--int", "3600", "--state", str(state_dir), "-j", *self._auth()]
         )
         self.assertEqual(rc0, 0, msg=err0)
         armed_payload = json.loads(out0)
@@ -3241,14 +3241,14 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # Re-enabling while already armed is rejected (single-instance limit)
         rc_dup, _, err_dup = self._run_cli(
-            ["long-keepalive", "--interval", "3600", "--state-dir", str(state_dir), *self._auth()]
+            ["long-keepalive", "--int", "3600", "--state", str(state_dir), *self._auth()]
         )
         self.assertEqual(rc_dup, 1)
         self.assertIn("already armed", err_dup.lower())
 
         # Cancel armed state cleanly before testing active runtime selection
         rc_disarm, out_disarm, err_disarm = self._run_cli(
-            ["cancel-long-keepalive", "--state-dir", str(state_dir), "--json", *self._auth()]
+            ["cancel-long-keepalive", "--state", str(state_dir), "-j"]
         )
         self.assertEqual(rc_disarm, 0, msg=err_disarm)
         disarm_payload = json.loads(out_disarm)
@@ -3261,20 +3261,20 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         rt_b = self._register_runtime("rt-b")
 
         # >1 active runtimes without explicit target -> error listing candidates
-        rc_amb, _, err_amb = self._run_cli(["long-keepalive", "--state-dir", str(state_dir), *self._auth()])
+        rc_amb, _, err_amb = self._run_cli(["long-keepalive", "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_amb, 1)
         self.assertIn(rt_a, err_amb)
         self.assertIn(rt_b, err_amb)
 
         rc1, out1, err1 = self._run_cli(
-            ["long-keepalive", rt_a, "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
+            ["long-keepalive", rt_a, "--int", "3600", "--state", str(state_dir), "-j", *self._auth()]
         )
         self.assertEqual(rc1, 0, msg=err1)
         self.assertEqual(_daemon_pid(state_dir), daemon_pid)
 
         # Second runtime is rejected (single-instance limit) with a clear message
         rc2, out2, err2 = self._run_cli(
-            ["long-keepalive", rt_b, "--interval", "3600", "--state-dir", str(state_dir), *self._auth()]
+            ["long-keepalive", rt_b, "--int", "3600", "--state", str(state_dir), *self._auth()]
         )
         self.assertEqual(rc2, 1)
         self.assertIn("ERROR", err2)
@@ -3285,15 +3285,15 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertTrue(listed[rt_a]["long_keepalive_enabled"])
         self.assertTrue(listed[rt_a]["keepalive_managed"])
         self.assertFalse(listed[rt_b]["long_keepalive_enabled"])
-        rc_tbl, out_tbl, _ = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        rc_tbl, out_tbl, _ = self._run_cli(["list", "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_tbl, 0)
         self.assertIn("KEEPALIVE", out_tbl)
         self.assertIn("long", out_tbl)
         self.assertIn("cancel-long-keepalive", out_tbl)
 
-        # Releasing rt_a with --state-dir notifies the daemon to unregister & clear long-keepalive
+        # Releasing rt_a with --state notifies the daemon to unregister & clear long-keepalive
         rc_rel, _, err_rel = self._run_cli(
-            ["release", rt_a, "--state-dir", str(state_dir), "--json", *self._auth()]
+            ["release", rt_a, "--state", str(state_dir), "-j", *self._auth()]
         )
         self.assertEqual(rc_rel, 0, msg=err_rel)
         self.assertEqual(self.state.deleted_runtimes, [rt_a])
@@ -3305,7 +3305,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         )
         # Now with exactly 1 active runtime (rt_b), omitting [runtime] auto-selects rt_b
         rc_auto, out_auto, err_auto = self._run_cli(
-            ["long-keepalive", "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth()]
+            ["long-keepalive", "--int", "3600", "--state", str(state_dir), "-j", *self._auth()]
         )
         self.assertEqual(rc_auto, 0, msg=err_auto)
         self.assertIn(rt_b, out_auto)
@@ -3323,12 +3323,12 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
             [
                 "long-keepalive",
                 rt_name,
-                "--immediate",
-                "--interval",
+                "--imm",
+                "--int",
                 "3600",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3344,13 +3344,13 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(rec["training_source"], "keepalive")
         self.assertEqual(rec["training_display"], "yes (keepalive)")
         self.assertTrue(rec["long_keepalive_enabled"])
-        rc_tbl, out_tbl, _ = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        rc_tbl, out_tbl, _ = self._run_cli(["list", "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_tbl, 0)
         self.assertIn("TRAINING", out_tbl)
         self.assertIn("yes (keepalive)", out_tbl)
         self.assertIn("cancel-long-keepalive", out_tbl)
         rc_get, out_get, err_get = self._run_cli(
-            ["get", rt_name, "--json", "--state-dir", str(state_dir), *self._auth()]
+            ["get", rt_name, "-j", "--state", str(state_dir), *self._auth()]
         )
         self.assertEqual(rc_get, 0, msg=err_get)
         self.assertTrue(json.loads(out_get)["is_training"])
@@ -3360,12 +3360,11 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         rc_c, out_c, err_c = self._run_cli(
             [
                 "cancel-long-keepalive",
-                "--wait-timeout",
+                "--wait-t",
                 "15",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
-                *self._auth(secret),
+                "-j",
             ]
         )
         elapsed = time.monotonic() - started
@@ -3382,7 +3381,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertFalse(rec_after["is_training"])
         self.assertEqual(rec_after["training_display"], "no")
         self.assertFalse(rec_after["long_keepalive_enabled"])
-        rc_tbl2, out_tbl2, _ = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        rc_tbl2, out_tbl2, _ = self._run_cli(["list", "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_tbl2, 0)
         self.assertNotIn("yes (keepalive)", out_tbl2)
         self.assertTrue(_pid_running(daemon_pid))
@@ -3391,7 +3390,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # Cancelling again (nothing active) is a clean no-op
         rc_again, _, err_again = self._run_cli(
-            ["cancel-long-keepalive", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["cancel-long-keepalive", "--state", str(state_dir), "-j"]
         )
         self.assertEqual(rc_again, 0, msg=err_again)
         self.assertTrue(_pid_running(daemon_pid))
@@ -3407,11 +3406,11 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         rc_arm, out_arm, err_arm = self._run_cli(
             [
                 "long-keepalive",
-                "--interval",
+                "--int",
                 "2",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3428,10 +3427,10 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertTrue(_pid_running(daemon_pid))
 
         # status and empty list both reflect armed state
-        rc_st, out_st, err_st = self._run_cli(["status", "--state-dir", str(state_dir)])
+        rc_st, out_st, err_st = self._run_cli(["status", "--state", str(state_dir)])
         self.assertEqual(rc_st, 0, msg=err_st)
         self.assertIn("long_keepalive=armed", out_st)
-        rc_ls0, out_ls0, err_ls0 = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth(secret)])
+        rc_ls0, out_ls0, err_ls0 = self._run_cli(["list", "--state", str(state_dir), *self._auth(secret)])
         self.assertEqual(rc_ls0, 0, msg=err_ls0)
         self.assertIn("Long-term keep-alive: armed", out_ls0)
 
@@ -3478,18 +3477,18 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # 1) Start background acquire retrying on 429
         launch1 = self._acquire_bg(
-            state_dir, "V6E1", token=secret, extra=("--wait-interval", "0.5", "--wait-retries", "50")
+            state_dir, "V6E1", token=secret, extra=("--wait-i", "0.5", "--wait-r", "50")
         )
         daemon_pid = _daemon_pid(state_dir)
 
-        # 2) While acquire is retrying (0 active runtimes), arm long-keepalive --immediate (human output)
+        # 2) While acquire is retrying (0 active runtimes), arm long-keepalive --imm (human output)
         rc_arm, out_arm, err_arm = self._run_cli(
             [
                 "long-keepalive",
-                "--immediate",
-                "--interval",
+                "--imm",
+                "--int",
                 "3600",
-                "--state-dir",
+                "--state",
                 str(state_dir),
                 *self._auth(secret),
             ]
@@ -3500,7 +3499,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # 3) Stopping the retrying acquire job does NOT disarm long-keepalive
         rc_stop, _, err_stop = self._run_cli(
-            ["stop", launch1["job_id"], "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["stop", launch1["job_id"], "--state", str(state_dir), "-j"]
         )
         self.assertEqual(rc_stop, 0, msg=err_stop)
         d_after_stop = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
@@ -3509,7 +3508,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # 4) A failed acquire job also leaves long-keepalive armed for fallback attempts
         launch2 = self._acquire_bg(
-            state_dir, "L4", token=secret, extra=("--wait-interval", "0.1", "--wait-retries", "0")
+            state_dir, "L4", token=secret, extra=("--wait-i", "0.1", "--wait-r", "0")
         )
         rec2 = self._wait_job_terminal(state_dir, launch2["job_id"])
         self.assertEqual(rec2["effective_status"], "failed", msg=str(rec2))
@@ -3518,7 +3517,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertTrue(d_after_fail["long_keepalive"]["armed"])
         self.assertFalse(self.state.training_started.is_set())
 
-        # 5) Clear 429 and run fallback acquire -> immediately activates armed --immediate keep-alive!
+        # 5) Clear 429 and run fallback acquire -> immediately activates armed --imm keep-alive!
         self.state.sticky_create_runtime_response = None
         launch3 = self._acquire_bg(state_dir, "V5E1", token=secret)
         self.assertEqual(launch3["pid"], daemon_pid)
@@ -3537,24 +3536,24 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.state.train_mode = "fast"
         state_dir = self._new_state_dir()
 
-        # Cannot combine explicit runtime target with --arm
+        # Cannot combine explicit runtime target with --ar
         rc_bad, _, err_bad = self._run_cli(
-            ["long-keepalive", "runtimes/rt-x", "--arm", "--state-dir", str(state_dir), *self._auth(secret)]
+            ["long-keepalive", "runtimes/rt-x", "--ar", "--state", str(state_dir), *self._auth(secret)]
         )
         self.assertEqual(rc_bad, 1)
-        self.assertIn("--arm", err_bad)
+        self.assertIn("--ar", err_bad)
 
-        # Even when an unrelated runtime already exists on Colab, --arm pre-arms for the NEXT acquired runtime
+        # Even when an unrelated runtime already exists on Colab, --ar pre-arms for the NEXT acquired runtime
         rt_existing = self._register_runtime("rt-existing")
         rc_arm, out_arm, err_arm = self._run_cli(
             [
                 "long-keepalive",
-                "--arm",
-                "--interval",
+                "--ar",
+                "--int",
                 "3600",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3563,7 +3562,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # Cancelling while armed (human output) prevents subsequent acquire from starting long-keepalive
         rc_c, out_c, err_c = self._run_cli(
-            ["cancel-long-keepalive", "--state-dir", str(state_dir), *self._auth(secret)]
+            ["cancel-long-keepalive", "--state", str(state_dir)]
         )
         self.assertEqual(rc_c, 0, msg=err_c)
         self.assertIn("Cancelled armed long-term keep-alive", out_c)
@@ -3576,16 +3575,16 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertTrue(listed_no_lk[rec_no_lk["runtime"]["name"]]["keepalive_managed"])
         self.assertFalse(listed_no_lk[rt_existing]["long_keepalive_enabled"])
 
-        # Re-arm with --arm, then run 2 concurrent acquires -> exactly ONE acquires long-keepalive
+        # Re-arm with --ar, then run 2 concurrent acquires -> exactly ONE acquires long-keepalive
         rc_arm2, _, err_arm2 = self._run_cli(
             [
                 "long-keepalive",
-                "--arm",
-                "--interval",
+                "--ar",
+                "--int",
                 "3600",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3606,14 +3605,14 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertFalse(listed_conc[rt_existing]["long_keepalive_enabled"])
 
         # Cancel, re-arm, then exit while armed -> cleanly reports cancelled_long_keepalive=True, training_aborted=False
-        rc_c2, _, err_c2 = self._run_cli(["cancel-long-keepalive", "--state-dir", str(state_dir), "--json"])
+        rc_c2, _, err_c2 = self._run_cli(["cancel-long-keepalive", "--state", str(state_dir), "-j"])
         self.assertEqual(rc_c2, 0, msg=err_c2)
         rc_arm3, _, err_arm3 = self._run_cli(
-            ["long-keepalive", "--arm", "--interval", "3600", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["long-keepalive", "--ar", "--int", "3600", "--state", str(state_dir), "-j", *self._auth(secret)]
         )
         self.assertEqual(rc_arm3, 0, msg=err_arm3)
         rc_ex, out_ex, err_ex = self._run_cli(
-            ["exit", "--keep-runtimes", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["exit", "--keep", "--state", str(state_dir), "-j", *self._auth(secret)]
         )
         self.assertEqual(rc_ex, 0, msg=err_ex)
         ex_payload = json.loads(out_ex)
@@ -3632,12 +3631,12 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         rc_arm, _, err_arm = self._run_cli(
             [
                 "long-keepalive",
-                "--immediate",
-                "--interval",
+                "--imm",
+                "--int",
                 "3600",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3646,10 +3645,10 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         rc_fg, out_fg, err_fg = self._run_cli(
             [
                 "acquire",
-                "--foreground",
-                "--accelerator",
+                "--fore",
+                "--accel",
                 "T4",
-                "--state-dir",
+                "--state",
                 str(state_dir),
                 *self._auth(secret),
             ]
@@ -3665,7 +3664,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
     def test_cancel_long_keepalive_without_daemon_is_clean(self) -> None:
         state_dir = self._new_state_dir()
-        rc, out, err = self._run_cli(["cancel-long-keepalive", "--state-dir", str(state_dir), "--json"])
+        rc, out, err = self._run_cli(["cancel-long-keepalive", "--state", str(state_dir), "-j"])
         self.assertEqual(rc, 0, msg=err)
         json.loads(out)
         self.assertEqual(_find_daemon_pids(str(state_dir)), [])
@@ -3692,7 +3691,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         for rec in recs.values():
             self.assertNotIn("token", json.dumps(rec).lower().replace("has_connection_info", ""))
 
-        rc_tbl, out_tbl, err_tbl = self._run_cli(["list", "--state-dir", str(state_dir), *self._auth()])
+        rc_tbl, out_tbl, err_tbl = self._run_cli(["list", "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_tbl, 0, msg=err_tbl)
         header_lines = [line for line in out_tbl.splitlines() if "NAME" in line and "VARIANT" in line]
         self.assertEqual(len(header_lines), 1, msg=out_tbl)
@@ -3701,13 +3700,13 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertIn("yes (external)", out_tbl)
 
         rc_get, out_get, err_get = self._run_cli(
-            ["get", rt_ext, "--json", "--state-dir", str(state_dir), *self._auth()]
+            ["get", rt_ext, "-j", "--state", str(state_dir), *self._auth()]
         )
         self.assertEqual(rc_get, 0, msg=err_get)
         got = json.loads(out_get)
         self.assertTrue(got["is_training"])
         self.assertEqual(got["training_source"], "external")
-        rc_geth, out_geth, _ = self._run_cli(["get", rt_ext, "--state-dir", str(state_dir), *self._auth()])
+        rc_geth, out_geth, _ = self._run_cli(["get", rt_ext, "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_geth, 0)
         self.assertIn("is_training", out_geth)
         self.assertIn("training_source", out_geth)
@@ -3715,7 +3714,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertIn("long_keepalive_enabled", out_geth)
 
         rc_dead, out_dead, err_dead = self._run_cli(
-            ["get", rt_dead, "--json", "--state-dir", str(state_dir), *self._auth()]
+            ["get", rt_dead, "-j", "--state", str(state_dir), *self._auth()]
         )
         self.assertEqual(rc_dead, 0, msg=err_dead)
         self.assertEqual(json.loads(out_dead)["training_display"], "no")
@@ -3739,9 +3738,9 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertEqual(recs[rt_ext]["training_display"], "yes (keepalive)")
         self.assertEqual(recs[rt_ext]["training_source"], "keepalive")
 
-        # --names-only skips remote probing entirely
+        # --names skips remote probing entirely
         self.state.calls.clear()
-        rc_n, out_n, _ = self._run_cli(["list", "--names-only", "--state-dir", str(state_dir), *self._auth()])
+        rc_n, out_n, _ = self._run_cli(["list", "--names", "--state", str(state_dir), *self._auth()])
         self.assertEqual(rc_n, 0)
         self.assertEqual(set(out_n.split()), {rt_ext, rt_dead})
         self.assertNotIn("/api/sessions", self.state.call_paths("GET"))
@@ -3793,7 +3792,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
             {"error": {"code": 429, "message": "CreateAssignment: generic::resource_exhausted"}},
         )
         launch2 = self._acquire_bg(
-            state_dir, "L4", token=secret, extra=("--wait-interval", "5", "--wait-retries", "50")
+            state_dir, "L4", token=secret, extra=("--wait-i", "5", "--wait-r", "50")
         )
         self.assertEqual(launch2["pid"], daemon_pid)
 
@@ -3802,12 +3801,12 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
             [
                 "long-keepalive",
                 rt_name,
-                "--immediate",
-                "--interval",
+                "--imm",
+                "--int",
                 "3600",
-                "--state-dir",
+                "--state",
                 str(state_dir),
-                "--json",
+                "-j",
                 *self._auth(secret),
             ]
         )
@@ -3818,7 +3817,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         self.assertTrue((state_dir / "tmp").exists())
 
         rc, out, err = self._run_cli(
-            ["exit", "--wait-timeout", "60", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["exit", "--wait-t", "60", "--state", str(state_dir), "-j", *self._auth(secret)]
         )
         self.assertEqual(rc, 0, msg=err)
         payload = json.loads(out)
@@ -3860,7 +3859,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
 
         # exit when no daemon is running -> rc=0 cleanly
         rc_again, out_again, err_again = self._run_cli(
-            ["exit", "--state-dir", str(state_dir), "--json", *self._auth(secret)]
+            ["exit", "--state", str(state_dir), "-j", *self._auth(secret)]
         )
         self.assertEqual(rc_again, 0, msg=err_again)
         self.assertFalse(json.loads(out_again)["daemon_exited"])
@@ -3875,7 +3874,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         daemon_pid = _daemon_pid(state_dir)
 
         rc, out, err = self._run_cli(
-            ["exit", "--keep-runtimes", "--state-dir", str(state_dir), "--json", *self._auth()]
+            ["exit", "--keep", "--state", str(state_dir), "-j", *self._auth()]
         )
         self.assertEqual(rc, 0, msg=err)
         payload = json.loads(out)
@@ -3890,7 +3889,7 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
     def test_exit_without_daemon_cleans_stale_files(self) -> None:
         state_dir = self._new_state_dir()
         # Completely absent state dir
-        rc0, out0, err0 = self._run_cli(["exit", "--state-dir", str(state_dir), "--json"])
+        rc0, out0, err0 = self._run_cli(["exit", "--state", str(state_dir), "-j"])
         self.assertEqual(rc0, 0, msg=err0)
         self.assertFalse(json.loads(out0)["daemon_exited"])
 
@@ -3901,12 +3900,159 @@ class TestSingletonDaemonKeepAlive(_CrmMockServerMixin, unittest.TestCase):
         )
         (state_dir / "daemon.lock").write_text("", encoding="utf-8")
         (state_dir / "tmp" / "keepalive_pkg").mkdir(parents=True)
-        rc1, out1, err1 = self._run_cli(["exit", "--state-dir", str(state_dir)])
+        rc1, out1, err1 = self._run_cli(["exit", "--state", str(state_dir)])
         self.assertEqual(rc1, 0, msg=err1)
         self.assertFalse((state_dir / "daemon.json").exists())
         self.assertFalse((state_dir / "daemon.lock").exists())
         self.assertFalse((state_dir / "tmp").exists())
         self.assertEqual(self.state.deleted_runtimes, [])
+
+    def test_cli_prefix_flags_reject_full_names_abbrevs_any_and_inconsistent_combos(self) -> None:
+        """Verify full long names & extra abbrevs are rejected, ANY is rejected, and help matches behavior."""
+        # 1) All removed full long flag names must fail argparse (SystemExit code 2)
+        removed_full_flags = (
+            ["--access-token", "tok", "specs"],
+            ["--token-file", "tok.json", "specs"],
+            ["--quota-project", "p", "specs"],
+            ["--api-base-url", self.base_url, "specs"],
+            ["acquire", "--accelerator", "T4"],
+            ["acquire", "--accel", "T4", "--high-mem"],
+            ["acquire", "--accel", "T4", "--runtime-id", "rt1"],
+            ["acquire", "--accel", "T4", "--wait-timeout", "10"],
+            ["acquire", "--accel", "T4", "--wait-interval", "1"],
+            ["acquire", "--accel", "T4", "--wait-retries", "1"],
+            ["acquire", "--accel", "T4", "--out-file", "x.json"],
+            ["acquire", "--accel", "T4", "--foreground"],
+            ["acquire", "--accel", "T4", "--log-file", "x.log"],
+            ["acquire", "--accel", "T4", "--state-dir", "s"],
+            ["acquire", "--stop"],
+            ["acquire", "-s", "--job-id", "j1"],
+            ["acquire", "-s", "--all"],
+            ["acquire", "-s", "--stop-timeout", "5"],
+            ["acquire", "--accel", "T4", "--json"],
+            ["status", "--running-only"],
+            ["list", "--variant", "GPU"],
+            ["list", "--names-only"],
+            ["long-keepalive", "--arm"],
+            ["long-keepalive", "--interval", "60"],
+            ["long-keepalive", "--data-dir", "d"],
+            ["long-keepalive", "--config", "c.json"],
+            ["long-keepalive", "--immediate"],
+            ["exit", "--keep-runtimes"],
+            ["--_singleton-daemon", "--state", "s"],
+            ["--_sd", "--keepalive-interval", "10"],
+        )
+        for argv in removed_full_flags:
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    crm.parse_args(argv)
+            self.assertNotEqual(ctx.exception.code, 0, msg=f"Full flag should be rejected: {argv}")
+
+        # 2) Partial truncations must be rejected (allow_abbrev=False)
+        for abbrev_argv in (
+            ["acquire", "--acc", "T4"],
+            ["acquire", "--accel", "T4", "--foreg"],
+            ["list", "--na"],
+            ["exit", "--kee"],
+        ):
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    crm.parse_args(abbrev_argv)
+            self.assertNotEqual(ctx.exception.code, 0, msg=f"Truncated abbrev should fail: {abbrev_argv}")
+
+        # 3) acquire --accel ANY is rejected, while start_training.select_runtime_spec keeps ANY
+        self.state.calls.clear()
+        rc_any, out_any, err_any = self._run_cli(
+            ["acquire", "--accel", "ANY", *self._auth()]
+        )
+        self.assertEqual(rc_any, 1)
+        self.assertEqual(out_any, "")
+        self.assertIn("ANY is not supported", err_any)
+        self.assertEqual(self.state.calls, [])
+
+        rest_client = start_training.ColabRestClient(access_token="tok-ok", base_url=self.base_url)
+        any_spec = rest_client.select_runtime_spec(accelerator="ANY")
+        self.assertEqual(any_spec["accelerator"], "L4")
+
+        # 4) Pure local subcommands do NOT accept auth/API flags (neither after nor before subcommand)
+        for local_cmd in ("stop", "status", "cancel-long-keepalive"):
+            for auth_flag, auth_val in (
+                ("--acc-tok", "t"),
+                ("--tok", "t.json"),
+                ("--quota", "q"),
+                ("--api", self.base_url),
+            ):
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx_after:
+                        crm.parse_args([local_cmd, auth_flag, auth_val])
+                self.assertNotEqual(ctx_after.exception.code, 0)
+
+                rc_before, _, err_before = self._run_cli([auth_flag, auth_val, local_cmd])
+                self.assertEqual(rc_before, 1, msg=f"Expected rc=1 for {[auth_flag, auth_val, local_cmd]}")
+                self.assertIn("ERROR:", err_before)
+
+        # 5) Strict mode-specific & cross-flag validations
+        with self._daemon_tmpdir() as tmpdir:
+            state_dir = Path(tmpdir) / "rm_state"
+            strict_bad_cases = (
+                ["acquire", "-s", "--wait-t", "300", "--state", str(state_dir)],
+                ["acquire", "-s", "--wait-i", "3", "--state", str(state_dir)],
+                ["acquire", "-s", "--wait-r", "99", "--state", str(state_dir)],
+                ["acquire", "-s", "--acc-tok", "tok", "--state", str(state_dir)],
+                ["--acc-tok", "tok", "acquire", "-s", "--state", str(state_dir)],
+                ["acquire", "--accel", "T4", "--stop-t", "5", "--state", str(state_dir)],
+                ["status", "job-1", "--accel", "T4", "--state", str(state_dir)],
+                ["status", "job-1", "--run", "--state", str(state_dir)],
+                ["list", "--names", "--out", str(Path(tmpdir) / "out.json"), *self._auth()],
+                ["exit", "--keep", "--wait-t", "120", "--state", str(state_dir)],
+            )
+            for argv in strict_bad_cases:
+                rc_bad, _, err_bad = self._run_cli(argv)
+                self.assertEqual(rc_bad, 1, msg=f"Expected rc=1 for {argv}")
+                self.assertIn("ERROR:", err_bad, msg=f"Expected ERROR for {argv}")
+
+        # 6) Help output across root and all subcommands matches actual flags & excludes ANY / auth on local cmds
+        parser = crm.build_parser()
+        root_help = parser.format_help()
+        self.assertIn("--acc-tok", root_help)
+        self.assertNotIn("--access-token", root_help)
+
+        subparsers_action = next(a for a in parser._actions if getattr(a, "choices", None) is not None)
+        for cmd_name, subp in subparsers_action.choices.items():
+            sub_help = subp.format_help()
+            for legacy in (
+                "--access-token",
+                "--token-file",
+                "--quota-project",
+                "--api-base-url",
+                "--accelerator",
+                "--high-mem",
+                "--runtime-id",
+                "--wait-timeout",
+                "--wait-interval",
+                "--wait-retries",
+                "--out-file",
+                "--foreground",
+                "--log-file",
+                "--state-dir",
+                "--stop-timeout",
+                "--job-id",
+                "--running-only",
+                "--variant",
+                "--names-only",
+                "--data-dir",
+                "--config",
+                "--interval",
+                "--immediate",
+                "--keep-runtimes",
+            ):
+                self.assertNotIn(legacy, sub_help, msg=f"{cmd_name} --help leaked legacy {legacy}")
+            if cmd_name in ("stop", "status", "cancel-long-keepalive"):
+                for auth_opt in ("--acc-tok", "--tok", "--quota", "--api"):
+                    self.assertNotIn(auth_opt, sub_help, msg=f"{cmd_name} --help should omit {auth_opt}")
+            if cmd_name == "acquire":
+                self.assertNotIn("ANY", sub_help)
+                self.assertIn("--accel", sub_help)
 
 
 if __name__ == "__main__":

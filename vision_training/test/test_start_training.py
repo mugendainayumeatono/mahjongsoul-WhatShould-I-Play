@@ -3905,7 +3905,7 @@ class TestColabRestApiLauncher(unittest.TestCase):
                         )
                     self.assertEqual(rc_mismatch, 1)
                     self.assertIn("accelerator=T4", err_mismatch.getvalue())
-                    self.assertIn("colab_runtime_manager.py acquire --accelerator T4", err_mismatch.getvalue())
+                    self.assertIn("colab_runtime_manager.py acquire --accel T4", err_mismatch.getvalue())
                     self.assertFalse(any(m == "POST" and p == "/v1beta/runtimes" for m, p, _ in state.calls))
 
                     # 4) Multiple active runtimes (T4 + V5E1):

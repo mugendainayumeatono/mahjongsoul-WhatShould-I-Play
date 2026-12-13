@@ -494,8 +494,8 @@ def _ensure_singleton_daemon(state_dir: Path) -> Dict[str, Any]:
             sys.executable,
             "-u",
             str(Path(__file__).resolve()),
-            "--_singleton-daemon",
-            "--state-dir",
+            "--_sd",
+            "--state",
             str(state_dir),
         ]
 
@@ -1271,7 +1271,7 @@ def format_runtime_table(
         lines.extend(
             [
                 "Hint: allocate one with:",
-                "  .venv/bin/python vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>",
+                "  .venv/bin/python vision_training/colab_runtime_manager.py acquire --accel <TYPE>",
             ]
         )
         if isinstance(long_keepalive_armed, dict) and long_keepalive_armed.get("enabled") and long_keepalive_armed.get("armed"):
@@ -1360,14 +1360,35 @@ def _build_client_from_args(
     access_token_override: Optional[str] = None,
 ) -> ColabRestClient:
     """Construct an authenticated ColabRestClient from parsed CLI arguments."""
-    token_file = Path(args.token_file).expanduser() if args.token_file else None
-    access_token = access_token_override if access_token_override is not None else args.access_token
+    raw_token_file = getattr(args, "token_file", None)
+    token_file = Path(raw_token_file).expanduser() if raw_token_file else None
+    raw_access_token = getattr(args, "access_token", None)
+    access_token = access_token_override if access_token_override is not None else raw_access_token
     return _create_rest_client(
         access_token=access_token,
         token_file=token_file,
-        quota_project=args.quota_project,
-        api_base_url=args.api_base_url,
+        quota_project=getattr(args, "quota_project", None),
+        api_base_url=getattr(args, "api_base_url", None) or COLAB_API_BASE,
     )
+
+
+def _reject_auth_flags_if_present(args: argparse.Namespace, context_label: str) -> Optional[str]:
+    """Return an error string if shared auth/API flags were explicitly supplied in a local-only context."""
+    vars_args = vars(args)
+    flag_map = (
+        ("access_token", "--acc-tok"),
+        ("token_file", "--tok"),
+        ("quota_project", "--quota"),
+        ("api_base_url", "--api"),
+    )
+    if "_explicit_flags" in vars_args:
+        explicit_flags = vars_args["_explicit_flags"]
+        used = [flag for attr, flag in flag_map if attr in explicit_flags]
+    else:
+        used = [flag for attr, flag in flag_map if attr in vars_args and vars_args[attr] is not None]
+    if used:
+        return f"{', '.join(used)} cannot be used with {context_label}."
+    return None
 
 
 def _validate_positive_finite(value: float, flag_name: str) -> Optional[str]:
@@ -1981,7 +2002,12 @@ def _run_acquire_core_with_raw(
         raise _AcquireStoppedError("Acquisition stopped before provisioning started.")
 
     env_token = os.environ.pop(_ENV_DAEMON_ACCESS_TOKEN, None)
-    effective_token = args.access_token if (args.access_token and args.access_token.strip()) else env_token
+    raw_access_token = getattr(args, "access_token", None)
+    effective_token = (
+        raw_access_token
+        if (raw_access_token and str(raw_access_token).strip())
+        else env_token
+    )
     accelerator = str(args.accelerator or "").strip()
     runtime_id = args.runtime_id.strip() if args.runtime_id and args.runtime_id.strip() else None
 
@@ -3081,7 +3107,7 @@ class _SingletonRuntimeDaemon:
                     )
                     raise ValueError(
                         f"Multiple running acquire daemon jobs found ({len(candidates)}): {details}. "
-                        "Specify --job-id <id> or pass --all."
+                        "Specify --job <id> or pass -a."
                     )
                 targets = candidates
 
@@ -3262,7 +3288,7 @@ class _SingletonRuntimeDaemon:
                     raise _DaemonIpcError(
                         f"Multiple managed Colab runtimes already exist ({len(managed_names)}): "
                         f"{', '.join(managed_names)}. Specify a single runtime target explicitly "
-                        "or pass --arm to wait for the next newly acquired runtime "
+                        "or pass --ar to wait for the next newly acquired runtime "
                         "(目前只支持保活一个实例).",
                         status_code=409,
                     )
@@ -4166,11 +4192,15 @@ def _submit_acquire_to_singleton_daemon(args: argparse.Namespace) -> int:
         if args.out_file and str(args.out_file).strip()
         else None
     )
+    raw_token_file = getattr(args, "token_file", None)
     token_file = (
-        str(Path(args.token_file).expanduser().resolve())
-        if args.token_file and str(args.token_file).strip()
+        str(Path(raw_token_file).expanduser().resolve())
+        if raw_token_file and str(raw_token_file).strip()
         else None
     )
+    raw_access_token = getattr(args, "access_token", None)
+    raw_quota_project = getattr(args, "quota_project", None)
+    raw_api_base_url = getattr(args, "api_base_url", None)
     runtime_id = args.runtime_id.strip() if args.runtime_id and args.runtime_id.strip() else None
 
     try:
@@ -4184,10 +4214,10 @@ def _submit_acquire_to_singleton_daemon(args: argparse.Namespace) -> int:
             "wait_retries": int(args.wait_retries),
             "log_file": log_file,
             "out_file": out_file,
-            "access_token": args.access_token if (args.access_token and args.access_token.strip()) else None,
+            "access_token": raw_access_token if (raw_access_token and str(raw_access_token).strip()) else None,
             "token_file": token_file,
-            "quota_project": str(args.quota_project).strip() if args.quota_project else None,
-            "api_base_url": str(args.api_base_url or COLAB_API_BASE),
+            "quota_project": str(raw_quota_project).strip() if raw_quota_project else None,
+            "api_base_url": str(raw_api_base_url or COLAB_API_BASE),
         }
         code, payload = _daemon_ipc_request(daemon_info, "POST", "/acquire", body=req_body)
         if code != 200:
@@ -4307,7 +4337,7 @@ def stop_acquire_jobs(
             )
             print(
                 f"ERROR: Multiple running acquire daemon jobs found ({len(running)}): {details}. "
-                "Specify --job-id <id> or pass --all.",
+                "Specify --job <id> or pass -a.",
                 file=sys.stderr,
             )
             return 1
@@ -4473,6 +4503,7 @@ def stop_acquire_jobs(
 
 def cmd_acquire(args: argparse.Namespace) -> int:
     """Acquire a persistent Colab runtime (via singleton daemon by default) or stop running acquisitions."""
+    explicit_flags = getattr(args, "_explicit_flags", set())
     if args.stop:
         if (
             args.foreground
@@ -4480,26 +4511,34 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             or args.runtime_id
             or args.out_file
             or args.log_file
+            or "wait_timeout" in explicit_flags
+            or "wait_interval" in explicit_flags
+            or "wait_retries" in explicit_flags
         ):
             print(
-                "ERROR: --stop cannot be combined with --foreground, --high-mem, --runtime-id, "
-                "--out-file, or --log-file.",
+                "ERROR: -s cannot be combined with --fore, --high, --rt, --out, --log, "
+                "--wait-t, --wait-i, or --wait-r.",
                 file=sys.stderr,
             )
             return 1
+        auth_err = _reject_auth_flags_if_present(args, "acquire -s")
+        if auth_err:
+            print(f"ERROR: {auth_err}", file=sys.stderr)
+            return 1
         if args.all and args.job_id:
             print(
-                "ERROR: Cannot combine --job-id with --all when stopping acquire jobs.",
+                "ERROR: Cannot combine --job with -a when stopping acquire jobs.",
                 file=sys.stderr,
             )
             return 1
         if args.job_id and args.accelerator:
             print(
-                "ERROR: Cannot combine --job-id with --accelerator filter when stopping acquire jobs.",
+                "ERROR: Cannot combine --job with --accel filter when stopping acquire jobs.",
                 file=sys.stderr,
             )
             return 1
-        err = _validate_positive_finite(args.stop_timeout, "--stop-timeout")
+        stop_timeout = float(getattr(args, "stop_timeout", DEFAULT_STOP_TIMEOUT))
+        err = _validate_positive_finite(stop_timeout, "--stop-t")
         if err:
             print(f"ERROR: {err}", file=sys.stderr)
             return 1
@@ -4510,13 +4549,13 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             job_ids=job_ids,
             accelerator=args.accelerator,
             stop_all=bool(args.all),
-            stop_timeout=float(args.stop_timeout),
+            stop_timeout=stop_timeout,
             json_output=bool(args.json),
         )
 
-    if args.all or args.job_id:
+    if args.all or args.job_id or "stop_timeout" in explicit_flags:
         print(
-            "ERROR: --job-id and --all can only be used together with --stop.",
+            "ERROR: -a, --job, and --stop-t can only be used together with -s.",
             file=sys.stderr,
         )
         return 1
@@ -4524,23 +4563,34 @@ def cmd_acquire(args: argparse.Namespace) -> int:
     accelerator = str(args.accelerator or "").strip()
     if not accelerator:
         print(
-            "ERROR: --accelerator is required unless --stop is specified.",
+            "ERROR: --accel is required unless -s is specified.",
+            file=sys.stderr,
+        )
+        return 1
+    if accelerator.upper() == "ANY":
+        print(
+            "ERROR: --accel ANY is not supported; use --accel AUTO or an explicit accelerator name "
+            "(T4, L4, G4, A100, H100, V5E1, V6E1, NONE).",
             file=sys.stderr,
         )
         return 1
 
-    err = _validate_positive_finite(args.wait_timeout, "--wait-timeout")
+    args.wait_timeout = float(getattr(args, "wait_timeout", 300.0))
+    args.wait_interval = float(getattr(args, "wait_interval", DEFAULT_ACCELERATOR_WAIT_INTERVAL))
+    args.wait_retries = int(getattr(args, "wait_retries", DEFAULT_ACCELERATOR_WAIT_RETRIES))
+
+    err = _validate_positive_finite(args.wait_timeout, "--wait-t")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    err = _validate_non_negative_finite(args.wait_interval, "--wait-interval")
+    err = _validate_non_negative_finite(args.wait_interval, "--wait-i")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
     if args.wait_retries < 0:
-        print(f"ERROR: --wait-retries must be >= 0, got: {args.wait_retries}", file=sys.stderr)
+        print(f"ERROR: --wait-r must be >= 0, got: {args.wait_retries}", file=sys.stderr)
         return 1
 
     if args.foreground:
@@ -4551,7 +4601,12 @@ def cmd_acquire(args: argparse.Namespace) -> int:
 
 def cmd_stop_acquire(args: argparse.Namespace) -> int:
     """Stop one or more running background Colab runtime acquisition jobs (daemon stays running)."""
-    err = _validate_positive_finite(args.stop_timeout, "--stop-timeout")
+    auth_err = _reject_auth_flags_if_present(args, "'stop'")
+    if auth_err:
+        print(f"ERROR: {auth_err}", file=sys.stderr)
+        return 1
+
+    err = _validate_positive_finite(args.stop_timeout, "--stop-t")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
@@ -4562,13 +4617,13 @@ def cmd_stop_acquire(args: argparse.Namespace) -> int:
 
     if args.all and job_ids:
         print(
-            "ERROR: Cannot combine explicit job ID(s) with --all.",
+            "ERROR: Cannot combine explicit job ID(s) with -a.",
             file=sys.stderr,
         )
         return 1
     if job_ids and args.accelerator:
         print(
-            "ERROR: Cannot combine explicit job ID(s) with --accelerator filter.",
+            "ERROR: Cannot combine explicit job ID(s) with --accel filter.",
             file=sys.stderr,
         )
         return 1
@@ -4670,10 +4725,21 @@ def _format_jobs_table(records: List[Dict[str, Any]]) -> str:
 
 def cmd_acquire_status(args: argparse.Namespace) -> int:
     """Inspect status of background Colab runtime acquisition jobs and singleton daemon."""
+    auth_err = _reject_auth_flags_if_present(args, "'status'")
+    if auth_err:
+        print(f"ERROR: {auth_err}", file=sys.stderr)
+        return 1
+
     state_dir = _resolve_state_dir(args.state_dir)
     daemon_status = _get_live_daemon_status(state_dir, query_http=True, timeout=1.5)
 
     if args.job_id and str(args.job_id).strip():
+        if args.accelerator is not None or args.running_only:
+            print(
+                "ERROR: --accel and --run cannot be combined with a positional job_id.",
+                file=sys.stderr,
+            )
+            return 1
         job_id = str(args.job_id).strip()
         rec = _refresh_job_record(
             _job_file_path(state_dir, job_id),
@@ -4707,6 +4773,9 @@ def cmd_acquire_status(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     """List currently active Colab runtimes with training & keep-alive status enrichment."""
+    if args.names_only and args.out_file:
+        print("ERROR: --names cannot be combined with --out.", file=sys.stderr)
+        return 1
     try:
         state_dir = _resolve_state_dir(getattr(args, "state_dir", None))
         rest_client = _build_client_from_args(args)
@@ -4804,8 +4873,8 @@ def _notify_daemon_unregister(state_dir: Path, runtime_names: List[str]) -> None
 
 
 def cmd_release(args: argparse.Namespace) -> int:
-    """Release (delete) one or more Colab runtimes by name, ID, JSON file, or --all."""
-    err = _validate_positive_finite(args.wait_timeout, "--wait-timeout")
+    """Release (delete) one or more Colab runtimes by name, ID, JSON file, or -a."""
+    err = _validate_positive_finite(args.wait_timeout, "--wait-t")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
@@ -4813,20 +4882,20 @@ def cmd_release(args: argparse.Namespace) -> int:
     has_targets = bool(args.runtimes)
     if args.all and has_targets:
         print(
-            "ERROR: Cannot combine positional runtime targets with --all. "
-            "Pass either explicit runtime target(s) or --all.",
+            "ERROR: Cannot combine positional runtime targets with -a. "
+            "Pass either explicit runtime target(s) or -a.",
             file=sys.stderr,
         )
         return 1
     if not args.all and not has_targets:
         print(
-            "ERROR: Specify one or more runtime targets (name, bare ID, or JSON file) or pass --all.",
+            "ERROR: Specify one or more runtime targets (name, bare ID, or JSON file) or pass -a.",
             file=sys.stderr,
         )
         return 1
     if not args.all and (args.accelerator is not None or args.variant is not None):
         print(
-            "ERROR: --accelerator and --variant filters can only be used together with --all.",
+            "ERROR: --accel and --var filters can only be used together with -a.",
             file=sys.stderr,
         )
         return 1
@@ -4922,7 +4991,7 @@ def cmd_specs(args: argparse.Namespace) -> int:
 
 def cmd_long_keepalive(args: argparse.Namespace) -> int:
     """Enable or pre-arm long-term periodic 5-epoch detector training keep-alive for a single runtime."""
-    err = _validate_positive_finite(args.interval, "--interval")
+    err = _validate_positive_finite(args.interval, "--int")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
@@ -4931,7 +5000,7 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
     arm_flag = bool(getattr(args, "arm", False))
     if arm_flag and explicit_runtime:
         print(
-            "ERROR: Cannot combine an explicit runtime target with --arm.",
+            "ERROR: Cannot combine an explicit runtime target with --ar.",
             file=sys.stderr,
         )
         return 1
@@ -4981,7 +5050,7 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
                     )
                     print(
                         f"ERROR: Multiple active Colab runtimes found ({len(listed)}): {candidates}. "
-                        "Specify a single runtime target explicitly, or pass --arm to pre-arm for the "
+                        "Specify a single runtime target explicitly, or pass --ar to pre-arm for the "
                         "next newly acquired runtime (目前只支持保活一个实例).",
                         file=sys.stderr,
                     )
@@ -4997,11 +5066,15 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
                             if not raw_runtime.get(spec_k) and listed[0].get(spec_k):
                                 raw_runtime = {**raw_runtime, spec_k: listed[0][spec_k]}
 
+        raw_token_file = getattr(args, "token_file", None)
         token_file = (
-            str(Path(args.token_file).expanduser().resolve())
-            if args.token_file and str(args.token_file).strip()
+            str(Path(raw_token_file).expanduser().resolve())
+            if raw_token_file and str(raw_token_file).strip()
             else None
         )
+        raw_access_token = getattr(args, "access_token", None)
+        raw_quota_project = getattr(args, "quota_project", None)
+        raw_api_base_url = getattr(args, "api_base_url", None)
         daemon_info = _ensure_singleton_daemon(state_dir)
         code, payload = _daemon_ipc_request(
             daemon_info,
@@ -5016,10 +5089,10 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
                 "immediate": bool(args.immediate),
                 "data_dir": str(data_dir),
                 "config_path": str(config_path),
-                "access_token": args.access_token if (args.access_token and args.access_token.strip()) else None,
+                "access_token": raw_access_token if (raw_access_token and str(raw_access_token).strip()) else None,
                 "token_file": token_file,
-                "quota_project": str(args.quota_project).strip() if args.quota_project else None,
-                "api_base_url": str(args.api_base_url or COLAB_API_BASE),
+                "quota_project": str(raw_quota_project).strip() if raw_quota_project else None,
+                "api_base_url": str(raw_api_base_url or COLAB_API_BASE),
             },
         )
         if code != 200:
@@ -5040,7 +5113,7 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
             print("")
             print("Usage hints:")
             print("  Acquire a runtime (long-term keep-alive will start automatically upon success):")
-            print("    .venv/bin/python vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>")
+            print("    .venv/bin/python vision_training/colab_runtime_manager.py acquire --accel <TYPE>")
             print("  Check daemon & acquisition status:")
             print("    .venv/bin/python vision_training/colab_runtime_manager.py status")
             print("  Cancel armed long-term keep-alive:")
@@ -5069,7 +5142,12 @@ def cmd_long_keepalive(args: argparse.Namespace) -> int:
 
 def cmd_cancel_long_keepalive(args: argparse.Namespace) -> int:
     """Cancel long-term keep-alive and immediately abort any running keep-alive training."""
-    err = _validate_positive_finite(args.wait_timeout, "--wait-timeout")
+    auth_err = _reject_auth_flags_if_present(args, "'cancel-long-keepalive'")
+    if auth_err:
+        print(f"ERROR: {auth_err}", file=sys.stderr)
+        return 1
+
+    err = _validate_positive_finite(args.wait_timeout, "--wait-t")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
@@ -5164,11 +5242,17 @@ def _clean_local_daemon_artifacts(state_dir: Path, existing_cleaned: Optional[Li
 
 def cmd_exit(args: argparse.Namespace) -> int:
     """Shut down the singleton daemon, clean up local state, and release daemon-managed runtimes by default."""
-    err = _validate_positive_finite(args.wait_timeout, "--wait-timeout")
+    explicit_flags = getattr(args, "_explicit_flags", set())
+    if args.keep_runtimes and "wait_timeout" in explicit_flags:
+        print("ERROR: --wait-t cannot be combined with --keep.", file=sys.stderr)
+        return 1
+
+    wait_timeout = float(getattr(args, "wait_timeout", 120.0))
+    err = _validate_positive_finite(wait_timeout, "--wait-t")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    err = _validate_positive_finite(args.stop_timeout, "--stop-timeout")
+    err = _validate_positive_finite(args.stop_timeout, "--stop-t")
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
@@ -5203,7 +5287,7 @@ def cmd_exit(args: argparse.Namespace) -> int:
     try:
         ipc_timeout = max(
             _DAEMON_IPC_TIMEOUT,
-            float(args.stop_timeout) + (0.0 if keep_runtimes else float(args.wait_timeout) * max(1, len(managed_names_fallback))) + 15.0,
+            float(args.stop_timeout) + (0.0 if keep_runtimes else wait_timeout * max(1, len(managed_names_fallback))) + 15.0,
         )
         code, resp = _daemon_ipc_request(
             daemon_info,
@@ -5211,7 +5295,7 @@ def cmd_exit(args: argparse.Namespace) -> int:
             "/shutdown",
             body={
                 "keep_runtimes": keep_runtimes,
-                "wait_timeout": float(args.wait_timeout),
+                "wait_timeout": wait_timeout,
                 "stop_timeout": float(args.stop_timeout),
             },
             timeout=ipc_timeout,
@@ -5243,7 +5327,7 @@ def cmd_exit(args: argparse.Namespace) -> int:
                 client = _build_client_from_args(args)
                 for rt_name in managed_names_fallback:
                     try:
-                        client.delete_runtime(rt_name, wait_timeout=float(args.wait_timeout))
+                        client.delete_runtime(rt_name, wait_timeout=wait_timeout)
                         released_fallback.append(rt_name)
                     except ColabApiError as exc:
                         if exc.status_code == 404:
@@ -5297,28 +5381,58 @@ def cmd_exit(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _TrackStoreAction(argparse.Action):
+    """Store option value while recording ``dest`` in ``namespace._explicit_flags``."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_flags", None)
+        if not isinstance(explicit, set):
+            explicit = set()
+            setattr(namespace, "_explicit_flags", explicit)
+        explicit.add(self.dest)
+
+
 def _make_shared_auth_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser:
     """Create a parent parser providing shared Colab auth and API base URL flags."""
-    parent = argparse.ArgumentParser(add_help=False)
+    parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     default_none: Any = argparse.SUPPRESS if suppress_defaults else None
     default_base: Any = argparse.SUPPRESS if suppress_defaults else COLAB_API_BASE
     parent.add_argument(
-        "--access-token",
+        "--acc-tok",
+        dest="access_token",
+        metavar="ACCESS_TOKEN",
+        action=_TrackStoreAction,
         default=default_none,
         help="Explicit OAuth2 access token with the colaboratory scope.",
     )
     parent.add_argument(
-        "--token-file",
+        "--tok",
+        dest="token_file",
+        metavar="TOKEN_FILE",
+        action=_TrackStoreAction,
         default=default_none,
         help="Path to OAuth2 token or ADC credentials JSON file.",
     )
     parent.add_argument(
-        "--quota-project",
+        "--quota",
+        dest="quota_project",
+        metavar="QUOTA_PROJECT",
+        action=_TrackStoreAction,
         default=default_none,
         help="Optional GCP project ID sent via X-Goog-User-Project header.",
     )
     parent.add_argument(
-        "--api-base-url",
+        "--api",
+        dest="api_base_url",
+        metavar="API_BASE_URL",
+        action=_TrackStoreAction,
         default=default_base,
         help=f"Colab REST API base URL (default: {COLAB_API_BASE}).",
     )
@@ -5326,11 +5440,11 @@ def _make_shared_auth_parser(*, suppress_defaults: bool = False) -> argparse.Arg
 
 
 def _build_singleton_daemon_parser() -> argparse.ArgumentParser:
-    """Internal argument parser for detached --_singleton-daemon invocation."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--_singleton-daemon", action="store_true", required=True)
-    parser.add_argument("--state-dir", default=None)
-    parser.add_argument("--keepalive-interval", type=float, default=None)
+    """Internal argument parser for detached --_sd invocation."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--_sd", dest="_singleton_daemon", action="store_true", required=True)
+    parser.add_argument("--state", dest="state_dir", default=None)
+    parser.add_argument("--ka-int", dest="keepalive_interval", type=float, default=None)
     return parser
 
 
@@ -5340,10 +5454,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub_auth_parent = _make_shared_auth_parser(suppress_defaults=True)
 
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description=(
             "Manage persistent Google Colab compute runtimes "
             "(acquire, stop, status, list, get, release, specs, "
-            "long-keepalive, cancel-long-keepalive, exit)."
+            "long-keepalive, cancel-long-keepalive, exit). "
+            "All flags use prefix abbreviations only (no full long flag names or extra truncations). "
+            "Shared auth/API flags (--acc-tok, --tok, --quota, --api) apply only to API-communicating "
+            "subcommands (not stop, status, cancel-long-keepalive, or acquire -s)."
         ),
         parents=[root_auth_parent],
     )
@@ -5352,110 +5470,150 @@ def build_parser() -> argparse.ArgumentParser:
     # acquire
     p_acquire = subparsers.add_parser(
         "acquire",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
+        description=(
+            "Acquire a persistent Colab runtime via the singleton background daemon (default) "
+            "or synchronously with --fore, or stop running acquisitions with -s. "
+            "In acquire mode (without -s), -a, --job, and --stop-t are rejected. "
+            "In stop mode (-s), --fore, --high, --rt, --out, --log, --wait-t, --wait-i, --wait-r, "
+            "and auth/API flags (--acc-tok, --tok, --quota, --api) are rejected."
+        ),
         help=(
             "Acquire a persistent Colab runtime via the singleton background daemon (default) "
-            "or stop running acquisitions with --stop."
+            "or stop running acquisitions with -s."
         ),
     )
     p_acquire.add_argument(
-        "--accelerator",
+        "--accel",
+        dest="accelerator",
+        metavar="ACCELERATOR",
         required=False,
         default=None,
         help=(
             "Exact Colab accelerator name matching 'specs': "
             "T4, L4, G4, A100, H100 (GPU), V5E1, V6E1 (TPU), NONE (CPU), or AUTO. "
-            "Required unless --stop is passed (or optional filter with --stop)."
+            "Required unless -s is passed (in -s mode, optional filter; cannot be combined with --job)."
         ),
     )
     p_acquire.add_argument(
-        "--high-mem",
+        "--high",
+        dest="high_mem",
         action="store_true",
-        help="Prefer SHAPE_HIGHMEM when selecting a Colab runtime specification.",
+        help="Prefer SHAPE_HIGHMEM when selecting a Colab runtime specification (acquire mode only).",
     )
     p_acquire.add_argument(
-        "--runtime-id",
+        "--rt",
+        dest="runtime_id",
+        metavar="RUNTIME_ID",
         default=None,
-        help="Optional RFC-1034 runtimeId when creating a new Colab runtime.",
+        help="Optional RFC-1034 runtimeId when creating a new Colab runtime (acquire mode only).",
     )
     p_acquire.add_argument(
-        "--wait-timeout",
+        "--wait-t",
+        dest="wait_timeout",
+        metavar="WAIT_TIMEOUT",
+        action=_TrackStoreAction,
         type=float,
         default=300.0,
-        help="Per-attempt provisioning operation timeout in seconds (must be finite > 0; default: 300).",
+        help="Per-attempt provisioning operation timeout in seconds (must be finite > 0; acquire mode only; default: 300).",
     )
     p_acquire.add_argument(
-        "--wait-interval",
+        "--wait-i",
+        dest="wait_interval",
+        metavar="WAIT_INTERVAL",
+        action=_TrackStoreAction,
         type=float,
         default=DEFAULT_ACCELERATOR_WAIT_INTERVAL,
         help=(
             "Seconds to wait before retrying accelerator allocation when Colab reports no "
-            f"available instance or timeout (default: {int(DEFAULT_ACCELERATOR_WAIT_INTERVAL)})."
+            f"available instance or timeout (acquire mode only; default: {int(DEFAULT_ACCELERATOR_WAIT_INTERVAL)})."
         ),
     )
     p_acquire.add_argument(
-        "--wait-retries",
+        "--wait-r",
+        dest="wait_retries",
+        metavar="WAIT_RETRIES",
+        action=_TrackStoreAction,
         type=int,
         default=DEFAULT_ACCELERATOR_WAIT_RETRIES,
         help=(
             "Maximum retries waiting for Colab accelerator allocation "
-            f"(0 disables retries; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES}, "
+            f"(0 disables retries; acquire mode only; default: {DEFAULT_ACCELERATOR_WAIT_RETRIES}, "
             f"i.e. {DEFAULT_ACCELERATOR_WAIT_RETRIES + 1} total attempts)."
         ),
     )
     p_acquire.add_argument(
-        "--out-file",
+        "--out",
+        dest="out_file",
+        metavar="OUT_FILE",
         default=None,
-        help="Write normalized runtime JSON metadata to this file (creating parent directories if needed).",
+        help="Write normalized runtime JSON metadata to this file (acquire mode only; creates parent dirs).",
     )
     p_acquire.add_argument(
-        "--foreground",
+        "--fore",
+        dest="foreground",
         action="store_true",
-        help="Run acquisition synchronously in the foreground instead of submitting to the singleton daemon.",
+        help="Run acquisition synchronously in the foreground instead of submitting to the singleton daemon (acquire mode only).",
     )
     p_acquire.add_argument(
-        "--log-file",
+        "--log",
+        dest="log_file",
+        metavar="LOG_FILE",
         default=None,
         help=(
             "Path to acquisition log file "
-            "(default in background mode: <state-dir>/logs/<job_id>.log)."
+            "(acquire mode only; default in background mode: <state-dir>/logs/<job_id>.log)."
         ),
     )
     p_acquire.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state, job records, and logs (default: {DEFAULT_STATE_DIR}).",
     )
     p_acquire.add_argument(
-        "--stop",
+        "-s",
+        dest="stop",
         action="store_true",
-        help="Stop running background acquisition job(s) without exiting the singleton daemon.",
+        help=(
+            "Stop running background acquisition job(s) without exiting the singleton daemon "
+            "(cannot be combined with --fore, --high, --rt, --out, --log, --wait-t, --wait-i, --wait-r, or auth/API flags)."
+        ),
     )
     p_acquire.add_argument(
-        "--job-id",
+        "--job",
+        dest="job_id",
+        metavar="JOB_ID",
         default=None,
-        help="Target background acquisition job ID (used with --stop).",
+        help="Target background acquisition job ID (valid only with -s; cannot be combined with -a or --accel).",
     )
     p_acquire.add_argument(
-        "--all",
+        "-a",
+        dest="all",
         action="store_true",
-        help="Stop all running background acquisition jobs (valid only with --stop).",
+        help="Stop all running background acquisition jobs (valid only with -s; cannot be combined with --job).",
     )
     p_acquire.add_argument(
-        "--stop-timeout",
+        "--stop-t",
+        dest="stop_timeout",
+        metavar="STOP_TIMEOUT",
+        action=_TrackStoreAction,
         type=float,
         default=DEFAULT_STOP_TIMEOUT,
         help=(
             "Seconds to wait for graceful stop before force termination "
-            f"(used with --stop; default: {DEFAULT_STOP_TIMEOUT:g})."
+            f"(valid only with -s; default: {DEFAULT_STOP_TIMEOUT:g})."
         ),
     )
     p_acquire.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help=(
             "Print pure JSON to stdout (daemon job metadata in background mode, normalized runtime dict "
-            "with --foreground, or stop summary with --stop)."
+            "with --fore, or stop summary with -s)."
         ),
     )
     p_acquire.set_defaults(handler=cmd_acquire)
@@ -5463,42 +5621,56 @@ def build_parser() -> argparse.ArgumentParser:
     # stop
     p_stop = subparsers.add_parser(
         "stop",
-        parents=[sub_auth_parent],
+        allow_abbrev=False,
+        description=(
+            "Stop one or more running background acquisition jobs (keeps singleton daemon & runtimes alive). "
+            "Positional job_ids and --job may be combined; explicit job IDs cannot be combined with -a or --accel."
+        ),
         help="Stop one or more running background acquisition jobs (keeps singleton daemon & runtimes alive).",
     )
     p_stop.add_argument(
         "job_ids",
         nargs="*",
-        help="Optional acquire job ID(s) to stop.",
+        help="Optional acquire job ID(s) to stop (may be combined with --job; cannot be combined with -a or --accel).",
     )
     p_stop.add_argument(
-        "--job-id",
+        "--job",
+        dest="job_id",
+        metavar="JOB_ID",
         default=None,
-        help="Optional acquire job ID to stop.",
+        help="Optional acquire job ID to stop (may be combined with job_ids; cannot be combined with -a or --accel).",
     )
     p_stop.add_argument(
-        "--accelerator",
+        "--accel",
+        dest="accelerator",
+        metavar="ACCELERATOR",
         default=None,
-        help="Filter running acquire jobs by accelerator when stopping without explicit job IDs.",
+        help="Filter running acquire jobs by accelerator when stopping without explicit job IDs (optionally with -a).",
     )
     p_stop.add_argument(
-        "--all",
+        "-a",
+        dest="all",
         action="store_true",
-        help="Stop all running background acquisition jobs.",
+        help="Stop all running background acquisition jobs (optionally filtered by --accel; cannot be combined with explicit job IDs).",
     )
     p_stop.add_argument(
-        "--stop-timeout",
+        "--stop-t",
+        dest="stop_timeout",
+        metavar="STOP_TIMEOUT",
         type=float,
         default=DEFAULT_STOP_TIMEOUT,
         help=f"Seconds to wait for graceful stop (default: {DEFAULT_STOP_TIMEOUT:g}).",
     )
     p_stop.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state and logs (default: {DEFAULT_STATE_DIR}).",
     )
     p_stop.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON stop summary.",
     )
@@ -5507,32 +5679,42 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     p_job_status = subparsers.add_parser(
         "status",
-        parents=[sub_auth_parent],
+        allow_abbrev=False,
+        description=(
+            "Inspect status and log paths of background acquisition jobs and the singleton daemon. "
+            "--accel and --run are only valid when positional job_id is omitted."
+        ),
         help="Inspect status and log paths of background acquisition jobs and the singleton daemon.",
     )
     p_job_status.add_argument(
         "job_id",
         nargs="?",
         default=None,
-        help="Optional job ID to inspect in detail.",
+        help="Optional job ID to inspect in detail (cannot be combined with --accel or --run).",
     )
     p_job_status.add_argument(
-        "--accelerator",
+        "--accel",
+        dest="accelerator",
+        metavar="ACCELERATOR",
         default=None,
-        help="Filter jobs by accelerator (case-insensitive).",
+        help="Filter jobs by accelerator (case-insensitive; valid only when job_id is omitted).",
     )
     p_job_status.add_argument(
-        "--running-only",
+        "--run",
+        dest="running_only",
         action="store_true",
-        help="Only show currently running background acquisition jobs.",
+        help="Only show currently running background acquisition jobs (valid only when job_id is omitted).",
     )
     p_job_status.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state and logs (default: {DEFAULT_STATE_DIR}).",
     )
     p_job_status.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON job object or array.",
     )
@@ -5541,45 +5723,60 @@ def build_parser() -> argparse.ArgumentParser:
     # list
     p_list = subparsers.add_parser(
         "list",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
         help="List currently active Colab runtimes with training and keep-alive status.",
     )
     p_list.add_argument(
-        "--accelerator",
+        "--accel",
+        dest="accelerator",
+        metavar="ACCELERATOR",
         default=None,
         help="Optional case-insensitive accelerator filter (e.g. T4, L4, A100, V5E1, V6E1, NONE).",
     )
     p_list.add_argument(
-        "--variant",
+        "--var",
+        dest="variant",
+        metavar="VARIANT",
         default=None,
         help="Optional case-insensitive variant filter (e.g. GPU, TPU, CPU, VARIANT_GPU).",
     )
     list_mode = p_list.add_mutually_exclusive_group()
     list_mode.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print a pure JSON array of normalized runtime records ([] when empty).",
     )
     list_mode.add_argument(
-        "--names-only",
+        "--names",
+        dest="names_only",
         action="store_true",
-        help="Print one canonical 'runtimes/<id>' resource name per line.",
+        help=(
+            "Print one canonical 'runtimes/<id>' resource name per line "
+            "(skips daemon/remote status probing; cannot be combined with -j or --out)."
+        ),
     )
     p_list.add_argument(
-        "--out-file",
+        "--out",
+        dest="out_file",
+        metavar="OUT_FILE",
         default=None,
-        help="Write the JSON array of matching normalized runtime records to this file.",
+        help="Write the JSON array of matching normalized runtime records to this file (cannot be combined with --names).",
     )
     p_list.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
-        help=f"Directory for singleton daemon state (default: {DEFAULT_STATE_DIR}).",
+        help=f"Directory for singleton daemon state (unused with --names; default: {DEFAULT_STATE_DIR}).",
     )
     p_list.set_defaults(handler=cmd_list)
 
     # get
     p_get = subparsers.add_parser(
         "get",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
         help="Inspect a single Colab runtime by resource name, bare ID, or JSON file.",
     )
@@ -5588,12 +5785,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime resource name ('runtimes/<id>'), bare '<id>', or path to a runtime JSON file.",
     )
     p_get.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state (default: {DEFAULT_STATE_DIR}).",
     )
     p_get.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON of the normalized runtime dict.",
     )
@@ -5602,42 +5802,57 @@ def build_parser() -> argparse.ArgumentParser:
     # release
     p_release = subparsers.add_parser(
         "release",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
+        description=(
+            "Release (delete) one or more Colab runtimes and notify the singleton daemon. "
+            "Either positional runtime target(s) or -a is required (mutually exclusive)."
+        ),
         help="Release (delete) one or more Colab runtimes and notify the singleton daemon.",
     )
     p_release.add_argument(
         "runtimes",
         nargs="*",
-        help="One or more runtime names ('runtimes/<id>'), bare IDs, or JSON files saved by acquire/list.",
+        help="One or more runtime names ('runtimes/<id>'), bare IDs, or JSON files saved by acquire/list (mutually exclusive with -a).",
     )
     p_release.add_argument(
-        "--all",
+        "-a",
+        dest="all",
         action="store_true",
-        help="Release all currently listed runtimes (optionally filtered by --accelerator and/or --variant).",
+        help="Release all currently listed runtimes (cannot be combined with positional runtime targets; optionally filtered by --accel and/or --var).",
     )
     p_release.add_argument(
-        "--accelerator",
+        "--accel",
+        dest="accelerator",
+        metavar="ACCELERATOR",
         default=None,
-        help="Optional case-insensitive accelerator filter (valid only with --all).",
+        help="Optional case-insensitive accelerator filter (valid only with -a).",
     )
     p_release.add_argument(
-        "--variant",
+        "--var",
+        dest="variant",
+        metavar="VARIANT",
         default=None,
-        help="Optional case-insensitive variant filter (valid only with --all).",
+        help="Optional case-insensitive variant filter (valid only with -a).",
     )
     p_release.add_argument(
-        "--wait-timeout",
+        "--wait-t",
+        dest="wait_timeout",
+        metavar="WAIT_TIMEOUT",
         type=float,
         default=120.0,
         help="Timeout in seconds when waiting on delete LROs (must be finite > 0; default: 120).",
     )
     p_release.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state (default: {DEFAULT_STATE_DIR}).",
     )
     p_release.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help='Print pure JSON summary: {"released": [...], "failed": [{"name": ..., "error": ...}]}.',
     )
@@ -5646,11 +5861,13 @@ def build_parser() -> argparse.ArgumentParser:
     # specs
     p_specs = subparsers.add_parser(
         "specs",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
         help="Query available Google Colab runtime specifications.",
     )
     p_specs.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON array of runtime specifications.",
     )
@@ -5659,10 +5876,11 @@ def build_parser() -> argparse.ArgumentParser:
     # long-keepalive
     p_long_ka = subparsers.add_parser(
         "long-keepalive",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
         help=(
             "Enable or pre-arm long-term periodic 5-epoch detector training keep-alive for a single runtime "
-            "(auto-arms when 0 active runtimes exist; waits --interval before Cycle #1 by default)."
+            "(auto-arms when 0 active runtimes exist; waits --int before Cycle #1 by default)."
         ),
     )
     p_long_ka.add_argument(
@@ -5672,11 +5890,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional runtime target ('runtimes/<id>', bare '<id>', or JSON file). "
             "When omitted, auto-selects if exactly 1 active runtime exists, or pre-arms and waits "
-            "for the next acquired runtime if 0 active runtimes exist."
+            "for the next acquired runtime if 0 active runtimes exist (cannot be combined with --ar)."
         ),
     )
     p_long_ka.add_argument(
-        "--arm",
+        "--ar",
+        dest="arm",
         action="store_true",
         help=(
             "Explicitly pre-arm long-term keep-alive for the next newly acquired runtime "
@@ -5684,7 +5903,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_long_ka.add_argument(
-        "--interval",
+        "--int",
+        dest="interval",
+        metavar="INTERVAL",
         type=float,
         default=DEFAULT_LONG_KEEPALIVE_INTERVAL,
         help=(
@@ -5693,27 +5914,35 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_long_ka.add_argument(
-        "--data-dir",
+        "--data",
+        dest="data_dir",
+        metavar="DATA_DIR",
         default=None,
         help=f"Path to keep-alive dataset directory (default: {DEFAULT_KEEPALIVE_DATA_DIR}).",
     )
     p_long_ka.add_argument(
-        "--config",
+        "--conf",
+        dest="config",
+        metavar="CONFIG",
         default=None,
         help=f"Path to keep-alive training config JSON (default: {DEFAULT_KEEPALIVE_CONFIG}).",
     )
     p_long_ka.add_argument(
-        "--immediate",
+        "--imm",
+        dest="immediate",
         action="store_true",
-        help="Start Cycle #1 immediately instead of waiting --interval first.",
+        help="Start Cycle #1 immediately instead of waiting --int first.",
     )
     p_long_ka.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state and logs (default: {DEFAULT_STATE_DIR}).",
     )
     p_long_ka.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON long-keepalive status object.",
     )
@@ -5722,25 +5951,30 @@ def build_parser() -> argparse.ArgumentParser:
     # cancel-long-keepalive
     p_cancel_ka = subparsers.add_parser(
         "cancel-long-keepalive",
-        parents=[sub_auth_parent],
+        allow_abbrev=False,
         help=(
             "Cancel long-term periodic training keep-alive and immediately abort any active "
             "keep-alive training (daemon stays running for normal keep-alive)."
         ),
     )
     p_cancel_ka.add_argument(
-        "--wait-timeout",
+        "--wait-t",
+        dest="wait_timeout",
+        metavar="WAIT_TIMEOUT",
         type=float,
         default=15.0,
         help="Seconds to wait for remote training cleanup after interrupting kernel (default: 15).",
     )
     p_cancel_ka.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state and logs (default: {DEFAULT_STATE_DIR}).",
     )
     p_cancel_ka.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON cancellation summary.",
     )
@@ -5749,36 +5983,52 @@ def build_parser() -> argparse.ArgumentParser:
     # exit
     p_exit = subparsers.add_parser(
         "exit",
+        allow_abbrev=False,
         parents=[sub_auth_parent],
+        description=(
+            "Shut down the singleton daemon, abort active jobs/keep-alive training, clean temp files, "
+            "and release all daemon-managed remote Colab runtimes by default. "
+            "Auth/API flags (--acc-tok, --tok, --quota, --api) are used only as a fallback if daemon IPC "
+            "is unreachable while releasing runtimes."
+        ),
         help=(
             "Shut down the singleton daemon, abort active jobs/keep-alive training, clean temp files, "
             "and release all daemon-managed remote Colab runtimes by default."
         ),
     )
     p_exit.add_argument(
-        "--keep-runtimes",
+        "--keep",
+        dest="keep_runtimes",
         action="store_true",
-        help="Keep daemon-managed remote Colab runtimes alive instead of releasing them on exit.",
+        help="Keep daemon-managed remote Colab runtimes alive instead of releasing them on exit (cannot be combined with --wait-t).",
     )
     p_exit.add_argument(
-        "--wait-timeout",
+        "--wait-t",
+        dest="wait_timeout",
+        metavar="WAIT_TIMEOUT",
+        action=_TrackStoreAction,
         type=float,
         default=120.0,
-        help="Timeout in seconds when waiting on remote runtime delete LROs (default: 120).",
+        help="Timeout in seconds when waiting on remote runtime delete LROs (must be finite > 0; cannot be combined with --keep; default: 120).",
     )
     p_exit.add_argument(
-        "--stop-timeout",
+        "--stop-t",
+        dest="stop_timeout",
+        metavar="STOP_TIMEOUT",
         type=float,
         default=DEFAULT_STOP_TIMEOUT,
         help=f"Seconds to wait for graceful daemon/job stop before force killing (default: {DEFAULT_STOP_TIMEOUT:g}).",
     )
     p_exit.add_argument(
-        "--state-dir",
+        "--state",
+        dest="state_dir",
+        metavar="STATE_DIR",
         default=None,
         help=f"Directory for singleton daemon state and logs (default: {DEFAULT_STATE_DIR}).",
     )
     p_exit.add_argument(
-        "--json",
+        "-j",
+        dest="json",
         action="store_true",
         help="Print pure JSON exit/cleanup summary.",
     )
@@ -5790,12 +6040,15 @@ def build_parser() -> argparse.ArgumentParser:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse CLI arguments for the Colab runtime manager."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if "--_singleton-daemon" in raw_argv:
+    if "--_sd" in raw_argv:
         ns = _build_singleton_daemon_parser().parse_args(raw_argv)
         ns.command = "_singleton_daemon"
         ns.handler = _run_singleton_daemon
-        return ns
-    return build_parser().parse_args(raw_argv)
+    else:
+        ns = build_parser().parse_args(raw_argv)
+    if not hasattr(ns, "_explicit_flags"):
+        ns._explicit_flags = set()
+    return ns
 
 
 def main(argv: Optional[List[str]] = None) -> int:

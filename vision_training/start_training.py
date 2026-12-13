@@ -2960,7 +2960,7 @@ def _load_runtime_entry_from_json_file(json_path: Path) -> Dict[str, Any]:
     if len(entries) == 0:
         raise ColabApiError(
             f"Runtime info file '{json_path}' contains 0 runtimes. "
-            "Allocate one with 'vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>' "
+            "Allocate one with 'vision_training/colab_runtime_manager.py acquire --accel <TYPE>' "
             "or pass an explicit --existing-runtime <name>."
         )
 
@@ -3014,11 +3014,11 @@ def resolve_existing_runtime(
                 )
                 raise ColabApiError(
                     f"No existing Colab runtime found matching accelerator={norm_filter}.{existing_desc} "
-                    f"Allocate one with: vision_training/colab_runtime_manager.py acquire --accelerator {norm_filter}"
+                    f"Allocate one with: vision_training/colab_runtime_manager.py acquire --accel {norm_filter}"
                 )
             raise ColabApiError(
                 "No existing Colab runtime found. "
-                "Allocate one with: vision_training/colab_runtime_manager.py acquire --accelerator <TYPE>"
+                "Allocate one with: vision_training/colab_runtime_manager.py acquire --accel <TYPE>"
             )
 
         if len(matched) > 1:
@@ -3405,7 +3405,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=(
             "Reuse an existing pre-allocated Colab runtime without provisioning or auto-releasing it. "
             "Accepts a resource name (runtimes/<id>), bare runtime ID (<id>), path to a JSON file "
-            "saved by vision_training/colab_runtime_manager.py (acquire/list --out-file), or 'auto' "
+            "saved by vision_training/colab_runtime_manager.py (acquire/list --out), or 'auto' "
             "to select the unique active runtime (filtered by --accelerator only when explicitly passed)."
         ),
     )

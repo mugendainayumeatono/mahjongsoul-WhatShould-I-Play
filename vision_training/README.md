@@ -301,35 +301,35 @@ python vision_training/start_training.py --target local --config vision_training
 
 #### 单例持久化守护进程与双模式保活机制
 
-- **持久化单例守护进程（每个 `--state-dir` 仅 1 个，默认 `vision_training/outputs/runtime_manager/`）**：
+- **持久化单例守护进程（每个 `--state` 仅 1 个，默认 `vision_training/outputs/runtime_manager/`）**：
   - `acquire`（默认后台模式）自动启动或复用同一个单例守护进程，通过本机回环 HTTP IPC 通信；连续或并发申请多台实例共享同一守护进程。
   - 无论申请成功、失败还是被 `stop` 中止，**守护进程均持续保持存活**，并自动将申请成功的实例纳入托管列表。
-  - 凭据安全：Google OAuth `access_token` 与 Colab 代理 Token 仅保存在守护进程内存中，绝不写入 `daemon.json`（POSIX `0600`）、任务 JSON、`--out-file` 或任何日志。
+  - 凭据安全：Google OAuth `access_token` 与 Colab 代理 Token 仅保存在守护进程内存中，绝不写入 `daemon.json`（POSIX `0600`）、任务 JSON、`--out` 或任何日志。
 - **机制一：官方机制普通保活（自动对全部托管实例生效）**：
   - 在 `expireTime` 到期前主动调用 `GET /v1beta/runtimes/{id}` 刷新 Colab 代理 Token（5 分钟提前量），并周期性在专用会话 `_colab_rm_keepalive.ipynb` 上执行纯 Python 轻量心跳维持活跃状态。
   - **纯 Python 心跳绝不导入 `torch` / `torch_xla` / `torch_tpu`**，不会占用 GPU 显存，也不会锁定独占的 TPU `/dev/accel0` 设备。
 - **机制二：长效周期性训练保活（`long-keepalive` / `cancel-long-keepalive`，支持预位）**：
   - **当前仅支持单个实例**（多实例支持为后续 TODO；若已有实例启用或已预位长效保活，重复启用会明确报错）。
-  - **支持在申请到加速卡实例前预位**：当当前无活跃实例时直接运行 `long-keepalive`（不传 `<runtime>`），或显式传入 `--arm`，守护进程会进入预位（`armed`）状态等待；一旦后续 `acquire` 成功申请到加速卡实例，立即自动绑定该实例并按 `--interval` / `--immediate` 开始保活（倒计时从申请成功时刻起算）。单次 `acquire` 失败或被 `stop` 取消均不会解除预位；可随时通过 `cancel-long-keepalive` 解除预位。
-  - 默认先等待 **30 分钟（`--interval 1800`）** 再执行第 1 轮（传 `--immediate` 可立即开始），之后每隔 30 分钟将训练代码 + 与 `data_set/` 结构一致的 Git 跟踪独立轻量数据集 `vision_training/keepalive_data_set/`（含 `tile/` 38 类共 76 张 PNG 与 `table/` 6 帧 `796×597` 真实整桌截图及 `*_boxes.txt` 标注，含 5 帧非空 + 1 帧空桌 0-box 负样本，**不依赖 Google Drive 或 `rclone`**）+ 补丁后的 `colab_train_cnn.ipynb` 一并打包为 `keepalive_training_package.zip`，上传至隔离目录 `/content/keepalive_work/`，在 `_colab_rm_keepalive_train.ipynb` 上以 `--stage detector --data-dir vision_training/keepalive_data_set` 训练 5 轮全盘牌面位置+类别检测器 `MahjongDetectorCNN`（默认配置 `vision_training/configs/keepalive_detector_5epochs.json`：`epochs_detector=5`、`detector_batch_size=4`、`export_onnx=false`），**不回收任何训练输出**并在结束后清理远端工作目录，循环运行直至手动取消。
+  - **支持在申请到加速卡实例前预位**：当当前无活跃实例时直接运行 `long-keepalive`（不传 `<runtime>`），或显式传入 `--ar`，守护进程会进入预位（`armed`）状态等待；一旦后续 `acquire` 成功申请到加速卡实例，立即自动绑定该实例并按 `--int` / `--imm` 开始保活（倒计时从申请成功时刻起算）。单次 `acquire` 失败或被 `stop` 取消均不会解除预位；可随时通过 `cancel-long-keepalive` 解除预位。
+  - 默认先等待 **30 分钟（`--int 1800`）** 再执行第 1 轮（传 `--imm` 可立即开始），之后每隔 30 分钟将训练代码 + 与 `data_set/` 结构一致的 Git 跟踪独立轻量数据集 `vision_training/keepalive_data_set/`（含 `tile/` 38 类共 76 张 PNG 与 `table/` 6 帧 `796×597` 真实整桌截图及 `*_boxes.txt` 标注，含 5 帧非空 + 1 帧空桌 0-box 负样本，**不依赖 Google Drive 或 `rclone`**）+ 补丁后的 `colab_train_cnn.ipynb` 一并打包为 `keepalive_training_package.zip`，上传至隔离目录 `/content/keepalive_work/`，在 `_colab_rm_keepalive_train.ipynb` 上以 `--stage detector --data-dir vision_training/keepalive_data_set` 训练 5 轮全盘牌面位置+类别检测器 `MahjongDetectorCNN`（默认配置 `vision_training/configs/keepalive_detector_5epochs.json`：`epochs_detector=5`、`detector_batch_size=4`、`export_onnx=false`），**不回收任何训练输出**并在结束后清理远端工作目录，循环运行直至手动取消。
   - 调用 `cancel-long-keepalive` 可立即取消长效保活（含解除预位）并中断当前正在运行的保活训练（中断远端 kernel + 删除 `_colab_rm_keepalive_train.ipynb` 会话以立刻释放 GPU/TPU），单例守护进程继续维持普通保活。
 
-#### 全部 10 个规范单名子命令一览（无别名）
+#### 全部 10 个规范单名子命令一览（无别名；全部采用前缀缩写参数，不支持完整长参数名）
 
-所有子命令均支持与 `start_training.py` 一致的认证与端点参数：`--access-token`、`--token-file`、`--quota-project`、`--api-base-url`。
+需要访问 Colab API 的子命令（`acquire` 非 `-s`、`list`、`get`、`release`、`specs`、`long-keepalive`、`exit`）均支持与 `start_training.py` 同源的认证与端点参数：`--acc-tok`、`--tok`、`--quota`、`--api`；纯本地子命令（`stop`、`status`、`cancel-long-keepalive` 及 `acquire -s`）禁止传入认证/端点参数。
 
 | 子命令 | 核心参数与用途 |
 | :--- | :--- |
-| `specs` | `[--json]` — 查询当前账号可用的 Colab 运行时规格 |
-| `acquire` | `--accelerator <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`）、`[--high-mem]`、`[--runtime-id <id>]`、`[--wait-interval 3]`、`[--wait-retries 99]`、`[--wait-timeout 300]`、`[--out-file <path>]`、`[--log-file <path>]`、`[--state-dir <dir>]`、`[--foreground]`、`[--json]` — 默认向单例守护进程提交后台抢卡任务并写日志到 `<state-dir>/logs/<job_id>.log`；成功后自动纳入守护进程执行官方机制普通保活（守护进程不退出）；支持 `--foreground` 前台同步阻塞模式，以及 `--stop [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5]` 取消排队中的抢卡任务 |
-| `stop` | `[<job_id>...] [--job-id <id>] [--accelerator <TYPE>] [--all] [--stop-timeout 5] [--state-dir <dir>] [--json]` — **仅**取消仍在等待/重试中的后台抢卡任务；**不关闭单例守护进程，也不释放已申请实例** |
-| `status` | `[<job_id>] [--accelerator <TYPE>] [--running-only] [--state-dir <dir>] [--json]` — 查看抢卡任务进度（`STATUS` 列含尝试计数如 `running (2/100)`）、日志路径，以及单例守护进程存活、托管实例数与长效保活摘要 |
-| `list` | `[--accelerator <TYPE>]`、`[--variant <GPU/TPU/CPU>]`、`[--state-dir <dir>]`、`[--json]` / `[--names-only]`、`[--out-file <path>]` — 列出当前活跃的 Colab 实例；表格包含 `TRAINING`（`yes (keepalive)` / `yes (external)` / `no`）与 `KEEPALIVE`（`long` / `basic` / `-`）列；`--json` 包含 `is_training`、`training_source`、`training_display`、`keepalive_managed`、`long_keepalive_enabled` 字段 |
-| `get` | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--state-dir <dir>]`、`[--json]` — 查询单个实例的状态、连接信息以及训练/保活状态字段 |
-| `release` | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `--all [--accelerator <TYPE>] [--variant <GPU/TPU/CPU>]`，可选 `[--wait-timeout 120]`、`[--state-dir <dir>]`、`[--json]` — 释放指定实例或全部匹配实例并从守护进程取消托管（目标参数与 `--all` 互斥；守护进程本身保持运行） |
-| `long-keepalive` | `[<runtime>] [--arm] [--interval 1800] [--data-dir <path>] [--config <path>] [--immediate] [--state-dir <dir>] [--json]` — 在单个实例上启用或预位长效周期性 `detector` 5 轮训练保活（省略 `<runtime>` 时：1 台活跃实例自动选中，0 台活跃实例自动预位并在后续 `acquire` 成功后自动开始保活；也可显式传 `--arm` 为下一次新申请实例预位；若守护进程未运行会自动启动） |
-| `cancel-long-keepalive` | `[--wait-timeout 15] [--state-dir <dir>] [--json]` — 取消长效保活（含解除预位）并**立即中止**当前运行中的保活训练（中断远端 kernel + 删除 `_colab_rm_keepalive_train.ipynb` 会话释放 GPU/TPU）；单例守护进程继续运行维持普通保活 |
-| `exit` | `[--keep-runtimes] [--wait-timeout 120] [--stop-timeout 5] [--state-dir <dir>] [--json]` — 关闭单例守护进程并全量清理：中止活跃抢卡任务与长效保活训练、关闭守护进程 Jupyter 会话、**默认释放全部由守护进程托管的远端 Colab 实例**（传入 `--keep-runtimes` 时保留远端实例），并清理 `<state_dir>/tmp/`、`daemon.json`、`daemon.lock` |
+| `specs` | `[-j]` — 查询当前账号可用的 Colab 运行时规格 |
+| `acquire` | `--accel <TYPE>`（`T4` / `L4` / `G4` / `A100` / `H100` / `V5E1` / `V6E1` / `NONE` / `AUTO`，不支持 `ANY`）、`[--high]`、`[--rt <id>]`、`[--wait-i 3]`、`[--wait-r 99]`、`[--wait-t 300]`、`[--out <path>]`、`[--log <path>]`、`[--state <dir>]`、`[--fore]`、`[-j]` — 默认向单例守护进程提交后台抢卡任务并写日志到 `<state-dir>/logs/<job_id>.log`；成功后自动纳入守护进程执行官方机制普通保活（守护进程不退出）；支持 `--fore` 前台同步阻塞模式，以及 `-s [--job <id>] [--accel <TYPE>] [-a] [--stop-t 5]` 取消排队中的抢卡任务（两模式互斥参数严格校验） |
+| `stop` | `[<job_id>...] [--job <job_id>] [--accel <TYPE>] [-a] [--stop-t 5] [--state <dir>] [-j]` — **仅**取消仍在等待/重试中的后台抢卡任务；**不关闭单例守护进程，也不释放已申请实例** |
+| `status` | `[<job_id>] [--accel <TYPE>] [--run] [--state <dir>] [-j]` — 查看抢卡任务进度（`STATUS` 列含尝试计数如 `running (2/100)`）、日志路径，以及单例守护进程存活、托管实例数与长效保活摘要（传入 `job_id` 时不可组合 `--accel` 或 `--run`） |
+| `list` | `[--accel <TYPE>]`、`[--var <GPU/TPU/CPU>]`、`[--state <dir>]`、`[-j]` / `[--names]`、`[--out <path>]` — 列出当前活跃的 Colab 实例；表格包含 `TRAINING`（`yes (keepalive)` / `yes (external)` / `no`）与 `KEEPALIVE`（`long` / `basic` / `-`）列；`-j` 包含 `is_training`、`training_source`、`training_display`、`keepalive_managed`、`long_keepalive_enabled` 字段（`--names` 不可与 `-j` 或 `--out` 同用） |
+| `get` | `<target>`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）、`[--state <dir>]`、`[-j]` — 查询单个实例的状态、连接信息以及训练/保活状态字段 |
+| `release` | `<target>...`（`runtimes/<id>`、裸 `<id>` 或 `<file.json>`）或 `-a [--accel <TYPE>] [--var <GPU/TPU/CPU>]`，可选 `[--wait-t 120]`、`[--state <dir>]`、`[-j]` — 释放指定实例或全部匹配实例并从守护进程取消托管（目标参数与 `-a` 互斥且至少需指定其一；守护进程本身保持运行） |
+| `long-keepalive` | `[<runtime>] [--ar] [--int 1800] [--data <path>] [--conf <path>] [--imm] [--state <dir>] [-j]` — 在单个实例上启用或预位长效周期性 `detector` 5 轮训练保活（省略 `<runtime>` 时：1 台活跃实例自动选中，0 台活跃实例自动预位并在后续 `acquire` 成功后自动开始保活；也可显式传 `--ar` 为下一次新申请实例预位；若守护进程未运行会自动启动） |
+| `cancel-long-keepalive` | `[--wait-t 15] [--state <dir>] [-j]` — 取消长效保活（含解除预位）并**立即中止**当前运行中的保活训练（中断远端 kernel + 删除 `_colab_rm_keepalive_train.ipynb` 会话释放 GPU/TPU）；单例守护进程继续运行维持普通保活 |
+| `exit` | `[--keep] [--wait-t 120] [--stop-t 5] [--state <dir>] [-j]` — 关闭单例守护进程并全量清理：中止活跃抢卡任务与长效保活训练、关闭守护进程 Jupyter 会话、**默认释放全部由守护进程托管的远端 Colab 实例**（传入 `--keep` 时保留远端实例且不可与 `--wait-t` 同用），并清理 `<state_dir>/tmp/`、`daemon.json`、`daemon.lock` |
 
 #### 典型预分配、保活与复用训练端到端示例
 
@@ -340,23 +340,23 @@ python vision_training/start_training.py --target local --config vision_training
 
 # 2. 申请并托管一台 V5E1 实例（自动启动或复用单例守护进程，分配后自动进入官方机制普通保活）
 .venv/bin/python vision_training/colab_runtime_manager.py acquire \
-  --accelerator V5E1 \
-  --wait-interval 3 --wait-retries 99 \
-  --log-file /tmp/colab_acquire_v5e1.log \
-  --out-file /tmp/colab_runtime.json
+  --accel V5E1 \
+  --wait-i 3 --wait-r 99 \
+  --log /tmp/colab_acquire_v5e1.log \
+  --out /tmp/colab_runtime.json
 
 # 2b. 查看抢卡进度与守护进程摘要，或仅取消排队中的抢卡任务（守护进程保持运行）
 .venv/bin/python vision_training/colab_runtime_manager.py status
 .venv/bin/python vision_training/colab_runtime_manager.py stop <job_id>
-# 或: .venv/bin/python vision_training/colab_runtime_manager.py acquire --stop --all
-# （若需前台同步阻塞执行，可追加 --foreground）
+# 或: .venv/bin/python vision_training/colab_runtime_manager.py acquire -s -a
+# （若需前台同步阻塞执行，可追加 --fore）
 
 # 3. （可选）对单台实例开启长效周期性训练保活（默认 30 分钟后启动第 1 轮，每 30 分钟训练 5 轮 detector）
-#    也可在申请到加速卡实例前直接运行 long-keepalive（无活跃实例时自动预位，或传 --arm 显式预位），申请成功后自动开始保活
+#    也可在申请到加速卡实例前直接运行 long-keepalive（无活跃实例时自动预位，或传 --ar 显式预位），申请成功后自动开始保活
 .venv/bin/python vision_training/colab_runtime_manager.py long-keepalive /tmp/colab_runtime.json
 # 预位示例（申请前或抢卡重试期间运行）：
-# .venv/bin/python vision_training/colab_runtime_manager.py long-keepalive [--arm] [--interval 1800] [--immediate]
-# 若需立即启动第 1 轮保活训练，可追加 --immediate
+# .venv/bin/python vision_training/colab_runtime_manager.py long-keepalive [--ar] [--int 1800] [--imm]
+# 若需立即启动第 1 轮保活训练，可追加 --imm
 
 # 4. 复用前务必检查 list 的 TRAINING / KEEPALIVE 状态；若正在运行保活训练或启用了 long-keepalive，先取消保活训练释放 GPU/TPU
 .venv/bin/python vision_training/colab_runtime_manager.py list
@@ -387,10 +387,10 @@ python vision_training/start_training.py --target local --config vision_training
 # 或关闭守护进程并默认释放全部托管的远端实例与本地临时文件：
 .venv/bin/python vision_training/colab_runtime_manager.py exit
 # 若仅需关闭本地守护进程而保留远端实例：
-.venv/bin/python vision_training/colab_runtime_manager.py exit --keep-runtimes
+.venv/bin/python vision_training/colab_runtime_manager.py exit --keep
 ```
 
-> **生命周期契约**：使用 `--existing-runtime`（或向后兼容的 `--runtime-name`）时，`start_training.py` **绝不会新申请实例**，且无论训练成功或失败都**绝不会删除/释放该实例**——仅关闭本次临时 Jupyter session，并打印 `Keeping externally managed Colab runtime alive: <name> (release via vision_training/colab_runtime_manager.py release <name>)`。复用前务必通过 `list` 确认 `TRAINING = no`（若存在保活训练先执行 `cancel-long-keepalive`）；不再需要算力时通过 `release` 或 `exit` 手动释放，并确保 `--out-file` 生成的 JSON 不落入 Git 仓库。
+> **生命周期契约**：使用 `--existing-runtime`（或向后兼容的 `--runtime-name`）时，`start_training.py` **绝不会新申请实例**，且无论训练成功或失败都**绝不会删除/释放该实例**——仅关闭本次临时 Jupyter session，并打印 `Keeping externally managed Colab runtime alive: <name> (release via vision_training/colab_runtime_manager.py release <name>)`。复用前务必通过 `list` 确认 `TRAINING = no`（若存在保活训练先执行 `cancel-long-keepalive`）；不再需要算力时通过 `release` 或 `exit` 手动释放，并确保 `--out` 生成的 JSON 不落入 Git 仓库。
 
 ---
 
