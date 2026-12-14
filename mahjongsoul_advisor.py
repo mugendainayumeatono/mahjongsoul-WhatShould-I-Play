@@ -5124,6 +5124,7 @@ class TileCnnBackend:
             from vision_training.cnn.models import create_tile_cnn
 
             width_mult = float(ckpt.get("width_mult", 1.0)) if isinstance(ckpt, dict) else 1.0
+            block_type = str(ckpt.get("block_type") or "standard") if isinstance(ckpt, dict) else "standard"
             dropout = float(ckpt.get("dropout", 0.3)) if isinstance(ckpt, dict) else 0.3
             self.input_size = int(ckpt.get("input_size", CNN_TILE_INPUT_SIZE)) if isinstance(ckpt, dict) else CNN_TILE_INPUT_SIZE
             state_dict = _extract_state_dict(ckpt)
@@ -5131,6 +5132,7 @@ class TileCnnBackend:
                 num_classes=len(self.labels),
                 width_mult=width_mult,
                 dropout=dropout,
+                block_type=block_type,
             )
             model.load_state_dict(state_dict)
             torch_dev = torch.device(self.device)

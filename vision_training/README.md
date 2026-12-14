@@ -17,10 +17,10 @@ vision_training/
 ├── colab_train_cnn.ipynb            # Colab 网页端手动挂载 Drive 训练 Notebook
 ├── cnn/                             # 模型、真实切片与整桌数据集核心包
 │   ├── __init__.py
-│   ├── constants.py                 # 类别映射（37+bad）、输入尺寸与合法配置项校验（12 项）
+│   ├── constants.py                 # 类别映射（37+bad）、输入尺寸与合法配置项校验（14 项）
 │   ├── dataset.py                   # 真实单牌切片与整桌标注扫描、15% 分层划分、增强与 CenterNet 目标编码
-│   └── models.py                    # MahjongTileCNN / MahjongDetectorCNN / MahjongLocatorCNN
-├── configs/                         # 显式训练超参配置（12 项必填键，无内置默认超参；仅保留 2 份 100 轮训练模板 + 1 份保活内部配置，其余临时 JSON 由 .gitignore 自动忽略）
+│   └── models.py                    # MahjongTileCNN / MahjongDetectorCNN / MahjongLocatorCNN 与结构统计 helper
+├── configs/                         # 显式训练超参配置（12 项必填键 + 2 项可选 TileCNN 结构键；仅保留 2 份 100 轮训练模板 + 1 份保活内部配置，其余临时 JSON 由 .gitignore 自动忽略）
 │   ├── gpu_100epochs.json           # GPU 正式 100 轮三阶段训练模板（device="cuda", precision="auto", bs=64, det/loc_bs=8, lr=0.001）
 │   ├── tpu_100epochs.json           # TPU 正式 100 轮三阶段高吞吐 BF16 训练模板（device="tpu", precision="bf16", bs=128, det/loc_bs=32, lr=0.0014, num_workers=8）
 │   └── keepalive_detector_5epochs.json # long-keepalive 专用的 5 轮 detector 保活内部配置（真实 table/ 样本，detector_batch_size=4，export_onnx=false）
@@ -47,7 +47,7 @@ vision_training/
 1. **`MahjongTileCNN`（`tile` 阶段）**
    - **数据源**：`<data_dir>/tile/<class>/`（38 类：37 类 MPSZ + `bad`，15% 按类分层验证集划分；不再对旋转文件名后缀做特殊剥离分组）。
    - **输入**：`1 × 3 × 64 × 64` 归一化 BGR/RGB 切片（`TILE_INPUT_SIZE=64`，自动兼容正方形手牌与旋转横牌）。
-   - **网络结构**：通道配置为 `3 → 32 → 48 → 64 → 128 → 256 → 384`，4 个 stage 各含 2 个标准 `3×3` 残差块（共 **18 层标准稠密 `3×3` 卷积** + 4 层 `1×1` shortcut），stem 在 `64×64` 与 `32×32` 保持高分辨率。
+   - **网络结构（P0 轻量化默认 `dwsep` v2 + `width_mult=0.375`）**：默认采用 MobileNetV2 风格线性瓶颈倒残差网络（Linear-Bottleneck InvertedResidual，`expand_ratio=2`，stage 深度 `(1, 1, 2, 2)`，`block_type="dwsep"`, `width_mult=0.375`）：stem 为 1 层标准 `3×3` stride-2 卷积（`3 → 16`，`64×64 → 32×32`），4 个 stage 通道 `16 → 24 → 48 → 96 → 144`（共 **23 层卷积**、**~223K 参数** / **~24.90 MFLOPs** / ONNX FP32 **~0.85 MB < 1 MB**），配合轻量化默认 `dropout=0.1` 与固定 `AvgPool2d(4)` 输出。同时保留 `block_type="standard"`（默认 `dropout=0.3`；`width_mult <= 0.5` 时为 `0.1`）向后兼容旧版全稠密 `3×3` 残差模型（如 legacy `width_mult=1.0` 的 7.76M 参数 / 1.02 GFLOPs，或 `width_mult=0.25` 的 0.49M 参数）。
    - **输出**：`38` 类 logits（37 类 MPSZ + 1 类 `bad` 背景/误切负样本）。
 2. **`MahjongDetectorCNN`（`detector` 阶段）**
    - **数据源**：`<data_dir>/table/` 真实整桌截图（`*_raw.<ext>`，亦兼容 `<stem>.<ext>`）与 `*_boxes.txt` 四角点标注（**同时使用边界框位置与 37 类牌面标签**，支持 0-box 空桌负样本帧，15% 分层验证集划分）。
@@ -151,7 +151,7 @@ vision_training/
 
 ### 4.1 JSON 训练配置（`vision_training/configs/`）
 
-`train_cnn.py` **没有内置默认超参数**，运行训练时必须通过 `--config` 指定 JSON 配置文件（可通过 CLI 参数单项覆盖）。配置文件允许且仅允许以下 **12 个键**（定义于 [cnn/constants.py](cnn/constants.py) `ALLOWED_CONFIG_KEYS`；其中 6 项公共参数所有阶段必填，`tile` 需 `epochs_tile` / `batch_size`，`detector` 需 `epochs_detector` / `detector_batch_size`，`locator` 需 `epochs_locator` / `locator_batch_size`）：
+`train_cnn.py` **没有内置默认训练超参数**，运行训练时必须通过 `--config` 指定 JSON 配置文件（可通过 CLI 参数单项覆盖）。配置文件允许且仅允许以下 **14 个键**（定义于 [cnn/constants.py](cnn/constants.py) `ALLOWED_CONFIG_KEYS`；其中 6 项公共参数所有阶段必填，`tile` 必填 `epochs_tile` / `batch_size`，`detector` 必填 `epochs_detector` / `detector_batch_size`，`locator` 必填 `epochs_locator` / `locator_batch_size`；`tile_width_mult` 与 `tile_block_type` 为可选 `TileCNN` 架构键，省略时回退默认 `0.375` / `"dwsep"`）：
 
 | 键名 | 类型/范围 | 说明 |
 | :--- | :--- | :--- |
@@ -167,14 +167,16 @@ vision_training/
 | `precision` | `"auto"` / `"bf16"` / `"fp16"` / `"fp32"` | 训练数值精度：`auto`（CUDA Ampere+ 选 `bf16` 且关闭 `GradScaler`，T4 等旧卡选 `fp16` + `GradScaler`，TPU 强制校验 `bf16`，CPU 选 `fp32`）；显式指定不支持的精度或 autocast 校验失败时**立即报错退出，绝不静默降级** |
 | `num_workers` | `int >= 0` | PyTorch `DataLoader` 工作进程数（Windows 本地调试建议设 `0`） |
 | `export_onnx` | `bool` | 训练结束后是否导出 `.onnx` 并做数值一致性校验 |
+| `tile_width_mult` | `float > 0`（可选，默认 `0.375`） | `MahjongTileCNN` 通道宽度倍率（基准通道按 8 对齐缩放：`dwsep` 为 `[32, 64, 128, 256, 384]`，`standard` 为 `[32, 48, 64, 128, 256, 384]`） |
+| `tile_block_type` | `"dwsep"` / `"standard"`（可选，默认 `"dwsep"`） | `MahjongTileCNN` 残差块类型（`"dwsep"` MobileNetV2 线性瓶颈倒残差结构，`"standard"` 标准稠密 `3×3` 残差结构） |
 
 仓库内仅跟踪 **2 份正式 100 轮训练预设模板**（GPU 与 TPU 各 1 份）以及 `colab_runtime_manager.py long-keepalive` 专用的内部保活配置；其他临时调整参数生成的训练 JSON 请存放于临时目录（如 `/tmp/` 或会话 `scratch/`，`start_training.py` 支持直接传入外部路径），即使临时置于 `vision_training/configs/` 也会被 `.gitignore` 自动忽略、不会提交到 Git：
 
-| 配置文件 | `epochs` (`tile/det/loc`) | `batch_size` | `det/loc_bs` | `lr` | `device` / `precision` | `num_workers` | `export_onnx` | 适用场景 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `configs/gpu_100epochs.json` | `100 / 100 / 100` | `64` | `8 / 8` | `0.001` | `cuda` / `auto` | `2` | `true` | **GPU 预设模板**（T4/L4/A100/H100 正式 100 轮训练） |
-| `configs/tpu_100epochs.json` | `100 / 100 / 100` | `128` | `32 / 32` | `0.0014` | `tpu` / `bf16` | `8` | `true` | **TPU 预设模板**（TPU v5e/v6e 高吞吐 100 轮 BF16 训练，对齐 128-lane MXU） |
-| `configs/keepalive_detector_5epochs.json` | `1 / 5 / 1` | `64` | `4 / 4` | `0.001` | `auto` / `auto` | `2` | `false` | `colab_runtime_manager.py long-keepalive` 内部周期性保活（基于 `keepalive_data_set/table/` 真实整桌样本，不用于正式训练） |
+| 配置文件 | `epochs` (`tile/det/loc`) | `batch_size` | `det/loc_bs` | `tile` 架构 (`block/wm`) | `lr` | `device` / `precision` | `num_workers` | `export_onnx` | 适用场景 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `configs/gpu_100epochs.json` | `100 / 100 / 100` | `64` | `8 / 8` | `dwsep / 0.375` | `0.001` | `cuda` / `auto` | `2` | `true` | **GPU 预设模板**（T4/L4/A100/H100 正式 100 轮训练） |
+| `configs/tpu_100epochs.json` | `100 / 100 / 100` | `128` | `32 / 32` | `dwsep / 0.375` | `0.0014` | `tpu` / `bf16` | `8` | `true` | **TPU 预设模板**（TPU v5e/v6e 高吞吐 100 轮 BF16 训练，对齐 128-lane MXU） |
+| `configs/keepalive_detector_5epochs.json` | `1 / 5 / 1` | `64` | `4 / 4` | `dwsep / 0.375` | `0.001` | `auto` / `auto` | `2` | `false` | `colab_runtime_manager.py long-keepalive` 内部周期性保活（基于 `keepalive_data_set/table/` 真实整桌样本，不用于正式训练） |
 
 ---
 
@@ -193,7 +195,7 @@ python vision_training/train_cnn.py --config vision_training/configs/gpu_100epoc
 python vision_training/train_cnn.py --config vision_training/configs/tpu_100epochs.json --stage locator --epochs-locator 60 --lr 0.0008
 ```
 
-完整 CLI 参数列表（共 19 个选项）：
+完整 CLI 参数列表（共 21 个选项）：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -208,6 +210,8 @@ python vision_training/train_cnn.py --config vision_training/configs/tpu_100epoc
 | `--batch-size <int>` | 取自 JSON | 覆盖 `batch_size` |
 | `--detector-batch-size <int>` | 取自 JSON | 覆盖 `detector_batch_size` |
 | `--locator-batch-size <int>` | 取自 JSON | 覆盖 `locator_batch_size` |
+| `--tile-width-mult <float>` / `--width-mult <float>` | 取自 JSON（缺省 `0.375`） | 覆盖 `tile_width_mult`（`MahjongTileCNN` 通道宽度倍率 `> 0`） |
+| `--tile-block-type <type>` | 取自 JSON（缺省 `"dwsep"`） | 覆盖 `tile_block_type`（`dwsep` 或 `standard`） |
 | `--lr <float>` | 取自 JSON | 覆盖 `lr` |
 | `--seed <int>` | 取自 JSON | 覆盖 `seed` |
 | `--device <dev>` | 取自 JSON | 覆盖 `device`（`auto` / `cuda` / `tpu` / `xla` / `cpu`） |

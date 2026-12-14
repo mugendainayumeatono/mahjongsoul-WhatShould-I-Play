@@ -38,9 +38,15 @@ from vision_training.cnn.constants import (
     BAD_CLASS,
     CLASSIFIER_CLASSES,
     COMMON_TRAINING_PARAMS,
+    DEFAULT_TILE_BLOCK_TYPE,
+    DEFAULT_TILE_DROPOUT_LIGHTWEIGHT,
+    DEFAULT_TILE_DROPOUT_STANDARD,
+    DEFAULT_TILE_WIDTH_MULT,
     DETECTOR_INPUT_SIZE,
     DETECTOR_STRIDE,
     DETECTOR_TRAINING_PARAMS,
+    LEGACY_TILE_BLOCK_TYPE,
+    LEGACY_TILE_WIDTH_MULT,
     LOCATOR_BASE_CHANNELS,
     LOCATOR_FPN_CHANNELS,
     LOCATOR_INPUT_SIZE,
@@ -52,6 +58,7 @@ from vision_training.cnn.constants import (
     TILE_DATASET_SUBDIR,
     TILE_INPUT_SIZE,
     TILE_TRAINING_PARAMS,
+    VALID_TILE_BLOCK_TYPES,
     VALID_TRAINING_PRECISIONS,
     VALID_TRAINING_STAGES,
     format_training_stages,
@@ -82,6 +89,7 @@ from vision_training.cnn.models import (
     create_locator_cnn,
     create_locator_loss,
     create_tile_cnn,
+    describe_tile_cnn_architecture,
 )
 
 
@@ -1303,6 +1311,8 @@ def _train_tile_stage(
     device,
     num_workers: int,
     export_onnx: bool,
+    width_mult: float = DEFAULT_TILE_WIDTH_MULT,
+    block_type: str = DEFAULT_TILE_BLOCK_TYPE,
     precision_info: Optional[Dict[str, Any]] = None,
     tpu_compile: str = "auto",
     device_backend: str = "",
@@ -1310,6 +1320,20 @@ def _train_tile_stage(
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader
+
+    arch_info = describe_tile_cnn_architecture(
+        num_classes=len(CLASSIFIER_CLASSES),
+        width_mult=width_mult,
+        block_type=block_type,
+        input_size=TILE_INPUT_SIZE,
+    )
+    resolved_width_mult = float(arch_info["width_mult"])
+    resolved_block_type = str(arch_info["block_type"])
+    dropout = (
+        DEFAULT_TILE_DROPOUT_LIGHTWEIGHT
+        if (resolved_block_type == "dwsep" or resolved_width_mult <= 0.5)
+        else DEFAULT_TILE_DROPOUT_STANDARD
+    )
 
     resolved_prec = (
         precision_info
@@ -1319,7 +1343,10 @@ def _train_tile_stage(
     is_tpu = _is_tpu_device(device)
     print(
         f"\n=== Stage 1: Tile Classifier ({len(train_samples)} train, {len(val_samples)} val, "
-        f"epochs={epochs}, batch_size={batch_size}, device={device}, precision={resolved_prec['effective']}) ==="
+        f"epochs={epochs}, batch_size={batch_size}, block_type={resolved_block_type}, "
+        f"width_mult={resolved_width_mult}, dropout={dropout}, channels={list(arch_info['channels'])}, "
+        f"params={arch_info['params']:,}, flops={arch_info['total_flops'] / 1e6:.2f}M, "
+        f"device={device}, precision={resolved_prec['effective']}) ==="
     )
 
     train_ds = build_tile_torch_dataset(
@@ -1373,7 +1400,10 @@ def _train_tile_stage(
     scaler = _make_grad_scaler(use_scaler)
 
     raw_model = create_tile_cnn(
-        num_classes=len(CLASSIFIER_CLASSES), width_mult=1.0, dropout=0.3
+        num_classes=len(CLASSIFIER_CLASSES),
+        width_mult=resolved_width_mult,
+        dropout=dropout,
+        block_type=resolved_block_type,
     ).to(device)
     model, compile_info = _maybe_compile_model_for_tpu(
         raw_model,
@@ -1531,8 +1561,9 @@ def _train_tile_stage(
                         "classes": list(CLASSIFIER_CLASSES),
                         "num_classes": len(CLASSIFIER_CLASSES),
                         "input_size": TILE_INPUT_SIZE,
-                        "width_mult": 1.0,
-                        "dropout": 0.3,
+                        "width_mult": resolved_width_mult,
+                        "block_type": resolved_block_type,
+                        "dropout": float(dropout),
                         "epoch": epoch,
                         "val_acc": val_acc,
                         "val_loss": val_loss,
@@ -1550,25 +1581,51 @@ def _train_tile_stage(
 
     onnx_max_diff: Optional[float] = None
     onnx_path: Optional[Path] = None
+    onnx_size_bytes: Optional[int] = None
     if export_onnx:
         best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        ckpt_width_mult = (
+            float(best_ckpt.get("width_mult", LEGACY_TILE_WIDTH_MULT))
+            if isinstance(best_ckpt, dict)
+            else LEGACY_TILE_WIDTH_MULT
+        )
+        ckpt_block_type = (
+            str(best_ckpt.get("block_type", LEGACY_TILE_BLOCK_TYPE))
+            if isinstance(best_ckpt, dict)
+            else LEGACY_TILE_BLOCK_TYPE
+        )
+        ckpt_dropout = (
+            float(best_ckpt.get("dropout", dropout))
+            if isinstance(best_ckpt, dict) and best_ckpt.get("dropout") is not None
+            else float(dropout)
+        )
         export_model = create_tile_cnn(
-            num_classes=len(CLASSIFIER_CLASSES), width_mult=1.0, dropout=0.3
+            num_classes=len(CLASSIFIER_CLASSES),
+            width_mult=ckpt_width_mult,
+            dropout=ckpt_dropout,
+            block_type=ckpt_block_type,
         )
         export_model.load_state_dict(best_ckpt["model_state_dict"])
         onnx_path = output_dir / "tile_cnn.onnx"
         onnx_max_diff = _export_and_verify_tile_onnx(export_model, onnx_path)
+        onnx_size_bytes = onnx_path.stat().st_size if onnx_path.is_file() else None
+        size_mb = (onnx_size_bytes / (1024 * 1024)) if onnx_size_bytes is not None else 0.0
         print(
             f"Exported & verified tile ONNX: {onnx_path} "
-            f"(OpenCV DNN max_abs_diff={onnx_max_diff:.6e} < 1e-3)"
+            f"({size_mb:.2f} MB, OpenCV DNN max_abs_diff={onnx_max_diff:.6e} < 1e-3)"
         )
 
     return {
         "best_epoch": best_epoch,
         "best_val_acc": best_val_acc,
         "best_val_loss": best_val_loss,
+        "width_mult": resolved_width_mult,
+        "block_type": resolved_block_type,
+        "dropout": float(dropout),
+        "architecture": arch_info,
         "checkpoint": str(ckpt_path),
         "onnx": str(onnx_path) if onnx_path else None,
+        "onnx_size_bytes": onnx_size_bytes,
         "onnx_max_abs_diff": onnx_max_diff,
         "tpu_optimization": tpu_opt_meta,
         "history": history,
@@ -2525,6 +2582,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Locator batch size (overrides config).",
     )
+    parser.add_argument(
+        "--tile-width-mult",
+        "--width-mult",
+        dest="tile_width_mult",
+        type=float,
+        default=None,
+        help=(
+            "Tile CNN channel width multiplier (> 0, overrides config; "
+            f"default when omitted: {DEFAULT_TILE_WIDTH_MULT})."
+        ),
+    )
+    parser.add_argument(
+        "--tile-block-type",
+        dest="tile_block_type",
+        choices=VALID_TILE_BLOCK_TYPES,
+        default=None,
+        help=(
+            "Tile CNN residual block type ('dwsep' or 'standard', overrides config; "
+            f"default when omitted: {DEFAULT_TILE_BLOCK_TYPE})."
+        ),
+    )
     parser.add_argument("--lr", type=float, default=None, help="Initial AdamW learning rate (overrides config).")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config).")
     parser.add_argument("--device", default=None, help="Compute device ('auto', 'cuda', 'tpu', 'xla', 'cpu'; overrides config).")
@@ -2688,6 +2766,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if "tile" in selected_stages:
+            tile_width_mult = float(
+                training_params.get("tile_width_mult", DEFAULT_TILE_WIDTH_MULT)
+            )
+            tile_block_type = str(
+                training_params.get("tile_block_type", DEFAULT_TILE_BLOCK_TYPE)
+            )
             tile_res = _train_tile_stage(
                 tile_train_samples,
                 tile_val_samples,
@@ -2699,6 +2783,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 device=device,
                 num_workers=num_workers,
                 export_onnx=export_onnx,
+                width_mult=tile_width_mult,
+                block_type=tile_block_type,
                 precision_info=precision_info,
                 tpu_compile=tpu_compile_mode,
                 device_backend=device_backend,

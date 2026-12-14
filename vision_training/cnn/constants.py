@@ -51,6 +51,13 @@ DEFAULT_PAD_COLOR: Tuple[int, int, int] = (28, 38, 48)
 # Shared pure-Python training stage & config schema (zero torch/cv2/numpy deps)
 VALID_TRAINING_STAGES: Tuple[str, ...] = ("tile", "detector", "locator")
 VALID_TRAINING_PRECISIONS: Tuple[str, ...] = ("auto", "bf16", "fp16", "fp32")
+VALID_TILE_BLOCK_TYPES: Tuple[str, ...] = ("dwsep", "standard")
+DEFAULT_TILE_BLOCK_TYPE: str = "dwsep"
+DEFAULT_TILE_WIDTH_MULT: float = 0.375
+DEFAULT_TILE_DROPOUT_STANDARD: float = 0.3
+DEFAULT_TILE_DROPOUT_LIGHTWEIGHT: float = 0.1
+LEGACY_TILE_BLOCK_TYPE: str = "standard"
+LEGACY_TILE_WIDTH_MULT: float = 1.0
 
 COMMON_TRAINING_PARAMS: Tuple[str, ...] = (
     "lr",
@@ -85,6 +92,8 @@ ALLOWED_CONFIG_KEYS: Tuple[str, ...] = (
     "precision",
     "num_workers",
     "export_onnx",
+    "tile_width_mult",
+    "tile_block_type",
 )
 POSITIVE_INT_CONFIG_KEYS = frozenset(
     {
@@ -266,5 +275,29 @@ def validate_training_config(
                     f"Training parameter 'export_onnx' must be a boolean (got {val!r})."
                 )
             normalized[key] = bool(val)
+        elif key == "tile_width_mult":
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValueError(
+                    f"Training parameter 'tile_width_mult' must be a finite number > 0 (got {val!r})."
+                )
+            normalized[key] = float(val)
+        elif key == "tile_block_type":
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    "Training parameter 'tile_block_type' must be one of "
+                    f"{', '.join(VALID_TILE_BLOCK_TYPES)} (got {val!r})."
+                )
+            norm_block = val.strip().lower()
+            if norm_block not in VALID_TILE_BLOCK_TYPES:
+                raise ValueError(
+                    "Training parameter 'tile_block_type' must be one of "
+                    f"{', '.join(VALID_TILE_BLOCK_TYPES)} (got {val!r})."
+                )
+            normalized[key] = norm_block
 
     return normalized

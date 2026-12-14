@@ -10,5 +10,7 @@
   "device": "tpu",
   "precision": "bf16",
   "num_workers": 8,
-  "export_onnx": true
+  "export_onnx": true,
+  "tile_width_mult": 0.375,
+  "tile_block_type": "dwsep"
 }

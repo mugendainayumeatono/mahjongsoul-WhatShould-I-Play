@@ -41,9 +41,15 @@ from vision_training.cnn.constants import (  # noqa: E402
     BAD_CLASS,
     CLASSIFIER_CLASSES,
     DEFAULT_PAD_COLOR,
+    DEFAULT_TILE_BLOCK_TYPE,
+    DEFAULT_TILE_DROPOUT_LIGHTWEIGHT,
+    DEFAULT_TILE_DROPOUT_STANDARD,
+    DEFAULT_TILE_WIDTH_MULT,
     DETECTOR_INPUT_SIZE,
     DETECTOR_STRIDE,
     DETECTOR_TRAINING_PARAMS,
+    LEGACY_TILE_BLOCK_TYPE,
+    LEGACY_TILE_WIDTH_MULT,
     LOCATOR_BASE_CHANNELS,
     LOCATOR_FPN_CHANNELS,
     LOCATOR_INPUT_SIZE,
@@ -55,12 +61,18 @@ from vision_training.cnn.constants import (  # noqa: E402
     TILE_CLASSES,
     TILE_DATASET_SUBDIR,
     TILE_INPUT_SIZE,
+    TILE_TRAINING_PARAMS,
+    VALID_TILE_BLOCK_TYPES,
     VALID_TRAINING_PRECISIONS,
     VALID_TRAINING_STAGES,
     format_training_stages,
     parse_training_stages,
     required_training_params_for_stage,
     validate_training_config,
+)
+from vision_training.cnn.models import (  # noqa: E402
+    describe_tile_cnn_architecture,
+    resolve_tile_dropout,
 )
 from vision_training.cnn.dataset import (  # noqa: E402
     TableBoardDataset,
@@ -990,6 +1002,112 @@ class TestPackagingAndNotebook(unittest.TestCase):
             validate_training_config(no_prec_cfg, stage="locator")
         self.assertIn("precision", str(no_prec_ctx.exception))
 
+        # P0 TileCNN schema: 14 allowed keys, defaults preserved when omitted, strict validation when present
+        self.assertEqual(len(ALLOWED_CONFIG_KEYS), 14)
+        self.assertIn("tile_width_mult", ALLOWED_CONFIG_KEYS)
+        self.assertIn("tile_block_type", ALLOWED_CONFIG_KEYS)
+        self.assertEqual(TILE_TRAINING_PARAMS, ("epochs_tile", "batch_size"))
+        self.assertEqual(VALID_TILE_BLOCK_TYPES, ("dwsep", "standard"))
+        self.assertEqual(DEFAULT_TILE_BLOCK_TYPE, "dwsep")
+        self.assertEqual(DEFAULT_TILE_WIDTH_MULT, 0.375)
+        self.assertEqual(DEFAULT_TILE_DROPOUT_STANDARD, 0.3)
+        self.assertEqual(DEFAULT_TILE_DROPOUT_LIGHTWEIGHT, 0.1)
+        self.assertEqual(LEGACY_TILE_BLOCK_TYPE, "standard")
+        self.assertEqual(LEGACY_TILE_WIDTH_MULT, 1.0)
+        self.assertAlmostEqual(resolve_tile_dropout(0.375, "dwsep"), 0.1)
+        self.assertAlmostEqual(resolve_tile_dropout(1.0, "dwsep"), 0.1)
+        self.assertAlmostEqual(resolve_tile_dropout(0.5, "standard"), 0.1)
+        self.assertAlmostEqual(resolve_tile_dropout(1.0, "standard"), 0.3)
+        self.assertAlmostEqual(resolve_tile_dropout(0.375, "dwsep", dropout=0.25), 0.25)
+        self.assertAlmostEqual(resolve_tile_dropout(0.375, "dwsep", dropout=0.0), 0.0)
+        self.assertNotIn("tile_width_mult", validated)
+        self.assertNotIn("tile_block_type", validated)
+
+        v_tile_arch = validate_training_config(
+            {
+                **locator_only_cfg,
+                "epochs_tile": 10,
+                "batch_size": 32,
+                "tile_width_mult": 1,
+                "tile_block_type": "  DwSep  ",
+            },
+            stage="tile",
+        )
+        self.assertIs(type(v_tile_arch["tile_width_mult"]), float)
+        self.assertEqual(v_tile_arch["tile_width_mult"], 1.0)
+        self.assertEqual(v_tile_arch["tile_block_type"], "dwsep")
+
+        v_tile_std = validate_training_config(
+            {
+                **locator_only_cfg,
+                "epochs_tile": 10,
+                "batch_size": 32,
+                "tile_width_mult": 0.25,
+                "tile_block_type": "STANDARD",
+            },
+            stage="tile",
+        )
+        self.assertEqual(v_tile_std["tile_width_mult"], 0.25)
+        self.assertEqual(v_tile_std["tile_block_type"], "standard")
+
+        for bad_wm in (True, False, "0.5", 0, 0.0, -0.5, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for tile_width_mult={bad_wm!r}"):
+                validate_training_config(
+                    {**locator_only_cfg, "tile_width_mult": bad_wm},
+                    stage="locator",
+                )
+        for bad_bt in (123, True, "", "   ", "resnet", "mobilenet"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for tile_block_type={bad_bt!r}"):
+                validate_training_config(
+                    {**locator_only_cfg, "tile_block_type": bad_bt},
+                    stage="locator",
+                )
+
+    def test_describe_tile_cnn_architecture_metrics(self) -> None:
+        arch_std_1 = describe_tile_cnn_architecture(
+            num_classes=len(CLASSIFIER_CLASSES),
+            width_mult=1.0,
+            block_type="standard",
+            input_size=TILE_INPUT_SIZE,
+        )
+        self.assertEqual(arch_std_1["channels"], (32, 48, 64, 128, 256, 384))
+        self.assertEqual(arch_std_1["params"], 7764902)
+        self.assertEqual(arch_std_1["conv_layers"], 22)
+        self.assertEqual(arch_std_1["total_macs"], 510277888)
+        self.assertEqual(arch_std_1["total_flops"], 2 * arch_std_1["total_macs"])
+        self.assertGreater(arch_std_1["approx_onnx_fp32_mb"], 29.0)
+
+        arch_std_025 = describe_tile_cnn_architecture(
+            num_classes=len(CLASSIFIER_CLASSES),
+            width_mult=0.25,
+            block_type="standard",
+            input_size=TILE_INPUT_SIZE,
+        )
+        self.assertEqual(arch_std_025["channels"], (8, 16, 16, 32, 64, 96))
+        self.assertEqual(arch_std_025["params"], 490478)
+        self.assertEqual(arch_std_025["conv_layers"], 21)
+        self.assertEqual(arch_std_025["total_flops"], 2 * arch_std_025["total_macs"])
+
+        arch_dw = describe_tile_cnn_architecture()
+        self.assertEqual(arch_dw["width_mult"], 0.375)
+        self.assertEqual(arch_dw["block_type"], "dwsep")
+        self.assertEqual(arch_dw["channels"], (16, 24, 48, 96, 144))
+        self.assertEqual(arch_dw["params"], 223142)
+        self.assertLess(arch_dw["params"], 300_000)
+        self.assertEqual(arch_dw["conv_layers"], 23)
+        self.assertEqual(arch_dw["total_macs"], 12450656)
+        self.assertEqual(arch_dw["total_flops"], 2 * arch_dw["total_macs"])
+        self.assertGreaterEqual(arch_dw["total_flops"], 15_000_000)
+        self.assertLessEqual(arch_dw["total_flops"], 25_000_000)
+        self.assertLess(arch_dw["approx_onnx_fp32_mb"], 1.0)
+
+        for bad_wm in (True, "0.5", 0.0, -1.0, float("nan")):
+            with self.assertRaises(ValueError):
+                describe_tile_cnn_architecture(width_mult=bad_wm)  # type: ignore[arg-type]
+        for bad_bt in ("", "unknown", 123):
+            with self.assertRaises(ValueError):
+                describe_tile_cnn_architecture(block_type=bad_bt)  # type: ignore[arg-type]
+
     def test_train_cnn_config_loading_cli_override_and_missing_param_errors(self) -> None:
         from vision_training import train_cnn
 
@@ -1055,6 +1173,37 @@ class TestPackagingAndNotebook(unittest.TestCase):
         self.assertEqual(overridden["num_workers"], 4)
         self.assertFalse(overridden["export_onnx"])
         self.assertEqual(overridden["epochs_detector"], 100)
+
+        # CLI overrides for --tile-width-mult / --width-mult and --tile-block-type
+        args_wm_alias = parser.parse_args(
+            [
+                "--config",
+                str(gpu_cfg),
+                "--stage",
+                "tile",
+                "--width-mult",
+                "0.25",
+                "--tile-block-type",
+                "standard",
+            ]
+        )
+        overridden_wm, _ = train_cnn.resolve_training_params(args_wm_alias)
+        self.assertEqual(overridden_wm["tile_width_mult"], 0.25)
+        self.assertEqual(overridden_wm["tile_block_type"], "standard")
+
+        args_wm_primary = parser.parse_args(
+            [
+                "--config",
+                str(gpu_cfg),
+                "--stage",
+                "tile",
+                "--tile-width-mult",
+                "1.0",
+            ]
+        )
+        overridden_wm2, _ = train_cnn.resolve_training_params(args_wm_primary)
+        self.assertEqual(overridden_wm2["tile_width_mult"], 1.0)
+        self.assertEqual(overridden_wm2["tile_block_type"], "dwsep")
 
         # Partial config missing a parameter fails unless supplied via CLI
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1223,14 +1372,20 @@ class TestPackagingAndNotebook(unittest.TestCase):
 
             call_order: List[str] = []
             received_types: Dict[str, type] = {}
+            received_tile_kwargs: Dict[str, object] = {}
 
-            def _fake_tile(tr, _va, *_args, **_kwargs):
+            def _fake_tile(tr, _va, *_args, **kwargs):
                 call_order.append("tile")
                 received_types["tile"] = type(tr[0])
+                received_tile_kwargs.clear()
+                received_tile_kwargs["width_mult"] = kwargs.get("width_mult")
+                received_tile_kwargs["block_type"] = kwargs.get("block_type")
                 return {
                     "best_epoch": 1,
                     "best_val_acc": 0.9,
                     "best_val_loss": 0.2,
+                    "width_mult": kwargs.get("width_mult", DEFAULT_TILE_WIDTH_MULT),
+                    "block_type": kwargs.get("block_type", DEFAULT_TILE_BLOCK_TYPE),
                     "checkpoint": "tile_cnn_best.pt",
                     "onnx": "tile_cnn.onnx",
                     "onnx_max_abs_diff": 1e-6,
@@ -1339,6 +1494,51 @@ class TestPackagingAndNotebook(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_bad, 1)
+
+            # Config omitting tile_width_mult/tile_block_type falls back to defaults (0.375, "dwsep")
+            legacy_style_cfg = tmp / "legacy_style.json"
+            legacy_payload = json.loads(smoke_cfg.read_text(encoding="utf-8"))
+            legacy_payload.pop("tile_width_mult", None)
+            legacy_payload.pop("tile_block_type", None)
+            legacy_style_cfg.write_text(json.dumps(legacy_payload), encoding="utf-8")
+            with mock.patch.object(train_cnn, "_resolve_device_with_backend", return_value=(types.SimpleNamespace(type="cpu"), "cpu")), mock.patch.object(
+                train_cnn, "_seed_everything"
+            ), mock.patch.object(train_cnn, "_train_tile_stage", side_effect=_fake_tile):
+                rc_def = train_cnn.main(
+                    [
+                        "--config",
+                        str(legacy_style_cfg),
+                        "--stage",
+                        "tile",
+                        "--data-dir",
+                        str(tile_only_root),
+                        "--output-dir",
+                        str(tmp / "out_default_tile_arch"),
+                    ]
+                )
+                self.assertEqual(rc_def, 0)
+                self.assertEqual(received_tile_kwargs["width_mult"], 0.375)
+                self.assertEqual(received_tile_kwargs["block_type"], "dwsep")
+
+                rc_cli = train_cnn.main(
+                    [
+                        "--config",
+                        str(legacy_style_cfg),
+                        "--stage",
+                        "tile",
+                        "--tile-width-mult",
+                        "0.25",
+                        "--tile-block-type",
+                        "standard",
+                        "--data-dir",
+                        str(tile_only_root),
+                        "--output-dir",
+                        str(tmp / "out_cli_tile_arch"),
+                    ]
+                )
+                self.assertEqual(rc_cli, 0)
+                self.assertEqual(received_tile_kwargs["width_mult"], 0.25)
+                self.assertEqual(received_tile_kwargs["block_type"], "standard")
 
     def test_plot_training_curves_supports_1_to_3_stages(self) -> None:
         from vision_training import train_cnn
@@ -1972,22 +2172,61 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
         import torch.nn as nn
         from vision_training.cnn.models import MahjongTileCNN
 
-        model = MahjongTileCNN(num_classes=len(CLASSIFIER_CLASSES), width_mult=1.0, dropout=0.3)
-        modules = list(model.modules())
-        self.assertTrue(any(isinstance(m, nn.AvgPool2d) for m in modules))
-        self.assertFalse(any(isinstance(m, nn.AdaptiveAvgPool2d) for m in modules))
+        for block_type, width_mult, expected_dropout in (
+            ("dwsep", 0.375, 0.1),
+            ("standard", 0.25, 0.1),
+            ("standard", 1.0, 0.3),
+        ):
+            model = MahjongTileCNN(
+                num_classes=len(CLASSIFIER_CLASSES),
+                width_mult=width_mult,
+                block_type=block_type,
+            )
+            modules = list(model.modules())
+            self.assertTrue(any(isinstance(m, nn.AvgPool2d) for m in modules))
+            self.assertFalse(any(isinstance(m, nn.AdaptiveAvgPool2d) for m in modules))
+            self.assertEqual(model.width_mult, width_mult)
+            self.assertEqual(model.block_type, block_type)
+            self.assertAlmostEqual(model.dropout, expected_dropout)
+            self.assertIsInstance(model.drop, nn.Dropout)
+            self.assertAlmostEqual(model.drop.p, expected_dropout)
 
-        x = torch.randn(2, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, dtype=torch.float32)
-        y = torch.tensor([0, 37], dtype=torch.long)
-        logits = model(x)
-        self.assertEqual(tuple(logits.shape), (2, 38))
+            arch = describe_tile_cnn_architecture(
+                num_classes=len(CLASSIFIER_CLASSES),
+                width_mult=width_mult,
+                block_type=block_type,
+                input_size=TILE_INPUT_SIZE,
+            )
+            self.assertEqual(model.channels, arch["channels"])
+            self.assertEqual(sum(p.numel() for p in model.parameters()), arch["params"])
+            self.assertEqual(
+                sum(1 for m in modules if isinstance(m, nn.Conv2d)),
+                arch["conv_layers"],
+            )
 
-        loss = nn.CrossEntropyLoss()(logits, y)
-        self.assertTrue(torch.isfinite(loss).item())
-        loss.backward()
+            x = torch.randn(2, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, dtype=torch.float32)
+            y = torch.tensor([0, 37], dtype=torch.long)
+            logits = model(x)
+            self.assertEqual(tuple(logits.shape), (2, 38))
 
-        grads = [p.grad for p in model.parameters() if p.requires_grad]
-        self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+            loss = nn.CrossEntropyLoss()(logits, y)
+            self.assertTrue(torch.isfinite(loss).item())
+            loss.backward()
+
+            grads = [p.grad for p in model.parameters() if p.requires_grad]
+            self.assertTrue(all(g is not None and torch.isfinite(g).all().item() for g in grads))
+
+        default_model = MahjongTileCNN()
+        self.assertEqual(default_model.width_mult, 0.375)
+        self.assertEqual(default_model.block_type, "dwsep")
+        self.assertAlmostEqual(default_model.dropout, 0.1)
+        self.assertEqual(default_model.channels, (16, 24, 48, 96, 144))
+
+        explicit_drop_model = MahjongTileCNN(dropout=0.25)
+        self.assertAlmostEqual(explicit_drop_model.dropout, 0.25)
+        self.assertAlmostEqual(explicit_drop_model.drop.p, 0.25)
+        no_drop_model = MahjongTileCNN(dropout=0.0)
+        self.assertIsInstance(no_drop_model.drop, nn.Identity)
 
     def test_mahjong_locator_cnn_and_loss_forward_backward(self) -> None:
         import torch
@@ -2129,11 +2368,24 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             tmp_path = Path(tmpdir)
             export_sig = inspect.signature(torch.onnx.export).parameters
 
-            # 1) Tile classifier ONNX export + cv2.dnn parity + TileCnnBackend
-            tile_model = MahjongTileCNN(num_classes=len(CLASSIFIER_CLASSES)).eval()
+            # 1) Tile classifier ONNX export + cv2.dnn parity + TileCnnBackend (dwsep v2 default + legacy standard fallback)
+            tile_model = MahjongTileCNN(
+                num_classes=len(CLASSIFIER_CLASSES),
+                width_mult=0.375,
+                block_type="dwsep",
+            ).eval()
             tile_pt_path = tmp_path / "tile_cnn.pt"
             tile_onnx_path = tmp_path / "tile_cnn.onnx"
-            torch.save({"model_state_dict": tile_model.state_dict(), "classes": list(CLASSIFIER_CLASSES)}, tile_pt_path)
+            torch.save(
+                {
+                    "model_state_dict": tile_model.state_dict(),
+                    "classes": list(CLASSIFIER_CLASSES),
+                    "width_mult": 0.375,
+                    "block_type": "dwsep",
+                    "dropout": 0.1,
+                },
+                tile_pt_path,
+            )
 
             tile_dummy = torch.randn(1, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE, dtype=torch.float32)
             tile_kwargs = {
@@ -2145,6 +2397,7 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             if "dynamo" in export_sig:
                 tile_kwargs["dynamo"] = False
             torch.onnx.export(tile_model, tile_dummy, str(tile_onnx_path), **tile_kwargs)
+            self.assertLess(tile_onnx_path.stat().st_size, 1024 * 1024)
 
             tile_in = rng.uniform(-1.0, 1.0, size=(1, 3, TILE_INPUT_SIZE, TILE_INPUT_SIZE)).astype(np.float32)
             with torch.no_grad():
@@ -2156,8 +2409,23 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
             tile_diff = float(np.max(np.abs(pt_tile_out - cv_tile_out)))
             self.assertLess(tile_diff, 1e-3, f"Tile ONNX parity diff too high: {tile_diff}")
 
+            # Legacy standard checkpoint without block_type metadata
+            legacy_tile_model = MahjongTileCNN(
+                num_classes=len(CLASSIFIER_CLASSES),
+                width_mult=1.0,
+                block_type="standard",
+            ).eval()
+            legacy_tile_pt_path = tmp_path / "legacy_tile_cnn.pt"
+            torch.save(
+                {
+                    "model_state_dict": legacy_tile_model.state_dict(),
+                    "classes": list(CLASSIFIER_CLASSES),
+                },
+                legacy_tile_pt_path,
+            )
+
             if _HAS_INFER_SCREENSHOT:
-                # Verify TileCnnBackend on both .onnx and .pt
+                # Verify TileCnnBackend on .onnx, new dwsep .pt, and legacy standard .pt
                 crop = _make_synthetic_tile_bgr(56, 38)
                 onnx_tile_backend = TileCnnBackend(tile_onnx_path)
                 pt_tile_backend = TileCnnBackend(tile_pt_path)
@@ -2169,6 +2437,11 @@ class TestPyTorchAndOnnxPipeline(unittest.TestCase):
                 code_c, conf_c = onnx_tile_backend.classify_tile(crop)
                 self.assertIn(code_c, TILE_CLASSES)
                 self.assertGreaterEqual(conf_c, 0.0)
+
+                legacy_pt_backend = TileCnnBackend(legacy_tile_pt_path)
+                lbl_leg, conf_leg, _ = legacy_pt_backend.predict_crop(crop)
+                self.assertIn(lbl_leg, CLASSIFIER_CLASSES)
+                self.assertGreaterEqual(conf_leg, 0.0)
 
             # 2) Board detector ONNX export + cv2.dnn parity + BoardDetectorBackend
             det_model = MahjongDetectorCNN(num_classes=len(TILE_CLASSES), base_channels=32).eval()

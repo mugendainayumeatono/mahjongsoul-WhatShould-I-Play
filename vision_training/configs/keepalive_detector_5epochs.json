@@ -10,5 +10,7 @@
   "device": "auto",
   "precision": "auto",
   "num_workers": 2,
-  "export_onnx": false
+  "export_onnx": false,
+  "tile_width_mult": 0.375,
+  "tile_block_type": "dwsep"
 }

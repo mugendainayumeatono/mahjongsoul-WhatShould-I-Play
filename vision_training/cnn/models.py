@@ -8,19 +8,212 @@ functions so this module can be imported cleanly in environments without `torch`
 from __future__ import annotations
 
 import contextlib
-from typing import Dict, Tuple
+import math
+from typing import Any, Dict, Optional, Tuple
 
 from .constants import (
     CLASSIFIER_CLASSES,
+    DEFAULT_TILE_BLOCK_TYPE,
+    DEFAULT_TILE_DROPOUT_LIGHTWEIGHT,
+    DEFAULT_TILE_DROPOUT_STANDARD,
+    DEFAULT_TILE_WIDTH_MULT,
     LOCATOR_BASE_CHANNELS,
     LOCATOR_FPN_CHANNELS,
     TILE_CLASSES,
+    TILE_INPUT_SIZE,
+    VALID_TILE_BLOCK_TYPES,
 )
 
 
 def _make_divisible(val: float, divisor: int = 8) -> int:
     rounded = max(divisor, int(round(val / divisor)) * divisor)
     return rounded
+
+
+def _resolve_tile_cnn_config(
+    width_mult: float = DEFAULT_TILE_WIDTH_MULT,
+    block_type: str = DEFAULT_TILE_BLOCK_TYPE,
+) -> Tuple[float, str, Tuple[int, ...]]:
+    """Validate TileCNN width_mult/block_type and compute channel tuple."""
+    if (
+        isinstance(width_mult, bool)
+        or not isinstance(width_mult, (int, float))
+        or not math.isfinite(float(width_mult))
+        or float(width_mult) <= 0.0
+    ):
+        raise ValueError(
+            f"width_mult must be a finite number > 0 (got {width_mult!r})."
+        )
+    wm = float(width_mult)
+
+    if not isinstance(block_type, str) or not block_type.strip():
+        raise ValueError(
+            f"block_type must be one of {', '.join(VALID_TILE_BLOCK_TYPES)} (got {block_type!r})."
+        )
+    bt = block_type.strip().lower()
+    if bt not in VALID_TILE_BLOCK_TYPES:
+        raise ValueError(
+            f"block_type must be one of {', '.join(VALID_TILE_BLOCK_TYPES)} (got {block_type!r})."
+        )
+
+    if bt == "dwsep":
+        # (c_stem1, c1, c2, c3, c4)
+        base_channels: Tuple[int, ...] = (32, 64, 128, 256, 384)
+    else:
+        # (c_stem1, c_stem2, c1, c2, c3, c4)
+        base_channels = (32, 48, 64, 128, 256, 384)
+    if wm == 1.0:
+        channels = base_channels
+    else:
+        channels = tuple(_make_divisible(c * wm, 8) for c in base_channels)
+    return wm, bt, channels
+
+
+def resolve_tile_dropout(
+    width_mult: float = DEFAULT_TILE_WIDTH_MULT,
+    block_type: str = DEFAULT_TILE_BLOCK_TYPE,
+    dropout: Optional[float] = None,
+) -> float:
+    """Resolve TileCNN classifier dropout (0.1 for lightweight/dwsep, 0.3 for legacy standard)."""
+    wm, bt, _ = _resolve_tile_cnn_config(width_mult=width_mult, block_type=block_type)
+    if dropout is None:
+        return (
+            DEFAULT_TILE_DROPOUT_LIGHTWEIGHT
+            if (bt == "dwsep" or wm <= 0.5)
+            else DEFAULT_TILE_DROPOUT_STANDARD
+        )
+    if (
+        isinstance(dropout, bool)
+        or not isinstance(dropout, (int, float))
+        or not math.isfinite(float(dropout))
+        or float(dropout) < 0.0
+        or float(dropout) >= 1.0
+    ):
+        raise ValueError(
+            f"dropout must be a finite number in [0.0, 1.0) (got {dropout!r})."
+        )
+    return float(dropout)
+
+
+def describe_tile_cnn_architecture(
+    num_classes: int = len(CLASSIFIER_CLASSES),
+    width_mult: float = DEFAULT_TILE_WIDTH_MULT,
+    block_type: str = DEFAULT_TILE_BLOCK_TYPE,
+    input_size: int = TILE_INPUT_SIZE,
+) -> Dict[str, Any]:
+    """Compute exact pure-Python parameter, layer, MAC, and FLOP metrics for MahjongTileCNN."""
+    if isinstance(num_classes, bool) or not isinstance(num_classes, int) or num_classes < 1:
+        raise ValueError(f"num_classes must be an integer >= 1 (got {num_classes!r}).")
+    if isinstance(input_size, bool) or not isinstance(input_size, int) or input_size < 1:
+        raise ValueError(f"input_size must be an integer >= 1 (got {input_size!r}).")
+
+    wm, bt, channels = _resolve_tile_cnn_config(width_mult=width_mult, block_type=block_type)
+
+    params = 0
+    total_macs = 0
+    conv_layers = 0
+    h = int(input_size)
+    w = int(input_size)
+
+    def _add_conv(
+        h_in: int,
+        w_in: int,
+        in_ch: int,
+        out_ch: int,
+        k: int,
+        stride: int,
+        groups: int = 1,
+    ) -> Tuple[int, int]:
+        nonlocal params, total_macs, conv_layers
+        pad = k // 2
+        h_out = (h_in + 2 * pad - k) // stride + 1
+        w_out = (w_in + 2 * pad - k) // stride + 1
+        weight_elems = out_ch * (in_ch // groups) * k * k
+        params += weight_elems
+        total_macs += h_out * w_out * weight_elems
+        conv_layers += 1
+        return h_out, w_out
+
+    def _add_bn(ch: int) -> None:
+        nonlocal params
+        params += 2 * ch
+
+    if bt == "dwsep":
+        c_stem1, c1, c2, c3, c4 = channels
+        # Stem: 1-layer dense 3x3 stride-2 (64x64 -> 32x32)
+        h, w = _add_conv(h, w, 3, c_stem1, k=3, stride=2)
+        _add_bn(c_stem1)
+
+        # Stages 1..4: MobileNetV2-style Linear-Bottleneck InvertedResidual (expand_ratio=2, depths=(1,1,2,2))
+        expand_ratio = 2
+        block_specs = (
+            (c_stem1, c1, 1),
+            (c1, c2, 2),
+            (c2, c3, 2),
+            (c3, c3, 1),
+            (c3, c4, 2),
+            (c4, c4, 1),
+        )
+        for in_ch, out_ch, stride in block_specs:
+            h_in, w_in = h, w
+            mid_ch = _make_divisible(in_ch * expand_ratio, 8)
+            # expand 1x1
+            h, w = _add_conv(h_in, w_in, in_ch, mid_ch, k=1, stride=1)
+            _add_bn(mid_ch)
+            # depthwise 3x3
+            h, w = _add_conv(h, w, mid_ch, mid_ch, k=3, stride=stride, groups=mid_ch)
+            _add_bn(mid_ch)
+            # linear project 1x1
+            h, w = _add_conv(h, w, mid_ch, out_ch, k=1, stride=1)
+            _add_bn(out_ch)
+            if stride != 1 or in_ch != out_ch:
+                _add_conv(h_in, w_in, in_ch, out_ch, k=1, stride=stride)
+                _add_bn(out_ch)
+    else:
+        c_stem1, c_stem2, c1, c2, c3, c4 = channels
+        # Stem: 64x64 -> 64x64 -> 32x32
+        h, w = _add_conv(h, w, 3, c_stem1, k=3, stride=1)
+        _add_bn(c_stem1)
+        h, w = _add_conv(h, w, c_stem1, c_stem2, k=3, stride=2)
+        _add_bn(c_stem2)
+
+        # Stages 1..4
+        block_specs = (
+            (c_stem2, c1, 1),
+            (c1, c1, 1),
+            (c1, c2, 2),
+            (c2, c2, 1),
+            (c2, c3, 2),
+            (c3, c3, 1),
+            (c3, c4, 2),
+            (c4, c4, 1),
+        )
+        for in_ch, out_ch, stride in block_specs:
+            h_in, w_in = h, w
+            h, w = _add_conv(h_in, w_in, in_ch, out_ch, k=3, stride=stride)
+            _add_bn(out_ch)
+            h, w = _add_conv(h, w, out_ch, out_ch, k=3, stride=1)
+            _add_bn(out_ch)
+            if stride != 1 or in_ch != out_ch:
+                _add_conv(h_in, w_in, in_ch, out_ch, k=1, stride=stride)
+                _add_bn(out_ch)
+
+    # Classifier FC head (after AvgPool2d(4) -> 1x1)
+    params += c4 * num_classes + num_classes
+    total_macs += c4 * num_classes
+    total_flops = 2 * total_macs
+    approx_onnx_fp32_mb = round((params * 4) / (1024 * 1024), 4)
+
+    return {
+        "width_mult": wm,
+        "block_type": bt,
+        "channels": channels,
+        "params": params,
+        "conv_layers": conv_layers,
+        "total_macs": total_macs,
+        "total_flops": total_flops,
+        "approx_onnx_fp32_mb": approx_onnx_fp32_mb,
+    }
 
 
 def _make_batchnorm2d(num_features: int):
@@ -143,12 +336,18 @@ def _masked_smooth_l1_sum(torch_mod, pred, target, mask):
 
 def create_tile_cnn(
     num_classes: int = len(CLASSIFIER_CLASSES),
-    width_mult: float = 1.0,
-    dropout: float = 0.3,
+    width_mult: float = DEFAULT_TILE_WIDTH_MULT,
+    dropout: Optional[float] = None,
+    block_type: str = DEFAULT_TILE_BLOCK_TYPE,
 ):
     """Build a from-scratch 64x64 -> 38-class residual tile classifier (`nn.Module`)."""
     import torch
     import torch.nn as nn
+
+    wm, bt, channels = _resolve_tile_cnn_config(width_mult=width_mult, block_type=block_type)
+    resolved_dropout = resolve_tile_dropout(
+        width_mult=wm, block_type=bt, dropout=dropout
+    )
 
     class _ConvBNReLU(nn.Sequential):
         def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
@@ -184,31 +383,105 @@ def create_tile_cnn(
             out = self.bn2(self.conv2(out))
             return self.relu(out + identity)
 
+    class _InvertedResidualBlock(nn.Module):
+        def __init__(
+            self,
+            in_ch: int,
+            out_ch: int,
+            stride: int = 1,
+            expand_ratio: int = 2,
+        ) -> None:
+            super().__init__()
+            mid_ch = _make_divisible(in_ch * expand_ratio, 8)
+            self.expand = nn.Sequential(
+                nn.Conv2d(in_ch, mid_ch, kernel_size=1, stride=1, padding=0, bias=False),
+                _make_batchnorm2d(mid_ch),
+                nn.ReLU(inplace=True),
+            )
+            self.dw = nn.Sequential(
+                nn.Conv2d(
+                    mid_ch,
+                    mid_ch,
+                    kernel_size=3,
+                    stride=stride,
+                    padding=1,
+                    groups=mid_ch,
+                    bias=False,
+                ),
+                _make_batchnorm2d(mid_ch),
+                nn.ReLU(inplace=True),
+            )
+            self.project = nn.Sequential(
+                nn.Conv2d(mid_ch, out_ch, kernel_size=1, stride=1, padding=0, bias=False),
+                _make_batchnorm2d(out_ch),
+            )
+            if stride != 1 or in_ch != out_ch:
+                self.shortcut: nn.Module = nn.Sequential(
+                    nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
+                    _make_batchnorm2d(out_ch),
+                )
+            else:
+                self.shortcut = nn.Identity()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.project(self.dw(self.expand(x))) + self.shortcut(x)
+
     class _MahjongTileCNN(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            c_stem1 = 32 if width_mult == 1.0 else _make_divisible(32 * width_mult)
-            c_stem2 = 48 if width_mult == 1.0 else _make_divisible(48 * width_mult)
-            c1 = 64 if width_mult == 1.0 else _make_divisible(64 * width_mult)
-            c2 = 128 if width_mult == 1.0 else _make_divisible(128 * width_mult)
-            c3 = 256 if width_mult == 1.0 else _make_divisible(256 * width_mult)
-            c4 = 384 if width_mult == 1.0 else _make_divisible(384 * width_mult)
+            self.width_mult = wm
+            self.block_type = bt
+            self.channels = channels
+            self.dropout = resolved_dropout
 
-            # 64x64 -> 64x64 -> 32x32
-            self.stem = nn.Sequential(
-                _ConvBNReLU(3, c_stem1, stride=1),
-                _ConvBNReLU(c_stem1, c_stem2, stride=2),
-            )
-            # 32x32 -> 32x32 -> 16x16 -> 8x8 -> 4x4
-            self.stage1 = nn.Sequential(_ResBlock(c_stem2, c1, stride=1), _ResBlock(c1, c1, stride=1))
-            self.stage2 = nn.Sequential(_ResBlock(c1, c2, stride=2), _ResBlock(c2, c2, stride=1))
-            self.stage3 = nn.Sequential(_ResBlock(c2, c3, stride=2), _ResBlock(c3, c3, stride=1))
-            self.stage4 = nn.Sequential(_ResBlock(c3, c4, stride=2), _ResBlock(c4, c4, stride=1))
+            if bt == "dwsep":
+                c_stem1, c1, c2, c3, c4 = channels
+                # 64x64 -> 32x32
+                self.stem = nn.Sequential(_ConvBNReLU(3, c_stem1, stride=2))
+                # 32x32 -> 32x32 -> 16x16 -> 8x8 -> 4x4
+                self.stage1 = nn.Sequential(
+                    _InvertedResidualBlock(c_stem1, c1, stride=1, expand_ratio=2)
+                )
+                self.stage2 = nn.Sequential(
+                    _InvertedResidualBlock(c1, c2, stride=2, expand_ratio=2)
+                )
+                self.stage3 = nn.Sequential(
+                    _InvertedResidualBlock(c2, c3, stride=2, expand_ratio=2),
+                    _InvertedResidualBlock(c3, c3, stride=1, expand_ratio=2),
+                )
+                self.stage4 = nn.Sequential(
+                    _InvertedResidualBlock(c3, c4, stride=2, expand_ratio=2),
+                    _InvertedResidualBlock(c4, c4, stride=1, expand_ratio=2),
+                )
+            else:
+                c_stem1, c_stem2, c1, c2, c3, c4 = channels
+                # 64x64 -> 64x64 -> 32x32
+                self.stem = nn.Sequential(
+                    _ConvBNReLU(3, c_stem1, stride=1),
+                    _ConvBNReLU(c_stem1, c_stem2, stride=2),
+                )
+                # 32x32 -> 32x32 -> 16x16 -> 8x8 -> 4x4
+                self.stage1 = nn.Sequential(
+                    _ResBlock(c_stem2, c1, stride=1), _ResBlock(c1, c1, stride=1)
+                )
+                self.stage2 = nn.Sequential(
+                    _ResBlock(c1, c2, stride=2), _ResBlock(c2, c2, stride=1)
+                )
+                self.stage3 = nn.Sequential(
+                    _ResBlock(c2, c3, stride=2), _ResBlock(c3, c3, stride=1)
+                )
+                self.stage4 = nn.Sequential(
+                    _ResBlock(c3, c4, stride=2), _ResBlock(c4, c4, stride=1)
+                )
 
             # Fixed AvgPool2d(4) for clean ONNX + cv2.dnn compatibility
             self.pool = nn.AvgPool2d(kernel_size=4)
             self.flatten = nn.Flatten(1)
-            self.drop = nn.Dropout(p=float(dropout)) if dropout > 0.0 else nn.Identity()
+            self.drop = (
+                nn.Dropout(p=resolved_dropout)
+                if resolved_dropout > 0.0
+                else nn.Identity()
+            )
             self.fc = nn.Linear(c4, int(num_classes))
 
             self._init_from_scratch()
@@ -735,13 +1008,15 @@ class MahjongTileCNN:
     def __new__(
         cls,
         num_classes: int = len(CLASSIFIER_CLASSES),
-        width_mult: float = 1.0,
-        dropout: float = 0.3,
+        width_mult: float = DEFAULT_TILE_WIDTH_MULT,
+        dropout: Optional[float] = None,
+        block_type: str = DEFAULT_TILE_BLOCK_TYPE,
     ):
         return create_tile_cnn(
             num_classes=num_classes,
             width_mult=width_mult,
             dropout=dropout,
+            block_type=block_type,
         )
 
 
