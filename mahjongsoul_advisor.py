@@ -4607,17 +4607,340 @@ def _cnn_softmax(logits: np.ndarray) -> np.ndarray:
     return (exp_x / denom).astype(np.float32)
 
 
+def _cnn_softmax_batch(logits: np.ndarray) -> np.ndarray:
+    """对二维 (N, C) logits 做向量化数值稳定 Softmax。"""
+    x = np.asarray(logits, dtype=np.float32)
+    if x.ndim == 1:
+        return _cnn_softmax(x)
+    row_max = np.max(x, axis=-1, keepdims=True)
+    shifted = x - row_max
+    exp_x = np.exp(shifted)
+    denom = np.sum(exp_x, axis=-1, keepdims=True)
+    bad_mask = (~np.isfinite(denom)) | (denom <= 0.0)
+    safe_denom = np.where(bad_mask, 1.0, denom)
+    probs = (exp_x / safe_denom).astype(np.float32)
+    if np.any(bad_mask):
+        uniform = np.float32(1.0 / max(1, x.shape[-1]))
+        probs = np.where(bad_mask, uniform, probs).astype(np.float32)
+    return probs
+
+
 def _cnn_sigmoid(x: np.ndarray) -> np.ndarray:
     clipped = np.clip(np.asarray(x, dtype=np.float32), -40.0, 40.0)
     return (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
 
 
-def _load_onnx_net(model_path: Union[str, Path]) -> cv2.dnn.Net:
-    """从内存字节流加载 ONNX 网络（兼容 Windows 中文路径，零 PyTorch 依赖）。"""
+_ORT_GPU_PROVIDER_PRIORITY: Tuple[str, ...] = (
+    "CUDAExecutionProvider",
+    "DmlExecutionProvider",
+    "ROCMExecutionProvider",
+    "CoreMLExecutionProvider",
+)
+
+
+def _select_ort_providers(
+    available_providers: Sequence[str],
+    device: str = "auto",
+) -> List[str]:
+    """根据可用 ONNX Runtime 执行提供者与目标设备选择 GPU 优先 + CPU 回退列表。"""
+    avail_set = {str(p) for p in available_providers}
+    dev_raw = str(device or "auto").strip()
+    dev = dev_raw.lower()
+    if dev == "cpu":
+        return ["CPUExecutionProvider"]
+    if dev in ("auto", "gpu"):
+        selected = [p for p in _ORT_GPU_PROVIDER_PRIORITY if p in avail_set]
+        selected.append("CPUExecutionProvider")
+        return selected
+    alias_map = {
+        "cuda": "CUDAExecutionProvider",
+        "dml": "DmlExecutionProvider",
+        "directml": "DmlExecutionProvider",
+        "rocm": "ROCMExecutionProvider",
+        "coreml": "CoreMLExecutionProvider",
+    }
+    target = alias_map.get(dev)
+    if target is None and ":" in dev:
+        target = alias_map.get(dev.split(":", 1)[0])
+    if target is None and dev_raw in avail_set and dev_raw != "CPUExecutionProvider":
+        target = dev_raw
+    selected_list: List[str] = []
+    if target is not None and target in avail_set:
+        selected_list.append(target)
+    selected_list.append("CPUExecutionProvider")
+    return selected_list
+
+
+class _ProtobufParseError(ValueError):
+    """ONNX protobuf 线格式解析异常。"""
+
+
+def _pb_read_varint(buf: memoryview, pos: int) -> Tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift >= 70:
+            raise _ProtobufParseError("Varint exceeds 64 bits")
+    raise _ProtobufParseError("Truncated varint")
+
+
+def _pb_encode_varint(val: int) -> bytes:
+    if val < 0:
+        val &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_wrap_len_field(field_num: int, payload: bytes) -> bytes:
+    return _pb_encode_varint((field_num << 3) | 2) + _pb_encode_varint(len(payload)) + payload
+
+
+def _pb_rewrite_message(
+    buf: memoryview,
+    on_field: Callable[[int, int, int, int, memoryview], Optional[bytes]],
+) -> Optional[bytes]:
+    n = len(buf)
+    pos = 0
+    chunks: Optional[List[Union[bytes, memoryview]]] = None
+    last_copied = 0
+    while pos < n:
+        field_start = pos
+        tag, pos = _pb_read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num <= 0:
+            raise _ProtobufParseError(f"Invalid field number: {field_num}")
+        if wire_type == 0:
+            val_or_len, pos = _pb_read_varint(buf, pos)
+            payload_start = pos
+        elif wire_type == 1:
+            val_or_len = 8
+            payload_start = pos
+            pos += 8
+            if pos > n:
+                raise _ProtobufParseError("Truncated 64-bit field")
+        elif wire_type == 2:
+            val_or_len, payload_start = _pb_read_varint(buf, pos)
+            pos = payload_start + val_or_len
+            if val_or_len < 0 or pos > n:
+                raise _ProtobufParseError("Truncated length-delimited field")
+        elif wire_type == 5:
+            val_or_len = 4
+            payload_start = pos
+            pos += 4
+            if pos > n:
+                raise _ProtobufParseError("Truncated 32-bit field")
+        else:
+            raise _ProtobufParseError(f"Unsupported wire type: {wire_type}")
+
+        replacement = on_field(field_num, wire_type, val_or_len, payload_start, buf)
+        if replacement is not None:
+            if chunks is None:
+                chunks = []
+            if field_start > last_copied:
+                chunks.append(buf[last_copied:field_start])
+            chunks.append(replacement)
+            last_copied = pos
+
+    if chunks is None:
+        return None
+    if last_copied < n:
+        chunks.append(buf[last_copied:n])
+    return b"".join(chunks)
+
+
+def _patch_onnx_dynamic_batch(raw_bytes: bytes, batch_dim_name: str = "batch") -> bytes:
+    """零依赖 protobuf 线格式修补：将静态 batch=1 的输入/输出/value_info 首维改为符号维。"""
+    if not raw_bytes or not batch_dim_name:
+        return raw_bytes
+    try:
+        dim_param_field = _pb_wrap_len_field(2, str(batch_dim_name).encode("utf-8"))
+
+        def _patch_dimension(
+            field_num: int, wire_type: int, val_or_len: int, _pstart: int, _buf: memoryview
+        ) -> Optional[bytes]:
+            if field_num == 1 and wire_type == 0 and val_or_len == 1:
+                return dim_param_field
+            return None
+
+        def _patch_shape_maker() -> Callable[[int, int, int, int, memoryview], Optional[bytes]]:
+            seen_first_dim = False
+
+            def _patch_shape(
+                field_num: int, wire_type: int, val_or_len: int, pstart: int, buf: memoryview
+            ) -> Optional[bytes]:
+                nonlocal seen_first_dim
+                if field_num == 1 and wire_type == 2 and not seen_first_dim:
+                    seen_first_dim = True
+                    new_dim = _pb_rewrite_message(buf[pstart:pstart + val_or_len], _patch_dimension)
+                    if new_dim is not None:
+                        return _pb_wrap_len_field(1, new_dim)
+                return None
+
+            return _patch_shape
+
+        def _patch_tensor_type(
+            field_num: int, wire_type: int, val_or_len: int, pstart: int, buf: memoryview
+        ) -> Optional[bytes]:
+            if field_num == 2 and wire_type == 2:
+                new_shape = _pb_rewrite_message(buf[pstart:pstart + val_or_len], _patch_shape_maker())
+                if new_shape is not None:
+                    return _pb_wrap_len_field(2, new_shape)
+            return None
+
+        def _patch_type(
+            field_num: int, wire_type: int, val_or_len: int, pstart: int, buf: memoryview
+        ) -> Optional[bytes]:
+            if field_num == 1 and wire_type == 2:
+                new_tt = _pb_rewrite_message(buf[pstart:pstart + val_or_len], _patch_tensor_type)
+                if new_tt is not None:
+                    return _pb_wrap_len_field(1, new_tt)
+            return None
+
+        def _patch_value_info(
+            field_num: int, wire_type: int, val_or_len: int, pstart: int, buf: memoryview
+        ) -> Optional[bytes]:
+            if field_num == 2 and wire_type == 2:
+                new_type = _pb_rewrite_message(buf[pstart:pstart + val_or_len], _patch_type)
+                if new_type is not None:
+                    return _pb_wrap_len_field(2, new_type)
+            return None
+
+        def _patch_graph(
+            field_num: int, wire_type: int, val_or_len: int, pstart: int, buf: memoryview
+        ) -> Optional[bytes]:
+            if field_num in (11, 12, 13) and wire_type == 2:
+                new_vi = _pb_rewrite_message(buf[pstart:pstart + val_or_len], _patch_value_info)
+                if new_vi is not None:
+                    return _pb_wrap_len_field(field_num, new_vi)
+            return None
+
+        def _patch_model(
+            field_num: int, wire_type: int, val_or_len: int, pstart: int, buf: memoryview
+        ) -> Optional[bytes]:
+            if field_num == 7 and wire_type == 2:
+                new_graph = _pb_rewrite_message(buf[pstart:pstart + val_or_len], _patch_graph)
+                if new_graph is not None:
+                    return _pb_wrap_len_field(7, new_graph)
+            return None
+
+        patched = _pb_rewrite_message(memoryview(raw_bytes), _patch_model)
+        return raw_bytes if patched is None else patched
+    except Exception:
+        return raw_bytes
+
+
+class _OrtOnnxNet:
+    """ONNX Runtime InferenceSession 轻量封装，兼容 cv2.dnn.Net 接口并提供零拷贝 run() 快速路径。"""
+
+    def __init__(self, session: object, *, dynamic_batch_patched: bool = False) -> None:
+        self.session = session
+        inputs = session.get_inputs()  # type: ignore[attr-defined]
+        outputs = session.get_outputs()  # type: ignore[attr-defined]
+        self.input_name: str = str(inputs[0].name)
+        self.output_names: List[str] = [str(o.name) for o in outputs]
+        self.providers: List[str] = list(session.get_providers())  # type: ignore[attr-defined]
+        self.active_provider: str = self.providers[0] if self.providers else "CPUExecutionProvider"
+        self.using_gpu: bool = self.active_provider in _ORT_GPU_PROVIDER_PRIORITY
+        self.backend_name: str = "onnxruntime"
+        self.dynamic_batch_patched: bool = bool(dynamic_batch_patched)
+        self._pending_input: Optional[np.ndarray] = None
+
+    def run(
+        self, blob: np.ndarray, output_names: Optional[Sequence[str]] = None
+    ) -> List[np.ndarray]:
+        arr = np.ascontiguousarray(blob, dtype=np.float32)
+        names = list(output_names) if output_names is not None else self.output_names
+        raw_outs = self.session.run(names, {self.input_name: arr})  # type: ignore[attr-defined]
+        return [np.asarray(o, dtype=np.float32) for o in raw_outs]
+
+    def getUnconnectedOutLayersNames(self) -> List[str]:
+        return list(self.output_names)
+
+    def setInput(self, blob: np.ndarray) -> None:
+        self._pending_input = np.ascontiguousarray(blob, dtype=np.float32)
+
+    def forward(
+        self, output_names: Optional[Union[str, Sequence[str]]] = None
+    ) -> Union[np.ndarray, List[np.ndarray]]:
+        if self._pending_input is None:
+            raise RuntimeError("_OrtOnnxNet.setInput() must be called before forward()")
+        if output_names is None:
+            outs = self.run(self._pending_input, None)
+            return outs[0] if len(outs) == 1 else outs
+        if isinstance(output_names, str):
+            return self.run(self._pending_input, [output_names])[0]
+        return self.run(self._pending_input, list(output_names))
+
+
+def _load_onnx_net(
+    model_path: Union[str, Path],
+    *,
+    device: str = "auto",
+    dynamic_batch: bool = False,
+    prefer_ort: bool = True,
+) -> Union[_OrtOnnxNet, cv2.dnn.Net]:
+    """从内存字节流加载 ONNX 网络（优先 ONNX Runtime GPU/CPU，不可用或失败时回退 OpenCV DNN）。"""
     path = Path(model_path)
     if not path.exists():
         raise FileNotFoundError(f"ONNX model not found: {path}")
     raw = path.read_bytes()
+
+    if prefer_ort:
+        try:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+
+            sess_opts = ort.SessionOptions()
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.log_severity_level = 3
+
+            providers = _select_ort_providers(ort.get_available_providers(), device=device)
+
+            def _create_ort_session(model_bytes: bytes) -> object:
+                try:
+                    return ort.InferenceSession(
+                        model_bytes, sess_options=sess_opts, providers=providers
+                    )
+                except Exception:
+                    if providers != ["CPUExecutionProvider"]:
+                        return ort.InferenceSession(
+                            model_bytes,
+                            sess_options=sess_opts,
+                            providers=["CPUExecutionProvider"],
+                        )
+                    raise
+
+            if dynamic_batch:
+                patched_bytes = _patch_onnx_dynamic_batch(raw)
+                if patched_bytes != raw:
+                    try:
+                        sess = _create_ort_session(patched_bytes)
+                        return _OrtOnnxNet(sess, dynamic_batch_patched=True)
+                    except Exception:
+                        pass
+
+            sess = _create_ort_session(raw)
+            return _OrtOnnxNet(sess, dynamic_batch_patched=False)
+        except Exception:
+            pass
+
     buf = np.frombuffer(raw, dtype=np.uint8)
     return cv2.dnn.readNetFromONNX(buf)
 
@@ -5067,30 +5390,50 @@ def decode_detector_outputs(
     return detections
 
 
+def _resolve_onnx_runtime_meta(net: object) -> Tuple[str, str, bool]:
+    if isinstance(net, _OrtOnnxNet):
+        return "onnxruntime", net.active_provider, net.using_gpu
+    return "opencv_dnn", "cpu", False
+
+
+def _resolve_torch_device(device: str, torch_mod: object) -> Tuple[object, str, bool]:
+    resolved_dev = str(device or "auto").strip()
+    if resolved_dev.lower() in ("auto", "gpu"):
+        resolved_dev = "cuda" if torch_mod.cuda.is_available() else "cpu"  # type: ignore[attr-defined]
+    torch_dev = torch_mod.device(resolved_dev)  # type: ignore[attr-defined]
+    return torch_dev, str(torch_dev), (torch_dev.type == "cuda")
+
+
 class TileCnnBackend:
-    """64x64 单张麻将牌 CNN 分类器（支持 .onnx OpenCV DNN 无 Torch 推理与 .pt 检查点）。"""
+    """64x64 单张麻将牌 CNN 分类器（支持 .onnx ONNX Runtime/OpenCV DNN 无 Torch 推理与 .pt 检查点）。"""
 
     def __init__(
         self,
         model_path: Union[str, Path],
         labels_path: Optional[Union[str, Path, float]] = None,
-        device: str = "cpu",
+        device: str = "auto",
         *,
         bad_threshold: float = 0.5,
         labels: Optional[Sequence[str]] = None,
+        prefer_ort: bool = True,
     ) -> None:
         self.model_path = Path(model_path)
         if isinstance(labels_path, (int, float)) and not isinstance(labels_path, bool):
             bad_threshold = float(labels_path)
             labels_path = None
         self.labels_path: Optional[Path] = Path(labels_path) if labels_path is not None else None
-        self.device: str = str(device or "cpu")
+        self.device: str = str(device or "auto")
+        self.prefer_ort: bool = bool(prefer_ort)
         self.bad_threshold = float(bad_threshold)
         self.input_size: int = CNN_TILE_INPUT_SIZE
-        self._net: Optional[cv2.dnn.Net] = None
+        self._net: Optional[Union[_OrtOnnxNet, cv2.dnn.Net]] = None
         self._torch_model = None
         self._torch = None
         self._torch_device = None
+        self._batch_supported: bool = True
+        self.runtime_backend: str = "opencv_dnn"
+        self.execution_provider: str = "cpu"
+        self.using_gpu: bool = False
 
         explicit_labels: Optional[List[str]] = (
             list(labels)
@@ -5108,7 +5451,15 @@ class TileCnnBackend:
             self.labels: List[str] = (
                 inferred_labels if inferred_labels is not None else list(CNN_CLASSIFIER_CLASSES)
             )
-            self._net = _load_onnx_net(self.model_path)
+            self._net = _load_onnx_net(
+                self.model_path,
+                device=self.device,
+                dynamic_batch=True,
+                prefer_ort=self.prefer_ort,
+            )
+            self.runtime_backend, self.execution_provider, self.using_gpu = _resolve_onnx_runtime_meta(
+                self._net
+            )
         elif suffix in {".pt", ".pth"}:
             ckpt = _load_torch_checkpoint(self.model_path)
             ckpt_labels = ckpt.get("classes") or ckpt.get("labels")
@@ -5133,12 +5484,15 @@ class TileCnnBackend:
                 dropout=dropout,
             )
             model.load_state_dict(state_dict)
-            torch_dev = torch.device(self.device)
+            torch_dev, self.execution_provider, self.using_gpu = _resolve_torch_device(
+                self.device, torch
+            )
             model.to(torch_dev)
             model.eval()
             self._torch = torch
             self._torch_model = model
             self._torch_device = torch_dev
+            self.runtime_backend = "torch"
         else:
             raise ValueError(f"Unsupported tile model extension '{suffix}': {self.model_path}")
 
@@ -5158,8 +5512,11 @@ class TileCnnBackend:
         nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
 
         if self._net is not None:
-            self._net.setInput(nchw)
-            logits = np.asarray(self._net.forward(), dtype=np.float32).reshape(-1)
+            if isinstance(self._net, _OrtOnnxNet):
+                logits = np.asarray(self._net.run(nchw)[0], dtype=np.float32).reshape(-1)
+            else:
+                self._net.setInput(nchw)
+                logits = np.asarray(self._net.forward(), dtype=np.float32).reshape(-1)
         else:
             assert self._torch is not None and self._torch_model is not None
             with self._torch.no_grad():
@@ -5173,31 +5530,40 @@ class TileCnnBackend:
         """批量前向推理多个牌面切片（若底层 ONNX 拒绝 batch>1 自动无缝回退逐张前向）。"""
         if not crops_bgr:
             return []
-        if len(crops_bgr) == 1:
-            return [self._forward_probs(crops_bgr[0])]
+        if len(crops_bgr) == 1 or not self._batch_supported:
+            return [self._forward_probs(c) for c in crops_bgr]
 
         results: List[np.ndarray] = []
         bs = max(1, int(batch_size))
         for start in range(0, len(crops_bgr), bs):
             chunk = crops_bgr[start:start + bs]
+            if len(chunk) == 1 or not self._batch_supported:
+                for c in chunk:
+                    results.append(self._forward_probs(c))
+                continue
             batch_nchw = np.stack(
                 [self._preprocess_crop_chw(c) for c in chunk], axis=0
             ).astype(np.float32, copy=False)
             try:
                 if self._net is not None:
-                    self._net.setInput(batch_nchw)
-                    out = np.asarray(self._net.forward(), dtype=np.float32)
+                    if isinstance(self._net, _OrtOnnxNet):
+                        out = np.asarray(self._net.run(batch_nchw)[0], dtype=np.float32)
+                    else:
+                        self._net.setInput(batch_nchw)
+                        out = np.asarray(self._net.forward(), dtype=np.float32)
                 else:
                     assert self._torch is not None and self._torch_model is not None
                     with self._torch.no_grad():
                         tensor_in = self._torch.from_numpy(batch_nchw).to(self._torch_device)
                         out = self._torch_model(tensor_in).cpu().numpy().astype(np.float32)
                 if out.ndim == 2 and out.shape[0] == len(chunk):
-                    for row in out:
-                        results.append(_cnn_softmax(row))
+                    probs_mat = _cnn_softmax_batch(out)
+                    for i in range(probs_mat.shape[0]):
+                        results.append(probs_mat[i])
                     continue
             except Exception:
                 pass
+            self._batch_supported = False
             for c in chunk:
                 results.append(self._forward_probs(c))
         return results
@@ -5269,6 +5635,25 @@ class TileCnnBackend:
             return best_tile, min(best_tile_prob, 0.25)
         return best_tile, best_tile_prob
 
+    def classify_tiles_batch(
+        self,
+        crops_bgr: Sequence[Optional[np.ndarray]],
+        is_low_res: bool = False,
+        batch_size: int = 16,
+    ) -> List[Tuple[str, float]]:
+        """批量分类多张牌面切片，返回与输入等长的 [(tile_code, confidence), ...]。"""
+        _ = is_low_res
+        if not crops_bgr:
+            return []
+        summaries = self._predict_probs_summary_batch(crops_bgr, batch_size=batch_size)
+        results: List[Tuple[str, float]] = []
+        for _, _, _, best_tile, best_tile_prob, is_bad in summaries:
+            if is_bad:
+                results.append((best_tile, min(best_tile_prob, 0.25)))
+            else:
+                results.append((best_tile, best_tile_prob))
+        return results
+
 
 class BoardDetectorBackend:
     """3-head 整图麻将牌检测器（支持可选 64x64 单牌分类精修器）。"""
@@ -5278,31 +5663,44 @@ class BoardDetectorBackend:
         detector_model_path: Union[str, Path],
         tile_model_path: Optional[Union[str, Path]] = None,
         labels_path: Optional[Union[str, Path]] = None,
-        device: str = "cpu",
+        device: str = "auto",
         bad_reject_thresh: float = 0.55,
         *,
         tile_refiner_path: Optional[Union[str, Path]] = None,
         score_thresh: float = 0.35,
         nms_iou: float = 0.45,
+        prefer_ort: bool = True,
     ) -> None:
         self.detector_model_path = Path(detector_model_path)
-        self.device: str = str(device or "cpu")
+        self.device: str = str(device or "auto")
+        self.prefer_ort: bool = bool(prefer_ort)
         self.score_thresh = float(score_thresh)
         self.nms_iou = float(nms_iou)
         self.bad_reject_thresh = float(bad_reject_thresh)
         self.input_size: int = CNN_DETECTOR_INPUT_SIZE
         self.stride: int = CNN_DETECTOR_STRIDE
 
-        self._net: Optional[cv2.dnn.Net] = None
+        self._net: Optional[Union[_OrtOnnxNet, cv2.dnn.Net]] = None
         self._output_names: List[str] = []
         self._torch = None
         self._torch_model = None
         self._torch_device = None
+        self.runtime_backend: str = "opencv_dnn"
+        self.execution_provider: str = "cpu"
+        self.using_gpu: bool = False
 
         suffix = self.detector_model_path.suffix.lower()
         if suffix == ".onnx":
-            self._net = _load_onnx_net(self.detector_model_path)
+            self._net = _load_onnx_net(
+                self.detector_model_path,
+                device=self.device,
+                dynamic_batch=False,
+                prefer_ort=self.prefer_ort,
+            )
             self._output_names = list(self._net.getUnconnectedOutLayersNames())
+            self.runtime_backend, self.execution_provider, self.using_gpu = _resolve_onnx_runtime_meta(
+                self._net
+            )
         elif suffix in {".pt", ".pth"}:
             ckpt = _load_torch_checkpoint(self.detector_model_path)
             import torch
@@ -5319,12 +5717,15 @@ class BoardDetectorBackend:
             state_dict = _extract_state_dict(ckpt)
             model = create_detector_cnn(num_classes=num_classes, base_channels=base_channels)
             model.load_state_dict(state_dict)
-            torch_dev = torch.device(self.device)
+            torch_dev, self.execution_provider, self.using_gpu = _resolve_torch_device(
+                self.device, torch
+            )
             model.to(torch_dev)
             model.eval()
             self._torch = torch
             self._torch_model = model
             self._torch_device = torch_dev
+            self.runtime_backend = "torch"
         else:
             raise ValueError(
                 f"Unsupported detector model extension '{suffix}': {self.detector_model_path}"
@@ -5337,6 +5738,7 @@ class BoardDetectorBackend:
                 labels_path=labels_path,
                 device=self.device,
                 bad_threshold=self.bad_reject_thresh,
+                prefer_ort=self.prefer_ort,
             )
             if resolved_tile_path is not None
             else None
@@ -5352,8 +5754,13 @@ class BoardDetectorBackend:
         nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
 
         if self._net is not None:
-            self._net.setInput(nchw)
-            raw_outs = self._net.forward(self._output_names) if self._output_names else [self._net.forward()]
+            if isinstance(self._net, _OrtOnnxNet):
+                raw_outs: Union[List[np.ndarray], np.ndarray] = self._net.run(
+                    nchw, self._output_names or None
+                )
+            else:
+                self._net.setInput(nchw)
+                raw_outs = self._net.forward(self._output_names) if self._output_names else [self._net.forward()]
             if not isinstance(raw_outs, (list, tuple)):
                 raw_outs = [raw_outs]
             hm_logits = box_pred = cls_logits = None
@@ -5453,31 +5860,44 @@ class TileLocatorBackend:
         locator_model_path: Union[str, Path],
         tile_model_path: Optional[Union[str, Path]] = None,
         labels_path: Optional[Union[str, Path]] = None,
-        device: str = "cpu",
+        device: str = "auto",
         bad_reject_thresh: float = 0.55,
         *,
         tile_classifier: Optional[TileCnnBackend] = None,
         score_thresh: float = 0.35,
         nms_iou: float = 0.45,
+        prefer_ort: bool = True,
     ) -> None:
         self.locator_model_path = Path(locator_model_path)
-        self.device: str = str(device or "cpu")
+        self.device: str = str(device or "auto")
+        self.prefer_ort: bool = bool(prefer_ort)
         self.bad_reject_thresh = float(bad_reject_thresh)
         self.score_thresh = float(score_thresh)
         self.nms_iou = float(nms_iou)
         self.input_size: int = CNN_LOCATOR_INPUT_SIZE
         self.stride: int = CNN_LOCATOR_STRIDE
 
-        self._net: Optional[cv2.dnn.Net] = None
+        self._net: Optional[Union[_OrtOnnxNet, cv2.dnn.Net]] = None
         self._output_names: List[str] = []
         self._torch = None
         self._torch_model = None
         self._torch_device = None
+        self.runtime_backend: str = "opencv_dnn"
+        self.execution_provider: str = "cpu"
+        self.using_gpu: bool = False
 
         suffix = self.locator_model_path.suffix.lower()
         if suffix == ".onnx":
-            self._net = _load_onnx_net(self.locator_model_path)
+            self._net = _load_onnx_net(
+                self.locator_model_path,
+                device=self.device,
+                dynamic_batch=False,
+                prefer_ort=self.prefer_ort,
+            )
             self._output_names = list(self._net.getUnconnectedOutLayersNames())
+            self.runtime_backend, self.execution_provider, self.using_gpu = _resolve_onnx_runtime_meta(
+                self._net
+            )
         elif suffix in {".pt", ".pth"}:
             ckpt = _load_torch_checkpoint(self.locator_model_path)
             import torch
@@ -5490,12 +5910,15 @@ class TileLocatorBackend:
             state_dict = _extract_state_dict(ckpt)
             model = create_locator_cnn(base_channels=base_channels, fpn_channels=fpn_channels)
             model.load_state_dict(state_dict)
-            torch_dev = torch.device(self.device)
+            torch_dev, self.execution_provider, self.using_gpu = _resolve_torch_device(
+                self.device, torch
+            )
             model.to(torch_dev)
             model.eval()
             self._torch = torch
             self._torch_model = model
             self._torch_device = torch_dev
+            self.runtime_backend = "torch"
         else:
             raise ValueError(
                 f"Unsupported locator model extension '{suffix}': {self.locator_model_path}"
@@ -5509,6 +5932,7 @@ class TileLocatorBackend:
                 labels_path=labels_path,
                 device=self.device,
                 bad_threshold=self.bad_reject_thresh,
+                prefer_ort=self.prefer_ort,
             )
         else:
             self.tile_classifier = None
@@ -5521,8 +5945,13 @@ class TileLocatorBackend:
         nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
 
         if self._net is not None:
-            self._net.setInput(nchw)
-            raw_outs = self._net.forward(self._output_names) if self._output_names else [self._net.forward()]
+            if isinstance(self._net, _OrtOnnxNet):
+                raw_outs: Union[List[np.ndarray], np.ndarray] = self._net.run(
+                    nchw, self._output_names or None
+                )
+            else:
+                self._net.setInput(nchw)
+                raw_outs = self._net.forward(self._output_names) if self._output_names else [self._net.forward()]
             if not isinstance(raw_outs, (list, tuple)):
                 raw_outs = [raw_outs]
             hm_logits = box_pred = None
@@ -8041,9 +8470,10 @@ def analyze_mahjong_image(
         else None
     )
 
-    rivers: Dict[str, PlayerRiverResult] = {}
+    # Phase 1: 完成全部几何分割（牌河、手牌、副露），以便整桌统一批量分类
+    rivers_raw: Dict[str, List[dict]] = {}
+    v_bright = 0.0
     if recognize_rivers:
-        rivers_raw: Dict[str, List[dict]] = {}
         if has_compass:
             _, rivers_raw = segment_discard_rivers(
                 stage_bgr,
@@ -8051,7 +8481,6 @@ def analyze_mahjong_image(
                 tile_bg_mask=stage_face_mask,
                 warp_ctx=table_warp_ctx,
             )
-
         all_face_vs = [
             float(item["face_v"])
             for seat in RIVER_SEAT_ORDER
@@ -8059,11 +8488,80 @@ def analyze_mahjong_image(
         ]
         v_bright = float(np.percentile(all_face_vs, 90)) if all_face_vs else 0.0
 
+    hand_items: List[Tuple[Tuple[int, int, int, int], bool, np.ndarray]] = []
+    hand_bboxes_all: List[Tuple[int, int, int, int]] = []
+    if recognize_hand and (not from_screen or has_compass):
+        segmented = segment_bottom_hand_tiles(stage_bgr)
+        hand_bboxes_all = [bbox for bbox, _ in segmented]
+        for bbox, is_drawn in segmented:
+            x1, y1, x2, y2 = bbox
+            hand_items.append((bbox, is_drawn, stage_bgr[y1:y2, x1:x2]))
+
+    melds_raw: Dict[str, List[dict]] = {}
+    if recognize_melds:
+        melds_raw = (
+            segment_player_melds(
+                stage_bgr,
+                compass_quad=compass_quad,
+                hand_bboxes=(hand_bboxes_all if recognize_hand else None),
+                tile_face_mask=stage_face_mask,
+                warp_ctx=table_warp_ctx,
+            )
+            if has_compass
+            else {s: [] for s in RIVER_SEAT_ORDER}
+        )
+
+    # Phase 2: 收集整桌全部待分类切片（牌河 + 手牌 + 明面副露），支持批量前向时仅调用 1 次
+    river_crops: List[np.ndarray] = [
+        item["crop_bgr"]
+        for seat in RIVER_SEAT_ORDER
+        for item in rivers_raw.get(seat, [])
+    ] if recognize_rivers else []
+    hand_crops: List[np.ndarray] = [crop for _, _, crop in hand_items]
+    meld_crops: List[np.ndarray] = [
+        t_info["crop_bgr"]
+        for seat in RIVER_SEAT_ORDER
+        for slot in melds_raw.get(seat, [])
+        for t_info in slot["tiles"]
+        if not t_info["is_face_down"]
+    ] if recognize_melds else []
+
+    if hasattr(classifier, "classify_tiles_batch"):
+        all_crops = river_crops + hand_crops + meld_crops
+        all_preds: List[Tuple[str, float]] = (
+            list(classifier.classify_tiles_batch(all_crops, batch_size=16))  # type: ignore[attr-defined]
+            if all_crops
+            else []
+        )
+        n_river = len(river_crops)
+        n_hand = len(hand_crops)
+        river_preds = all_preds[:n_river]
+        hand_preds = all_preds[n_river:n_river + n_hand]
+        meld_preds = all_preds[n_river + n_hand:]
+    else:
+        river_preds = [
+            classifier.classify_tile(crop, is_low_res=True)  # type: ignore[attr-defined]
+            for crop in river_crops
+        ]
+        hand_preds = [
+            classifier.classify_tile(crop)  # type: ignore[attr-defined]
+            for crop in hand_crops
+        ]
+        meld_preds = [
+            classifier.classify_tile(crop, is_low_res=True)  # type: ignore[attr-defined]
+            for crop in meld_crops
+        ]
+
+    # Phase 3: 组装 rivers、detected_tiles 与 melds 结果
+    rivers: Dict[str, PlayerRiverResult] = {}
+    if recognize_rivers:
+        river_pred_idx = 0
         for seat in RIVER_SEAT_ORDER:
             seat_items = rivers_raw.get(seat, [])
             discard_tiles: List[DiscardTile] = []
             for item in seat_items:
-                code, conf = classifier.classify_tile(item["crop_bgr"], is_low_res=True)
+                code, conf = river_preds[river_pred_idx]
+                river_pred_idx += 1
                 is_tsumo = (v_bright >= 195.0) and (float(item["face_v"]) < 0.87 * v_bright)
                 discard_tiles.append(
                     DiscardTile(
@@ -8093,14 +8591,8 @@ def analyze_mahjong_image(
             )
 
     detected_tiles: List[DetectedTile] = []
-    hand_bboxes_all: List[Tuple[int, int, int, int]] = []
     if recognize_hand and (not from_screen or has_compass):
-        segmented = segment_bottom_hand_tiles(stage_bgr)
-        hand_bboxes_all = [bbox for bbox, _ in segmented]
-        for bbox, is_drawn in segmented:
-            x1, y1, x2, y2 = bbox
-            crop = stage_bgr[y1:y2, x1:x2]
-            code, conf = classifier.classify_tile(crop)
+        for (bbox, is_drawn, crop), (code, conf) in zip(hand_items, hand_preds):
             detected_tiles.append(
                 DetectedTile(
                     code=code,
@@ -8115,17 +8607,7 @@ def analyze_mahjong_image(
 
     melds: Dict[str, PlayerMeldsResult] = {}
     if recognize_melds:
-        melds_raw = (
-            segment_player_melds(
-                stage_bgr,
-                compass_quad=compass_quad,
-                hand_bboxes=(hand_bboxes_all if recognize_hand else None),
-                tile_face_mask=stage_face_mask,
-                warp_ctx=table_warp_ctx,
-            )
-            if has_compass
-            else {s: [] for s in RIVER_SEAT_ORDER}
-        )
+        meld_pred_idx = 0
         for seat in RIVER_SEAT_ORDER:
             slots = melds_raw.get(seat, [])
             for slot in slots:
@@ -8134,7 +8616,8 @@ def analyze_mahjong_image(
                     if t_info["is_face_down"]:
                         code, conf = "5z", 0.0
                     else:
-                        code, conf = classifier.classify_tile(t_info["crop_bgr"], is_low_res=True)
+                        code, conf = meld_preds[meld_pred_idx]
+                        meld_pred_idx += 1
                     classified_tiles.append(
                         MeldTile(
                             code=code,

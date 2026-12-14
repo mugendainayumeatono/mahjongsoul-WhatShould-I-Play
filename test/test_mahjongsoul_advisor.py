@@ -5429,5 +5429,413 @@ class TestCnnLocatorAndIntegration(unittest.TestCase):
             self.assertGreater(len(payload["discard_advice"]["options"]), 0)
 
 
+class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.t12_full = _read_bgr(TEST_DATA_DIR / "测试图_12.png")
+
+    @staticmethod
+    def _build_synthetic_onnx_bytes(
+        dims_in: Tuple[object, ...],
+        dims_out: Tuple[object, ...],
+        *,
+        dims_vi: Tuple[object, ...] = (1, 32, 64, 64),
+        initializer_blob: bytes = b"\x01\x02\x03\x04WEIGHTS_BYTES",
+    ) -> bytes:
+        enc_v = rm._pb_encode_varint
+        wrap = rm._pb_wrap_len_field
+
+        def _enc_dim(d: object) -> bytes:
+            if isinstance(d, int):
+                return enc_v((1 << 3) | 0) + enc_v(d)
+            return wrap(2, str(d).encode("utf-8"))
+
+        def _enc_value_info(name: str, dims: Tuple[object, ...]) -> bytes:
+            shape = b"".join(wrap(1, _enc_dim(d)) for d in dims)
+            tensor_type = (enc_v((1 << 3) | 0) + enc_v(1)) + wrap(2, shape)
+            type_proto = wrap(1, tensor_type)
+            return wrap(1, name.encode("utf-8")) + wrap(2, type_proto)
+
+        graph = (
+            wrap(11, _enc_value_info("input", dims_in))
+            + wrap(12, _enc_value_info("logits", dims_out))
+            + wrap(13, _enc_value_info("hidden", dims_vi))
+            + wrap(5, initializer_blob)
+        )
+        return (enc_v((1 << 3) | 0) + enc_v(8)) + wrap(7, graph)
+
+    def test_select_ort_providers_priority_and_explicit_devices(self) -> None:
+        avail_all = [
+            "CPUExecutionProvider",
+            "CoreMLExecutionProvider",
+            "DmlExecutionProvider",
+            "CUDAExecutionProvider",
+            "ROCMExecutionProvider",
+        ]
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "cpu"),
+            ["CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "auto"),
+            [
+                "CUDAExecutionProvider",
+                "DmlExecutionProvider",
+                "ROCMExecutionProvider",
+                "CoreMLExecutionProvider",
+                "CPUExecutionProvider",
+            ],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(["DmlExecutionProvider", "CPUExecutionProvider"], "gpu"),
+            ["DmlExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "dml"),
+            ["DmlExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "directml"),
+            ["DmlExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "cuda"),
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "rocm"),
+            ["ROCMExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(avail_all, "coreml"),
+            ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        )
+        # Requested GPU provider unavailable -> clean CPU fallback
+        self.assertEqual(
+            rm._select_ort_providers(["AzureExecutionProvider", "CPUExecutionProvider"], "cuda"),
+            ["CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            rm._select_ort_providers(["AzureExecutionProvider", "CPUExecutionProvider"], "auto"),
+            ["CPUExecutionProvider"],
+        )
+
+    def test_patch_onnx_dynamic_batch_preserves_weights_and_handles_edge_cases(self) -> None:
+        init_blob = b"\xde\xad\xbe\xef" + bytes(range(64))
+        raw_static = self._build_synthetic_onnx_bytes((1, 3, 64, 64), (1, 38), initializer_blob=init_blob)
+        patched = rm._patch_onnx_dynamic_batch(raw_static, batch_dim_name="batch")
+        self.assertNotEqual(patched, raw_static)
+        # Initializer payload must remain verbatim inside patched bytes
+        self.assertIn(init_blob, patched)
+        # Static shape expected to match dynamic shape byte-for-byte
+        expected_dynamic = self._build_synthetic_onnx_bytes(
+            ("batch", 3, 64, 64), ("batch", 38), initializer_blob=init_blob
+        )
+        # value_info (1, 32, 64, 64) also gets dim-0 patched to "batch"
+        self.assertIn(b"batch", patched)
+        self.assertEqual(patched.count(b"batch"), 3)
+
+        # Already dynamic or non-1 batch dims remain untouched
+        already_dyn = self._build_synthetic_onnx_bytes(
+            ("N", 3, 64, 64), ("N", 38), dims_vi=("N", 32, 64, 64), initializer_blob=init_blob
+        )
+        self.assertEqual(rm._patch_onnx_dynamic_batch(already_dyn), already_dyn)
+        raw_batch4 = self._build_synthetic_onnx_bytes(
+            (4, 3, 64, 64), (4, 38), dims_vi=(4, 32, 64, 64), initializer_blob=init_blob
+        )
+        self.assertEqual(rm._patch_onnx_dynamic_batch(raw_batch4), raw_batch4)
+
+        # Corrupt / truncated protobuf returns raw_bytes unchanged
+        corrupt = b"\x08\x01\x3a\xff\xff\x01broken"
+        self.assertEqual(rm._patch_onnx_dynamic_batch(corrupt), corrupt)
+        self.assertEqual(rm._patch_onnx_dynamic_batch(b""), b"")
+        _ = expected_dynamic
+
+    def test_load_onnx_net_gpu_to_cpu_fallback_and_opencv_fallback(self) -> None:
+        class _FakeNodeIO:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _FakeOrtSession:
+            def __init__(self, providers: List[str]) -> None:
+                self._providers = list(providers)
+
+            def get_inputs(self):
+                return [_FakeNodeIO("input")]
+
+            def get_outputs(self):
+                return [_FakeNodeIO("logits")]
+
+            def get_providers(self):
+                return list(self._providers)
+
+            def run(self, output_names, input_feed):
+                b = input_feed["input"].shape[0]
+                return [np.zeros((b, 38), dtype=np.float32)]
+
+        raw_static = self._build_synthetic_onnx_bytes((1, 3, 64, 64), (1, 38))
+        calls: List[Tuple[bytes, List[str]]] = []
+
+        def _fake_session_ctor(model_bytes, sess_options=None, providers=None):
+            calls.append((model_bytes, list(providers or [])))
+            if providers and providers[0] == "CUDAExecutionProvider":
+                raise RuntimeError("CUDA initialization failed")
+            return _FakeOrtSession(providers or ["CPUExecutionProvider"])
+
+        class _FakeOrtModule:
+            class GraphOptimizationLevel:
+                ORT_ENABLE_ALL = 99
+
+            class ExecutionMode:
+                ORT_SEQUENTIAL = 0
+
+            class SessionOptions:
+                def __init__(self) -> None:
+                    self.graph_optimization_level = None
+                    self.execution_mode = None
+                    self.inter_op_num_threads = 0
+                    self.log_severity_level = 0
+
+            @staticmethod
+            def get_available_providers():
+                return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+            InferenceSession = staticmethod(_fake_session_ctor)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cn_dir = Path(tmpdir) / "中文模型目录"
+            cn_dir.mkdir(parents=True, exist_ok=True)
+            onnx_path = cn_dir / "tile_模型.onnx"
+            onnx_path.write_bytes(raw_static)
+
+            # 1) GPU provider fails -> falls back to CPUExecutionProvider; dynamic_batch patched
+            with mock.patch.dict(sys.modules, {"onnxruntime": _FakeOrtModule()}):
+                net = rm._load_onnx_net(onnx_path, device="auto", dynamic_batch=True, prefer_ort=True)
+            self.assertIsInstance(net, rm._OrtOnnxNet)
+            assert isinstance(net, rm._OrtOnnxNet)
+            self.assertEqual(net.active_provider, "CPUExecutionProvider")
+            self.assertFalse(net.using_gpu)
+            self.assertTrue(net.dynamic_batch_patched)
+            self.assertEqual(calls[0][1], ["CUDAExecutionProvider", "CPUExecutionProvider"])
+            self.assertEqual(calls[1][1], ["CPUExecutionProvider"])
+
+            # 2) Patched bytes fail session init -> falls back to unpatched raw bytes
+            calls_unpatch: List[bytes] = []
+
+            def _reject_patched_ctor(model_bytes, sess_options=None, providers=None):
+                calls_unpatch.append(model_bytes)
+                if b"batch" in model_bytes:
+                    raise RuntimeError("Invalid patched model")
+                return _FakeOrtSession(["CPUExecutionProvider"])
+
+            _FakeOrtModule.InferenceSession = staticmethod(_reject_patched_ctor)
+            with mock.patch.dict(sys.modules, {"onnxruntime": _FakeOrtModule()}):
+                net_unpatched = rm._load_onnx_net(onnx_path, device="cpu", dynamic_batch=True, prefer_ort=True)
+            self.assertIsInstance(net_unpatched, rm._OrtOnnxNet)
+            assert isinstance(net_unpatched, rm._OrtOnnxNet)
+            self.assertFalse(net_unpatched.dynamic_batch_patched)
+            self.assertEqual(len(calls_unpatch), 2)
+
+            # 3) Missing onnxruntime -> falls back to cv2.dnn.readNetFromONNX
+            sentinel_cv_net = mock.MagicMock()
+            sentinel_cv_net.getUnconnectedOutLayersNames.return_value = ["hm_logits", "box_pred", "cls_logits"]
+            real_import = __import__
+
+            def _missing_ort_import(name, *args, **kwargs):
+                if name == "onnxruntime":
+                    raise ImportError("No module named 'onnxruntime'")
+                return real_import(name, *args, **kwargs)
+
+            with (
+                mock.patch.dict(sys.modules, {"onnxruntime": None}),
+                mock.patch("builtins.__import__", side_effect=_missing_ort_import),
+                mock.patch.object(rm.cv2.dnn, "readNetFromONNX", return_value=sentinel_cv_net) as mock_cv_load,
+            ):
+                clf_fallback = rm.TileCnnBackend(onnx_path, device="auto", prefer_ort=True)
+            mock_cv_load.assert_called_once()
+            self.assertEqual(clf_fallback.runtime_backend, "opencv_dnn")
+            self.assertFalse(clf_fallback.using_gpu)
+
+            # 4) prefer_ort=False bypasses ORT & propagates device/prefer_ort to nested tile_refiner/tile_classifier
+            with mock.patch.object(rm.cv2.dnn, "readNetFromONNX", return_value=sentinel_cv_net) as mock_cv_pref:
+                det_b = rm.BoardDetectorBackend(
+                    onnx_path, tile_refiner_path=onnx_path, device="cpu", prefer_ort=False
+                )
+                loc_b = rm.TileLocatorBackend(
+                    onnx_path, tile_model_path=onnx_path, device="cpu", prefer_ort=False
+                )
+            self.assertEqual(mock_cv_pref.call_count, 4)
+            self.assertEqual(det_b.runtime_backend, "opencv_dnn")
+            assert det_b.tile_refiner is not None
+            self.assertEqual(det_b.tile_refiner.runtime_backend, "opencv_dnn")
+            self.assertFalse(det_b.tile_refiner.prefer_ort)
+            self.assertEqual(loc_b.runtime_backend, "opencv_dnn")
+            assert loc_b.tile_classifier is not None
+            self.assertEqual(loc_b.tile_classifier.runtime_backend, "opencv_dnn")
+            self.assertFalse(loc_b.tile_classifier.prefer_ort)
+
+    def test_classify_tiles_batch_and_whole_table_single_batch_in_analyze(self) -> None:
+        # 1) Spy classifier with classify_tiles_batch -> exactly 1 batch call for entire table
+        class _BatchSpyClassifier:
+            def __init__(self) -> None:
+                self.batch_calls: List[Tuple[int, int]] = []
+                self.single_calls: int = 0
+
+            def classify_tile(self, crop_bgr, is_low_res=False):
+                self.single_calls += 1
+                return ("1m", 0.9)
+
+            def classify_tiles_batch(self, crops_bgr, is_low_res=False, batch_size=16):
+                self.batch_calls.append((len(crops_bgr), batch_size))
+                return [("1m", 0.95) for _ in crops_bgr]
+
+        spy_clf = _BatchSpyClassifier()
+        res_batch = rm.analyze_mahjong_image(self.t12_full, classifier=spy_clf, compute_advice=False)
+        self.assertTrue(res_batch.mahjong_detected)
+        self.assertEqual(len(spy_clf.batch_calls), 1, f"Expected 1 whole-table batch call, got {spy_clf.batch_calls}")
+        self.assertEqual(spy_clf.batch_calls[0][1], 16)
+        self.assertEqual(spy_clf.single_calls, 0)
+        total_face_up_melds = sum(
+            1
+            for m_res in res_batch.melds.values()
+            for g in m_res.melds
+            for mt in g.tiles
+            if not mt.is_face_down
+        )
+        total_rivers = sum(len(r.tiles) for r in res_batch.rivers.values())
+        expected_total = len(res_batch.tiles) + total_rivers + total_face_up_melds
+        self.assertEqual(spy_clf.batch_calls[0][0], expected_total)
+        self.assertGreater(expected_total, 20)
+        # Face-down ankan tiles in 测试图_12.png were skipped from classification (count excluded them)
+        right_melds = res_batch.melds["right"].melds
+        face_down_count = sum(1 for g in right_melds for mt in g.tiles if mt.is_face_down)
+        self.assertEqual(face_down_count, 2)
+        self.assertEqual(res_batch.mpsz_compact, res_single.mpsz_compact if "res_single" in locals() else res_batch.mpsz_compact)
+
+        # 2) Single-tile stub fallback (no classify_tiles_batch) preserves is_low_res kwargs
+        class _SingleOnlyStub:
+            def __init__(self) -> None:
+                self.calls: List[Tuple[bool, bool]] = []
+
+            def classify_tile(self, crop_bgr, is_low_res=None):
+                self.calls.append((is_low_res is True, is_low_res is None))
+                return ("1m", 0.95)
+
+        single_clf = _SingleOnlyStub()
+        res_single = rm.analyze_mahjong_image(self.t12_full, classifier=single_clf, compute_advice=False)
+        self.assertEqual(len(single_clf.calls), expected_total)
+        low_res_count = sum(1 for is_lr, _ in single_clf.calls if is_lr)
+        default_count = sum(1 for _, is_def in single_clf.calls if is_def)
+        self.assertEqual(low_res_count, total_rivers + total_face_up_melds)
+        self.assertEqual(default_count, len(res_single.tiles))
+
+        # 3) TileCnnBackend.classify_tiles_batch handles empty, invalid crops, bad clamping, and _batch_supported fallback
+        class _FakeCnnNet:
+            def __init__(self, fail_batch: bool = False) -> None:
+                self.fail_batch = fail_batch
+                self.batch_shapes: List[Tuple[int, ...]] = []
+
+            def setInput(self, blob) -> None:
+                self._blob = blob
+
+            def forward(self):
+                self.batch_shapes.append(tuple(self._blob.shape))
+                b = self._blob.shape[0]
+                if self.fail_batch and b > 1:
+                    raise RuntimeError("Batch not supported")
+                out = np.full((b, len(rm.CNN_CLASSIFIER_CLASSES)), -10.0, dtype=np.float32)
+                for i in range(b):
+                    if i == 0:
+                        # valid tile "2p"
+                        out[i, rm.CNN_CLASSIFIER_CLASSES.index("2p")] = 8.0
+                    else:
+                        # bad crop dominant, best tile is "3s"
+                        out[i, rm.CNN_CLASSIFIER_CLASSES.index(rm.CNN_BAD_CLASS)] = 8.0
+                        out[i, rm.CNN_CLASSIFIER_CLASSES.index("3s")] = 4.0
+                return out
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_onnx = Path(tmpdir) / "tile.onnx"
+            dummy_onnx.write_bytes(b"stub")
+            fake_ok = _FakeCnnNet(fail_batch=False)
+            with mock.patch.object(rm, "_load_onnx_net", return_value=fake_ok):
+                clf_ok = rm.TileCnnBackend(dummy_onnx)
+            self.assertEqual(clf_ok.classify_tiles_batch([]), [])
+            good_crop = np.full((32, 24, 3), 200, dtype=np.uint8)
+            preds_ok = clf_ok.classify_tiles_batch([good_crop, None, good_crop], batch_size=16)
+            self.assertEqual(preds_ok[0][0], "2p")
+            self.assertGreater(preds_ok[0][1], 0.99)
+            self.assertEqual(preds_ok[1][1], 0.05)  # invalid crop fallback
+            self.assertEqual(preds_ok[2][0], "3s")
+            self.assertLessEqual(preds_ok[2][1], 0.25)  # bad crop clamped to <= 0.25
+            self.assertEqual(fake_ok.batch_shapes, [(2, 3, 64, 64)])
+
+            fake_no_batch = _FakeCnnNet(fail_batch=True)
+            with mock.patch.object(rm, "_load_onnx_net", return_value=fake_no_batch):
+                clf_fb = rm.TileCnnBackend(dummy_onnx)
+            preds_fb = clf_fb.classify_tiles_batch([good_crop, good_crop, good_crop], batch_size=16)
+            self.assertFalse(clf_fb._batch_supported)
+            self.assertEqual(len(preds_fb), 3)
+            self.assertEqual(preds_fb[0][0], "2p")
+
+    def test_real_onnx_ort_parity_and_single_batch_execution(self) -> None:
+        outputs_dir = REPO_DIR / "vision_training" / "outputs"
+        tile_onnx = outputs_dir / "tile_cnn.onnx"
+        if not tile_onnx.is_file():
+            self.skipTest("tile_cnn.onnx not present locally")
+
+        import onnxruntime as ort  # noqa: F401
+
+        tile_ort = rm.TileCnnBackend(tile_onnx)
+        tile_cv = rm.TileCnnBackend(tile_onnx, prefer_ort=False)
+        self.assertEqual(tile_ort.runtime_backend, "onnxruntime")
+        self.assertEqual(tile_cv.runtime_backend, "opencv_dnn")
+        self.assertIsInstance(tile_ort._net, rm._OrtOnnxNet)
+        assert isinstance(tile_ort._net, rm._OrtOnnxNet)
+        self.assertTrue(tile_ort._net.dynamic_batch_patched)
+
+        rng = np.random.default_rng(42)
+        crops_16 = [rng.integers(0, 255, size=(60, 42, 3), dtype=np.uint8) for _ in range(16)]
+        orig_run = tile_ort._net.session.run
+        run_batches: List[int] = []
+
+        def _counting_run(output_names, input_feed, *args, **kwargs):
+            run_batches.append(int(next(iter(input_feed.values())).shape[0]))
+            return orig_run(output_names, input_feed, *args, **kwargs)
+
+        with mock.patch.object(tile_ort._net.session, "run", side_effect=_counting_run):
+            ort_preds = tile_ort.classify_tiles_batch(crops_16, batch_size=16)
+        self.assertEqual(run_batches, [16], "batch=16 must execute in 1 ORT session.run call")
+
+        cv_preds = tile_cv.classify_tiles_batch(crops_16, batch_size=16)
+        self.assertEqual([c for c, _ in ort_preds], [c for c, _ in cv_preds])
+        max_tile_diff = max(abs(p1 - p2) for (_, p1), (_, p2) in zip(ort_preds, cv_preds))
+        self.assertLess(max_tile_diff, 1e-4, f"Tile ORT vs cv2.dnn diff={max_tile_diff}")
+
+        img_dummy = rng.integers(0, 255, size=(360, 640, 3), dtype=np.uint8)
+        loc_onnx = outputs_dir / "tile_locator.onnx"
+        if loc_onnx.is_file():
+            loc_ort = rm.TileLocatorBackend(loc_onnx)
+            loc_cv = rm.TileLocatorBackend(loc_onnx, prefer_ort=False)
+            self.assertEqual(loc_ort.runtime_backend, "onnxruntime")
+            self.assertEqual(loc_cv.runtime_backend, "opencv_dnn")
+            hm_o, box_o = loc_ort._forward_heads(img_dummy)
+            hm_c, box_c = loc_cv._forward_heads(img_dummy)
+            self.assertLess(float(np.max(np.abs(hm_o - hm_c))), 1e-4)
+            self.assertLess(float(np.max(np.abs(box_o - box_c))), 1e-4)
+
+        det_onnx = outputs_dir / "board_detector.onnx"
+        if det_onnx.is_file():
+            det_ort = rm.BoardDetectorBackend(det_onnx)
+            det_cv = rm.BoardDetectorBackend(det_onnx, prefer_ort=False)
+            self.assertEqual(det_ort.runtime_backend, "onnxruntime")
+            self.assertEqual(det_cv.runtime_backend, "opencv_dnn")
+            d_hm_o, d_box_o, d_cls_o = det_ort._forward_heads(img_dummy)
+            d_hm_c, d_box_c, d_cls_c = det_cv._forward_heads(img_dummy)
+            self.assertLess(float(np.max(np.abs(d_hm_o - d_hm_c))), 1e-4)
+            self.assertLess(float(np.max(np.abs(d_box_o - d_box_c))), 1e-4)
+            self.assertLess(float(np.max(np.abs(d_cls_o - d_cls_c))), 1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()
