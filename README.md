@@ -94,6 +94,8 @@ pip install -r requirements.txt
 
 ## 命令行参数一览
 
+每次识别均会统一完整识别并报告**下部手牌、四家牌河与四家副露**三个区域（始终执行全桌三区识别）。
+
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--window <关键字>` | `"雀魂麻将"` | 通过 WGC 零入侵捕获的窗口标题关键字 |
@@ -105,9 +107,6 @@ pip install -r requirements.txt
 | `--top-k <数量>` | `5` | 切牌建议最多展示前 `K` 个候选（`>= 1`） |
 | `--no-advice` | 关闭 | 关闭向听数与切牌建议计算及输出 |
 | `--cn` / `--chinese` | 关闭 | 在手牌与牌河报告中附加中文牌面说明 |
-| `--no-hand` | 关闭 | 跳过下部手牌识别 |
-| `--no-rivers` | 关闭 | 跳过四家牌河识别 |
-| `--no-melds` | 关闭 | 跳过四家副露识别 |
 | `--save` | 关闭 | 同时保存原始截图（`*_raw.png`）、检测框标注图（`*_debug.png`）与检测框坐标数据（`*_boxes.txt`），自动附加时间戳与序号防重名覆盖 |
 | `--debug-dir <目录>` | `debug_output` | 调试图像保存目录 |
 | `--save-tiles` | 关闭 | 将手牌、四家牌河与四家副露可见牌面按 MPSZ 分类导出为正立 BGR PNG 切片 |
@@ -115,6 +114,11 @@ pip install -r requirements.txt
 | `--no-glare-debounce` | 关闭 | 关闭截屏高光遮挡检测与自动重截防抖（默认开启） |
 | `--glare-retries <次数>` | `5` | 检测到高光遮挡时的最大重截次数 |
 | `--glare-delay <秒>` | `0.12` | 高光防抖相邻两次重截的等待间隔 |
+| `--cnn-model <路径>` | 无 | 可选：使用训练好的单牌 CNN 模型（`.onnx` / `.pt`）替代传统分类器（Hybrid 模式与两阶段 Locator 模式均以默认 `batch_size=32` 合并整桌手牌、牌河与副露单池批量前向推理，详见 [vision_training/README.md](vision_training/README.md)） |
+| `--locator-model <路径>` | 无 | 可选：使用训练好的牌位定位模型（`.onnx` / `.pt`），须配合 `--cnn-model` 启用两阶段结构化识别 |
+| `--locator-score-thresh <阈值>` | `0.35` | 配合 `--locator-model` 使用，定位热力图峰值阈值 |
+| `--locator-nms-iou <阈值>` | `0.45` | 配合 `--locator-model` 使用，定位候选框 NMS IoU 阈值 |
+| `--locator-bad-thresh <阈值>` | `0.55` | 配合 `--locator-model` 使用，单牌分类器拒绝 `bad` 误检的概率阈值 |
 
 ---
 

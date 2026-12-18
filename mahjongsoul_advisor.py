@@ -28,6 +28,7 @@ import argparse
 import ctypes
 from functools import lru_cache
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -1575,7 +1576,10 @@ def _fill_interior_holes(mask_u8: np.ndarray, max_hole_area: Optional[int] = Non
     return cv2.bitwise_or(mask_u8, holes)
 
 
-def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, int, int, int], bool]]:
+def segment_bottom_hand_tiles(
+    stage_bgr: np.ndarray,
+    stage_hsv: Optional[np.ndarray] = None,
+) -> List[Tuple[Tuple[int, int, int, int], bool]]:
     """
     在 16:9 游戏画面下部定位并分割玩家立牌手牌。
     返回列表: [((x1, y1, x2, y2), is_drawn_tile), ...]，坐标相对于 stage_bgr。
@@ -1589,7 +1593,11 @@ def segment_bottom_hand_tiles(stage_bgr: np.ndarray) -> List[Tuple[Tuple[int, in
     roi = stage_bgr[ry1:ry2, rx1:rx2]
     rh, rw = roi.shape[:2]
 
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hsv = (
+        stage_hsv[ry1:ry2, rx1:rx2]
+        if (stage_hsv is not None and stage_hsv.shape[:2] == (sh, sw))
+        else cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    )
     lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB)
     H_ch, S_ch, V_ch = cv2.split(hsv)
     L_ch = lab[:, :, 0]
@@ -2514,7 +2522,7 @@ class _TableWarpContext:
     H_mat: np.ndarray
     H_inv: np.ndarray
     warped_bgr: np.ndarray
-    warped_face: np.ndarray
+    warped_face: Optional[np.ndarray]
     canvas_size: int = 2400
     square_size: float = 360.0
     center: float = 1200.0
@@ -2525,8 +2533,9 @@ def _build_table_warp_context(
     compass_quad: np.ndarray,
     tile_face_mask: Optional[np.ndarray] = None,
     canvas_size: int = 2400,
+    include_face_mask: bool = True,
 ) -> Optional[_TableWarpContext]:
-    """构建牌河与副露共用的单应性透视画布与白底掩码"""
+    """构建牌河与副露共用的单应性透视画布与可选白底掩码"""
     S = 360.0
     C = float(canvas_size) * 0.5
     dst_sq = np.array(
@@ -2544,9 +2553,11 @@ def _build_table_warp_context(
     except np.linalg.LinAlgError:
         return None
 
-    face_mask = tile_face_mask if tile_face_mask is not None else _build_river_tile_face_mask(stage_bgr)
     warped_bgr = cv2.warpPerspective(stage_bgr, H_mat, (canvas_size, canvas_size), flags=cv2.INTER_CUBIC)
-    warped_face = cv2.warpPerspective(face_mask, H_mat, (canvas_size, canvas_size), flags=cv2.INTER_NEAREST)
+    warped_face: Optional[np.ndarray] = None
+    if include_face_mask:
+        face_mask = tile_face_mask if tile_face_mask is not None else _build_river_tile_face_mask(stage_bgr)
+        warped_face = cv2.warpPerspective(face_mask, H_mat, (canvas_size, canvas_size), flags=cv2.INTER_NEAREST)
     return _TableWarpContext(
         compass_quad=compass_quad,
         H_mat=H_mat,
@@ -2613,7 +2624,13 @@ def segment_discard_rivers(
     pad = (warp_ctx.canvas_size - CANVAS) // 2
     H_inv = warp_ctx.H_inv
     warped = warp_ctx.warped_bgr[pad:pad + CANVAS, pad:pad + CANVAS] if pad > 0 else warp_ctx.warped_bgr
-    w_tile = warp_ctx.warped_face[pad:pad + CANVAS, pad:pad + CANVAS] if pad > 0 else warp_ctx.warped_face
+    raw_warped_face = warp_ctx.warped_face
+    if raw_warped_face is None:
+        face_mask = tile_bg_mask if tile_bg_mask is not None else _build_river_tile_face_mask(stage_bgr)
+        raw_warped_face = cv2.warpPerspective(
+            face_mask, warp_ctx.H_mat, (warp_ctx.canvas_size, warp_ctx.canvas_size), flags=cv2.INTER_NEAREST
+        )
+    w_tile = raw_warped_face[pad:pad + CANVAS, pad:pad + CANVAS] if pad > 0 else raw_warped_face
     w_solid = cv2.morphologyEx(w_tile, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
     # 限制最大填洞面积 (~2.5 张牌)，防止桌面闭合反光线围成的整块桌布背景被误填成虚假第 3 排牌河
     w_solid = _fill_interior_holes(w_solid, max_hole_area=int(round(0.12 * S * S)))
@@ -2933,9 +2950,13 @@ def segment_discard_rivers(
     return compass_quad, rivers_raw
 
 
-def _build_tile_back_mask(stage_bgr: np.ndarray) -> np.ndarray:
+def _build_tile_back_mask(
+    stage_bgr: np.ndarray,
+    hsv: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """构建雀魂青绿色牌背二值掩码（用于暗杠两端扣放牌检测），排除蓝色桌布底色"""
-    hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
+    if hsv is None:
+        hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
     b = stage_bgr[:, :, 0].astype(np.int16)
     g = stage_bgr[:, :, 1].astype(np.int16)
     r = stage_bgr[:, :, 2].astype(np.int16)
@@ -3033,6 +3054,7 @@ def segment_player_melds(
     hand_bboxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     tile_face_mask: Optional[np.ndarray] = None,
     warp_ctx: Optional[_TableWarpContext] = None,
+    stage_hsv: Optional[np.ndarray] = None,
 ) -> Dict[str, List[Dict[str, object]]]:
     """
     利用桌央场风记分盘单应性校正，在四家各自正交坐标系下检测并切分副露槽位。
@@ -3062,13 +3084,23 @@ def segment_player_melds(
     H_mat = warp_ctx.H_mat
     H_inv = warp_ctx.H_inv
 
-    stage_back_mask = _build_tile_back_mask(stage_bgr)
+    stage_back_mask = _build_tile_back_mask(stage_bgr, hsv=stage_hsv)
 
     # 先擦除下部手牌立牌区域的掩码，避免立牌误渗入自家或上家(left)副露角落
     if hand_bboxes is None:
-        hand_bboxes = [bbox for bbox, _ in segment_bottom_hand_tiles(stage_bgr)]
+        hand_bboxes = [bbox for bbox, _ in segment_bottom_hand_tiles(stage_bgr, stage_hsv=stage_hsv)]
     warped_bgr = warp_ctx.warped_bgr
-    warped_face = warp_ctx.warped_face.copy() if hand_bboxes else warp_ctx.warped_face
+    raw_warped_face = warp_ctx.warped_face
+    if raw_warped_face is None:
+        face_mask = (
+            tile_face_mask
+            if tile_face_mask is not None
+            else _build_river_tile_face_mask(stage_bgr, hsv=stage_hsv)
+        )
+        raw_warped_face = cv2.warpPerspective(
+            face_mask, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_NEAREST
+        )
+    warped_face = raw_warped_face.copy() if hand_bboxes else raw_warped_face
     for hx1, hy1, hx2, hy2 in hand_bboxes:
         px1 = max(0, int(hx1) - 4)
         py1 = max(0, int(hy1) - 4)
@@ -4518,6 +4550,7 @@ CNN_TILE_CLASSES: Tuple[str, ...] = (
 CNN_BAD_CLASS: str = "bad"
 CNN_CLASSIFIER_CLASSES: Tuple[str, ...] = CNN_TILE_CLASSES + (CNN_BAD_CLASS,)
 CNN_TILE_INPUT_SIZE: int = 64
+CNN_TILE_DEFAULT_BATCH_SIZE: int = 32
 CNN_DETECTOR_INPUT_SIZE: int = 640
 CNN_DETECTOR_STRIDE: int = 4
 CNN_LOCATOR_INPUT_SIZE: int = 640
@@ -5525,7 +5558,9 @@ class TileCnnBackend:
         return _cnn_softmax(logits)
 
     def _forward_probs_batch(
-        self, crops_bgr: Sequence[np.ndarray], batch_size: int = 16
+        self,
+        crops_bgr: Sequence[np.ndarray],
+        batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
     ) -> List[np.ndarray]:
         """批量前向推理多个牌面切片（若底层 ONNX 拒绝 batch>1 自动无缝回退逐张前向）。"""
         if not crops_bgr:
@@ -5602,7 +5637,9 @@ class TileCnnBackend:
         return self._summarize_probs(self._forward_probs(crop_bgr))
 
     def _predict_probs_summary_batch(
-        self, crops_bgr: Sequence[Optional[np.ndarray]], batch_size: int = 16
+        self,
+        crops_bgr: Sequence[Optional[np.ndarray]],
+        batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
     ) -> List[Tuple[str, float, float, str, float, bool]]:
         """批量预测多张切片的概率摘要，跳过无效切片并保持索引一一对应。"""
         fallback_tile = self.labels[self._tile_indices[0]] if self._tile_indices else "5z"
@@ -5639,7 +5676,7 @@ class TileCnnBackend:
         self,
         crops_bgr: Sequence[Optional[np.ndarray]],
         is_low_res: bool = False,
-        batch_size: int = 16,
+        batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
     ) -> List[Tuple[str, float]]:
         """批量分类多张牌面切片，返回与输入等长的 [(tile_code, confidence), ...]。"""
         _ = is_low_res
@@ -5653,6 +5690,37 @@ class TileCnnBackend:
             else:
                 results.append((best_tile, best_tile_prob))
         return results
+
+
+def _call_predict_probs_summary_batch(
+    classifier: object,
+    crops: Sequence[Optional[np.ndarray]],
+    batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
+) -> List[Tuple[str, float, float, str, float, bool]]:
+    """调用分类器的 _predict_probs_summary_batch，显式传递 batch_size 并兼容仅接收单参数的测试桩。"""
+    if (
+        isinstance(TileCnnBackend, type)
+        and isinstance(classifier, TileCnnBackend)
+        and "_predict_probs_summary_batch" not in getattr(classifier, "__dict__", {})
+        and type(classifier)._predict_probs_summary_batch is TileCnnBackend._predict_probs_summary_batch
+    ):
+        return classifier._predict_probs_summary_batch(crops, batch_size=batch_size)
+    fn = classifier._predict_probs_summary_batch  # type: ignore[attr-defined]
+    accepts_batch_size = False
+    try:
+        sig = inspect.signature(fn)
+        for param in sig.parameters.values():
+            if (
+                (param.name == "batch_size" and param.kind != inspect.Parameter.POSITIONAL_ONLY)
+                or param.kind == inspect.Parameter.VAR_KEYWORD
+            ):
+                accepts_batch_size = True
+                break
+    except (TypeError, ValueError):
+        accepts_batch_size = True
+    if accepts_batch_size:
+        return list(fn(crops, batch_size=batch_size))
+    return list(fn(crops))
 
 
 class BoardDetectorBackend:
@@ -5801,6 +5869,7 @@ class BoardDetectorBackend:
         img_bgr: np.ndarray,
         score_thresh: Optional[float] = None,
         nms_iou: Optional[float] = None,
+        batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
     ) -> List[TileDetection]:
         """检测并识别输入截图中的全部可见麻将牌。"""
         if img_bgr is None or img_bgr.size == 0:
@@ -5833,7 +5902,9 @@ class BoardDetectorBackend:
             crop = img_bgr[iy1:iy2, ix1:ix2]
             crops.append(crop if (crop.shape[0] >= 4 and crop.shape[1] >= 4) else None)
 
-        summaries = self.tile_refiner._predict_probs_summary_batch(crops)
+        summaries = _call_predict_probs_summary_batch(
+            self.tile_refiner, crops, batch_size=batch_size
+        )
         refined: List[TileDetection] = []
         for det, crop, (_, _, bad_prob, best_tile, tile_prob, _) in zip(detections, crops, summaries):
             if crop is None or bad_prob >= self.bad_reject_thresh:
@@ -6009,6 +6080,7 @@ class TileLocatorBackend:
         img_bgr: np.ndarray,
         score_thresh: Optional[float] = None,
         nms_iou: Optional[float] = None,
+        batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
     ) -> List[TileDetection]:
         """两阶段扁平检测：先定位牌框，再调用单牌分类器识别牌面并过滤 `bad` 误检。"""
         if img_bgr is None or img_bgr.size == 0:
@@ -6041,7 +6113,9 @@ class TileLocatorBackend:
             crop = img_bgr[iy1:iy2, ix1:ix2]
             crops.append(crop if (crop.shape[0] >= 4 and crop.shape[1] >= 4) else None)
 
-        summaries = self.tile_classifier._predict_probs_summary_batch(crops)
+        summaries = _call_predict_probs_summary_batch(
+            self.tile_classifier, crops, batch_size=batch_size
+        )
         detections: List[TileDetection] = []
         for b, crop, (_, _, bad_prob, best_tile, tile_prob, _) in zip(boxes, crops, summaries):
             if crop is None or bad_prob >= self.bad_reject_thresh:
@@ -7386,12 +7460,15 @@ def _classify_crops_with_backend(
     bad_reject_thresh: float,
     *,
     is_low_res: bool = False,
+    batch_size: int = CNN_TILE_DEFAULT_BATCH_SIZE,
 ) -> List[Tuple[str, float, float, bool]]:
     """统一调用 TileCnnBackend / RiichiTileClassifier / 自定义分类器桩，返回 [(code, conf, bad_prob, is_bad), ...]。"""
     if not crops:
         return []
     if hasattr(classifier, "_predict_probs_summary_batch"):
-        summaries = classifier._predict_probs_summary_batch(crops)  # type: ignore[attr-defined]
+        summaries = _call_predict_probs_summary_batch(
+            classifier, crops, batch_size=batch_size
+        )
         out_batch: List[Tuple[str, float, float, bool]] = []
         for crop, (_, _, bad_prob, best_tile, tile_prob, _) in zip(crops, summaries):
             invalid = crop is None or crop.size == 0 or crop.shape[0] < 4 or crop.shape[1] < 4
@@ -7555,27 +7632,31 @@ def _select_locator_hand_candidates(
     return deduped, ref_h, y_top_med, y_bot_med
 
 
-def _build_locator_hand_tiles(
+def _prepare_locator_hand_crops(
     stage_bgr: np.ndarray,
     boxes: Sequence[Tuple[int, int, int, int, float]],
     hand_indices: Sequence[int],
-    ref_h: float,
-    y_top_med: float,
-    classifier: object,
-    bad_reject_thresh: float,
-    collect_tile_crops: bool,
-) -> List[DetectedTile]:
-    """对定位到的手牌候选框执行分类、去 bad 与第 14 张摸牌间距/抬起判定。"""
-    if not hand_indices:
-        return []
+) -> List[Optional[np.ndarray]]:
+    """提取定位到的手牌候选框原图切片，供整桌统一批量分类。"""
     crops: List[Optional[np.ndarray]] = []
     for idx in hand_indices:
         x1, y1, x2, y2, _ = boxes[idx]
         crops.append(stage_bgr[y1:y2, x1:x2])
+    return crops
 
-    preds = _classify_crops_with_backend(
-        classifier, crops, bad_reject_thresh=bad_reject_thresh, is_low_res=False
-    )
+
+def _assemble_locator_hand_tiles(
+    boxes: Sequence[Tuple[int, int, int, int, float]],
+    hand_indices: Sequence[int],
+    crops: Sequence[Optional[np.ndarray]],
+    preds: Sequence[Tuple[str, float, float, bool]],
+    ref_h: float,
+    y_top_med: float,
+    collect_tile_crops: bool,
+) -> List[DetectedTile]:
+    """根据手牌分类结果执行去 bad 过滤与第 14 张摸牌间距/抬起判定。"""
+    if not hand_indices:
+        return []
 
     kept: List[Tuple[Tuple[int, int, int, int], str, float, np.ndarray]] = []
     for idx, crop, (code, conf, _bad_p, is_bad) in zip(hand_indices, crops, preds):
@@ -7611,16 +7692,13 @@ def _build_locator_hand_tiles(
     return detected
 
 
-def _build_locator_rivers(
+def _prepare_locator_river_items(
     stage_bgr: np.ndarray,
     warp_ctx: _TableWarpContext,
     boxes: Sequence[Tuple[int, int, int, int, float]],
     used_indices: set[int],
-    classifier: object,
-    bad_reject_thresh: float,
-    collect_tile_crops: bool,
-) -> Dict[str, PlayerRiverResult]:
-    """将定位框映射到四家牌河，完成分行排序、立直横置判定、正立裁剪分类与模切明暗检测。"""
+) -> List[Dict[str, object]]:
+    """将定位框映射到四家牌河，完成分行排序、立直横置判定与正立裁剪（不调用分类器）。"""
     canvas = warp_ctx.canvas_size
     center = warp_ctx.center
     sq = warp_ctx.square_size
@@ -7753,12 +7831,15 @@ def _build_locator_rivers(
                     "face_v": face_v,
                 }
             )
+    return prepared_items
 
-    crops_all = [it["crop_bgr"] for it in prepared_items]
-    preds = _classify_crops_with_backend(
-        classifier, crops_all, bad_reject_thresh=bad_reject_thresh, is_low_res=True  # type: ignore[arg-type]
-    )
 
+def _assemble_locator_rivers(
+    prepared_items: Sequence[Dict[str, object]],
+    preds: Sequence[Tuple[str, float, float, bool]],
+    collect_tile_crops: bool,
+) -> Dict[str, PlayerRiverResult]:
+    """根据四家牌河分类结果过滤 bad、判定模切明暗并组装 PlayerRiverResult。"""
     surviving_by_seat: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
     all_face_vs: List[float] = []
     for it, (code, conf, _bad_p, is_bad) in zip(prepared_items, preds):
@@ -7832,8 +7913,9 @@ def _probe_flank_ankan_back_slot(
     patch = _slice_rotated_roi(warp_ctx.warped_bgr, rot_code, wy1, wy2, wx1, wx2)
     if patch.size == 0:
         return None
-    back_frac = float((_build_tile_back_mask(patch) > 0).mean())
-    face_frac = float((_build_river_tile_face_mask(patch) > 0).mean())
+    patch_hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    back_frac = float((_build_tile_back_mask(patch, hsv=patch_hsv) > 0).mean())
+    face_frac = float((_build_river_tile_face_mask(patch, hsv=patch_hsv) > 0).mean())
     if back_frac < 0.22 or face_frac >= 0.40:
         return None
     quad_s, bbox_s = _project_warped_rect_to_stage(
@@ -7926,17 +8008,13 @@ def _synthesize_missing_ankan_backs(
     return out_slots
 
 
-def _build_locator_melds(
+def _prepare_locator_meld_slots(
     stage_bgr: np.ndarray,
     warp_ctx: _TableWarpContext,
     boxes: Sequence[Tuple[int, int, int, int, float]],
     used_indices: set[int],
-    classifier: object,
-    bad_reject_thresh: float,
-    collect_tile_crops: bool,
-) -> Dict[str, PlayerMeldsResult]:
-    """将剩余定位框映射到四家副露带，识别横置/加杠叠牌/暗杠牌背，并复用 _group_meld_slots 动态规划分组。"""
-    sh, sw = stage_bgr.shape[:2]
+) -> Tuple[Dict[str, List[Dict[str, object]]], List[Optional[np.ndarray]]]:
+    """将剩余定位框映射到四家副露带，识别横置/加杠叠牌并提取正立切片（不调用分类器）。"""
     canvas = warp_ctx.canvas_size
     center = warp_ctx.center
     sq = warp_ctx.square_size
@@ -7979,12 +8057,8 @@ def _build_locator_melds(
             )
 
     seat_meta = {s: (rot_code, south) for s, rot_code, south in _LOCATOR_SEAT_CONFIGS}
-    melds: Dict[str, PlayerMeldsResult] = {}
-
-    # 收集待分类的所有副露单张以支持整帧批量推理
     seat_slot_specs: Dict[str, List[Dict[str, object]]] = {s: [] for s in RIVER_SEAT_ORDER}
-    all_crop_tasks: List[Tuple[str, int, int, np.ndarray, np.ndarray, bool, bool]] = []
-    # tuple: (seat, slot_idx, tile_idx, raw_crop, clean_crop, is_stacked, is_sideways)
+    meld_crops: List[Optional[np.ndarray]] = []
 
     for seat in RIVER_SEAT_ORDER:
         items = seat_cands[seat]
@@ -8080,7 +8154,7 @@ def _build_locator_melds(
             key=lambda sl: float(np.mean([it["proj"]["ux"] for it in sl["items"]]))  # type: ignore[index,attr-defined]
         )
 
-        for slot_idx, sl in enumerate(raw_slots):
+        for sl in raw_slots:
             kind = str(sl["kind"])
             sl_items: List[Dict[str, object]] = sl["items"]  # type: ignore[assignment]
             is_stacked = (kind == "stacked")
@@ -8106,9 +8180,7 @@ def _build_locator_melds(
                         "is_kakan_added": bool(is_stacked and t_idx == 1),
                     }
                 )
-                all_crop_tasks.append(
-                    (seat, slot_idx, t_idx, raw_crop, clean_crop, is_stacked, is_sideways)
-                )
+                meld_crops.append(clean_crop)
 
             ux_mean = float(np.mean([it["proj"]["ux"] for it in sl_items]))  # type: ignore[index]
             uy_mean = float(np.mean([it["proj"]["uy"] for it in sl_items]))  # type: ignore[index]
@@ -8125,43 +8197,55 @@ def _build_locator_melds(
                     "entries": tile_entries,
                 }
             )
+    return seat_slot_specs, meld_crops
 
-    clean_crops = [task[4] for task in all_crop_tasks]
-    preds = _classify_crops_with_backend(
-        classifier, clean_crops, bad_reject_thresh=bad_reject_thresh, is_low_res=True
-    )
 
-    pred_map: Dict[Tuple[str, int, int], Tuple[str, float, float, bool]] = {}
-    for task, pred in zip(all_crop_tasks, preds):
-        pred_map[(task[0], task[1], task[2])] = pred
+def _assemble_locator_melds(
+    warp_ctx: _TableWarpContext,
+    seat_slot_specs: Dict[str, List[Dict[str, object]]],
+    meld_preds: Sequence[Tuple[str, float, float, bool]],
+    sw: int,
+    sh: int,
+    collect_tile_crops: bool,
+) -> Dict[str, PlayerMeldsResult]:
+    """根据四家副露分类结果执行暗杠牌背判定/补齐，并复用 _group_meld_slots 动态规划分组。"""
+    seat_meta = {s: (rot_code, south) for s, rot_code, south in _LOCATOR_SEAT_CONFIGS}
+    melds: Dict[str, PlayerMeldsResult] = {}
+    meld_pred_idx = 0
 
     for seat in RIVER_SEAT_ORDER:
         cfg = _LOCATOR_MELD_ZONE_CFGS[seat]
         rot_code, _ = seat_meta[seat]
         final_slots: List[Dict[str, object]] = []
-        for slot_idx, spec in enumerate(seat_slot_specs[seat]):
+        for spec in seat_slot_specs[seat]:
             kind = str(spec["kind"])
             entries: List[Dict[str, object]] = spec["entries"]  # type: ignore[assignment]
+            slot_preds = meld_preds[meld_pred_idx:meld_pred_idx + len(entries)]
+            meld_pred_idx += len(entries)
             classified_tiles: List[MeldTile] = []
             slot_kind = kind
             drop_slot = False
 
-            for t_idx, ent in enumerate(entries):
-                code, conf, _bad_p, is_bad = pred_map[(seat, slot_idx, t_idx)]
+            for ent, (code, conf, _bad_p, is_bad) in zip(entries, slot_preds):
                 raw_crop: np.ndarray = ent["raw_crop"]  # type: ignore[assignment]
                 clean_crop: np.ndarray = ent["clean_crop"]  # type: ignore[assignment]
-                back_frac = float((_build_tile_back_mask(raw_crop) > 0).mean()) if raw_crop.size > 0 else 0.0
-                face_frac = float((_build_river_tile_face_mask(raw_crop) > 0).mean()) if raw_crop.size > 0 else 0.0
 
                 is_face_down = False
-                if kind == "upright":
-                    if (is_bad or conf < 0.45) and back_frac >= 0.26 and face_frac < 0.38:
-                        is_face_down = True
-                    elif back_frac >= 0.40 and face_frac < 0.25:
-                        is_face_down = True
-                elif kind == "sideways":
-                    if (is_bad or conf < 0.45) and back_frac >= 0.32 and face_frac < 0.35:
-                        is_face_down = True
+                need_back_check = (kind == "upright") or (
+                    kind == "sideways" and (is_bad or conf < 0.45)
+                )
+                if need_back_check and raw_crop.size > 0:
+                    raw_hsv = cv2.cvtColor(raw_crop, cv2.COLOR_BGR2HSV)
+                    back_frac = float((_build_tile_back_mask(raw_crop, hsv=raw_hsv) > 0).mean())
+                    face_frac = float((_build_river_tile_face_mask(raw_crop, hsv=raw_hsv) > 0).mean())
+                    if kind == "upright":
+                        if (is_bad or conf < 0.45) and back_frac >= 0.26 and face_frac < 0.38:
+                            is_face_down = True
+                        elif back_frac >= 0.40 and face_frac < 0.25:
+                            is_face_down = True
+                    elif kind == "sideways":
+                        if back_frac >= 0.32 and face_frac < 0.35:
+                            is_face_down = True
 
                 if is_face_down:
                     slot_kind = "back"
@@ -8235,9 +8319,6 @@ def _analyze_stage_with_locator(
     *,
     locator: object,
     classifier: object,
-    recognize_hand: bool,
-    recognize_rivers: bool,
-    recognize_melds: bool,
     compute_advice: bool,
     collect_tile_crops: bool,
     locator_score_thresh: float,
@@ -8245,7 +8326,7 @@ def _analyze_stage_with_locator(
     locator_bad_thresh: float,
     recognition_start: float,
 ) -> HandRecognitionResult:
-    """两阶段 CNN 识别：记分盘定位 -> 牌位定位器获取全桌牌框 -> 规范映射与单牌分类 -> 手牌/四家牌河/四家副露结构化汇总。"""
+    """两阶段 CNN 识别：记分盘定位 -> 牌位定位器获取全桌牌框 -> 三阶段全桌合并批量分类 -> 手牌/四家牌河/四家副露结构化汇总。"""
     # 严格约定：未检测到记分盘时绝不回退比例 ROI，直接返回未检测到对局
     if compass_quad is None:
         return HandRecognitionResult(
@@ -8267,7 +8348,8 @@ def _analyze_stage_with_locator(
         stage_bgr,
         compass_quad,
         tile_face_mask=None,
-        canvas_size=(2400 if recognize_melds else 1800),
+        canvas_size=2400,
+        include_face_mask=False,
     )
     if warp_ctx is None:
         return HandRecognitionResult(
@@ -8305,46 +8387,83 @@ def _analyze_stage_with_locator(
             continue
         sanitized_boxes.append((ix1, iy1, ix2, iy2, float(b.score)))
 
-    # 始终先标记底部手牌带候选框，避免手牌渗入自家/上家副露区
+    # Phase 1: 完成全桌几何分配（手牌 -> 牌河 -> 副露）、used_indices 追踪与透视/旋转切片准备
     hand_indices, ref_h, y_top_med, _ = _select_locator_hand_candidates(stage_bgr, sanitized_boxes)
     used_indices: set[int] = set(hand_indices)
+    hand_crops = _prepare_locator_hand_crops(stage_bgr, sanitized_boxes, hand_indices)
 
-    detected_tiles: List[DetectedTile] = []
-    if recognize_hand and hand_indices:
-        detected_tiles = _build_locator_hand_tiles(
-            stage_bgr,
-            sanitized_boxes,
-            hand_indices,
-            ref_h,
-            y_top_med,
-            classifier=classifier,
+    river_prepared_items = _prepare_locator_river_items(
+        stage_bgr, warp_ctx, sanitized_boxes, used_indices
+    )
+    river_crops: List[Optional[np.ndarray]] = [
+        it["crop_bgr"] for it in river_prepared_items  # type: ignore[misc]
+    ]
+
+    seat_slot_specs, meld_crops = _prepare_locator_meld_slots(
+        stage_bgr, warp_ctx, sanitized_boxes, used_indices
+    )
+
+    # Phase 2: 整桌单池批量分类（支持批量前向时仅调用 1 次以消除跨区域尾批次碎片）
+    if hasattr(classifier, "_predict_probs_summary_batch"):
+        all_crops: List[Optional[np.ndarray]] = hand_crops + river_crops + meld_crops
+        all_preds = _classify_crops_with_backend(
+            classifier,
+            all_crops,
             bad_reject_thresh=locator_bad_thresh,
-            collect_tile_crops=collect_tile_crops,
+            is_low_res=False,
+            batch_size=CNN_TILE_DEFAULT_BATCH_SIZE,
+        )
+        n_hand = len(hand_crops)
+        n_river = len(river_crops)
+        hand_preds = all_preds[:n_hand]
+        river_preds = all_preds[n_hand:n_hand + n_river]
+        meld_preds = all_preds[n_hand + n_river:]
+    else:
+        hand_preds = _classify_crops_with_backend(
+            classifier,
+            hand_crops,
+            bad_reject_thresh=locator_bad_thresh,
+            is_low_res=False,
+            batch_size=CNN_TILE_DEFAULT_BATCH_SIZE,
+        )
+        river_preds = _classify_crops_with_backend(
+            classifier,
+            river_crops,
+            bad_reject_thresh=locator_bad_thresh,
+            is_low_res=True,
+            batch_size=CNN_TILE_DEFAULT_BATCH_SIZE,
+        )
+        meld_preds = _classify_crops_with_backend(
+            classifier,
+            meld_crops,
+            bad_reject_thresh=locator_bad_thresh,
+            is_low_res=True,
+            batch_size=CNN_TILE_DEFAULT_BATCH_SIZE,
         )
 
-    rivers: Dict[str, PlayerRiverResult] = {}
-    if recognize_rivers:
-        rivers = _build_locator_rivers(
-            stage_bgr,
-            warp_ctx,
-            sanitized_boxes,
-            used_indices,
-            classifier=classifier,
-            bad_reject_thresh=locator_bad_thresh,
-            collect_tile_crops=collect_tile_crops,
-        )
-
-    melds: Dict[str, PlayerMeldsResult] = {}
-    if recognize_melds:
-        melds = _build_locator_melds(
-            stage_bgr,
-            warp_ctx,
-            sanitized_boxes,
-            used_indices,
-            classifier=classifier,
-            bad_reject_thresh=locator_bad_thresh,
-            collect_tile_crops=collect_tile_crops,
-        )
+    # Phase 3: 切分预测结果并组装手牌、四家牌河与四家副露结构化结果
+    detected_tiles = _assemble_locator_hand_tiles(
+        sanitized_boxes,
+        hand_indices,
+        hand_crops,
+        hand_preds,
+        ref_h,
+        y_top_med,
+        collect_tile_crops=collect_tile_crops,
+    )
+    rivers = _assemble_locator_rivers(
+        river_prepared_items,
+        river_preds,
+        collect_tile_crops=collect_tile_crops,
+    )
+    melds = _assemble_locator_melds(
+        warp_ctx,
+        seat_slot_specs,
+        meld_preds,
+        sw,
+        sh,
+        collect_tile_crops=collect_tile_crops,
+    )
 
     all_codes = [t.code for t in detected_tiles]
     mpsz_compact = format_mpsz(all_codes, use_zero_for_aka=True, sort_tiles=True)
@@ -8370,7 +8489,7 @@ def _analyze_stage_with_locator(
         melds=melds,
         recognition_time_ms=recognition_time_ms,
     )
-    if compute_advice and recognize_hand and res.tiles:
+    if compute_advice and res.tiles:
         res.discard_advice = compute_discard_advice_from_recognition(res)
     return res
 
@@ -8378,9 +8497,6 @@ def _analyze_stage_with_locator(
 def analyze_mahjong_image(
     client_bgr: np.ndarray,
     classifier: Optional[object] = None,
-    recognize_hand: bool = True,
-    recognize_rivers: bool = True,
-    recognize_melds: bool = True,
     from_screen: bool = False,
     prelocated_stage_rect: Optional[Tuple[int, int, int, int]] = None,
     prelocated_compass_quad: Optional[np.ndarray] = None,
@@ -8437,9 +8553,6 @@ def analyze_mahjong_image(
             compass_quad,
             locator=locator,
             classifier=classifier,
-            recognize_hand=recognize_hand,
-            recognize_rivers=recognize_rivers,
-            recognize_melds=recognize_melds,
             compute_advice=compute_advice,
             collect_tile_crops=collect_tile_crops,
             locator_score_thresh=locator_score_thresh,
@@ -8454,61 +8567,56 @@ def analyze_mahjong_image(
         if compass_quad is not None
         else None
     )
+    stage_hsv: Optional[np.ndarray] = (
+        cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV) if has_compass else None
+    )
     stage_face_mask: Optional[np.ndarray] = (
-        _build_river_tile_face_mask(stage_bgr)
-        if (has_compass and (recognize_rivers or recognize_melds))
-        else None
+        _build_river_tile_face_mask(stage_bgr, hsv=stage_hsv) if has_compass else None
     )
     table_warp_ctx: Optional[_TableWarpContext] = (
         _build_table_warp_context(
             stage_bgr,
             compass_quad,
             tile_face_mask=stage_face_mask,
-            canvas_size=(2400 if recognize_melds else 1800),
+            canvas_size=2400,
         )
-        if (compass_quad is not None and (recognize_rivers or recognize_melds))
+        if has_compass
         else None
     )
 
-    # Phase 1: 完成全部几何分割（牌河、手牌、副露），以便整桌统一批量分类
+    # Phase 1: 完成全部几何分割（手牌、牌河、副露），复用共享 HSV/白底掩码/2400x2400 透视画布与手牌框
+    hand_items: List[Tuple[Tuple[int, int, int, int], bool, np.ndarray]] = []
+    hand_bboxes_all: List[Tuple[int, int, int, int]] = []
+    if not from_screen or has_compass:
+        segmented = segment_bottom_hand_tiles(stage_bgr, stage_hsv=stage_hsv)
+        hand_bboxes_all = [bbox for bbox, _ in segmented]
+        for bbox, is_drawn in segmented:
+            x1, y1, x2, y2 = bbox
+            hand_items.append((bbox, is_drawn, stage_bgr[y1:y2, x1:x2]))
+
     rivers_raw: Dict[str, List[dict]] = {}
+    melds_raw: Dict[str, List[dict]] = {s: [] for s in RIVER_SEAT_ORDER}
     v_bright = 0.0
-    if recognize_rivers:
-        if has_compass:
-            _, rivers_raw = segment_discard_rivers(
-                stage_bgr,
-                compass_quad=compass_quad,
-                tile_bg_mask=stage_face_mask,
-                warp_ctx=table_warp_ctx,
-            )
+    if has_compass and table_warp_ctx is not None:
+        _, rivers_raw = segment_discard_rivers(
+            stage_bgr,
+            compass_quad=compass_quad,
+            tile_bg_mask=stage_face_mask,
+            warp_ctx=table_warp_ctx,
+        )
         all_face_vs = [
             float(item["face_v"])
             for seat in RIVER_SEAT_ORDER
             for item in rivers_raw.get(seat, [])
         ]
         v_bright = float(np.percentile(all_face_vs, 90)) if all_face_vs else 0.0
-
-    hand_items: List[Tuple[Tuple[int, int, int, int], bool, np.ndarray]] = []
-    hand_bboxes_all: List[Tuple[int, int, int, int]] = []
-    if recognize_hand and (not from_screen or has_compass):
-        segmented = segment_bottom_hand_tiles(stage_bgr)
-        hand_bboxes_all = [bbox for bbox, _ in segmented]
-        for bbox, is_drawn in segmented:
-            x1, y1, x2, y2 = bbox
-            hand_items.append((bbox, is_drawn, stage_bgr[y1:y2, x1:x2]))
-
-    melds_raw: Dict[str, List[dict]] = {}
-    if recognize_melds:
-        melds_raw = (
-            segment_player_melds(
-                stage_bgr,
-                compass_quad=compass_quad,
-                hand_bboxes=(hand_bboxes_all if recognize_hand else None),
-                tile_face_mask=stage_face_mask,
-                warp_ctx=table_warp_ctx,
-            )
-            if has_compass
-            else {s: [] for s in RIVER_SEAT_ORDER}
+        melds_raw = segment_player_melds(
+            stage_bgr,
+            compass_quad=compass_quad,
+            hand_bboxes=hand_bboxes_all,
+            tile_face_mask=stage_face_mask,
+            warp_ctx=table_warp_ctx,
+            stage_hsv=stage_hsv,
         )
 
     # Phase 2: 收集整桌全部待分类切片（牌河 + 手牌 + 明面副露），支持批量前向时仅调用 1 次
@@ -8516,7 +8624,7 @@ def analyze_mahjong_image(
         item["crop_bgr"]
         for seat in RIVER_SEAT_ORDER
         for item in rivers_raw.get(seat, [])
-    ] if recognize_rivers else []
+    ]
     hand_crops: List[np.ndarray] = [crop for _, _, crop in hand_items]
     meld_crops: List[np.ndarray] = [
         t_info["crop_bgr"]
@@ -8524,12 +8632,16 @@ def analyze_mahjong_image(
         for slot in melds_raw.get(seat, [])
         for t_info in slot["tiles"]
         if not t_info["is_face_down"]
-    ] if recognize_melds else []
+    ]
 
     if hasattr(classifier, "classify_tiles_batch"):
         all_crops = river_crops + hand_crops + meld_crops
         all_preds: List[Tuple[str, float]] = (
-            list(classifier.classify_tiles_batch(all_crops, batch_size=16))  # type: ignore[attr-defined]
+            list(
+                classifier.classify_tiles_batch(  # type: ignore[attr-defined]
+                    all_crops, batch_size=CNN_TILE_DEFAULT_BATCH_SIZE
+                )
+            )
             if all_crops
             else []
         )
@@ -8554,44 +8666,43 @@ def analyze_mahjong_image(
 
     # Phase 3: 组装 rivers、detected_tiles 与 melds 结果
     rivers: Dict[str, PlayerRiverResult] = {}
-    if recognize_rivers:
-        river_pred_idx = 0
-        for seat in RIVER_SEAT_ORDER:
-            seat_items = rivers_raw.get(seat, [])
-            discard_tiles: List[DiscardTile] = []
-            for item in seat_items:
-                code, conf = river_preds[river_pred_idx]
-                river_pred_idx += 1
-                is_tsumo = (v_bright >= 195.0) and (float(item["face_v"]) < 0.87 * v_bright)
-                discard_tiles.append(
-                    DiscardTile(
-                        code=code,
-                        confidence=conf,
-                        bbox_stage=item["bbox_stage"],
-                        quad_stage=item["quad_stage"],
-                        seat=seat,
-                        row=item["row"],
-                        index_in_row=item["index_in_row"],
-                        is_riichi=item["is_riichi"],
-                        is_tsumogiri=is_tsumo,
-                        crop_bgr=(
-                            item["crop_bgr"].copy()
-                            if (collect_tile_crops and item.get("crop_bgr") is not None)
-                            else None
-                        ),
-                    )
+    river_pred_idx = 0
+    for seat in RIVER_SEAT_ORDER:
+        seat_items = rivers_raw.get(seat, [])
+        discard_tiles: List[DiscardTile] = []
+        for item in seat_items:
+            code, conf = river_preds[river_pred_idx]
+            river_pred_idx += 1
+            is_tsumo = (v_bright >= 195.0) and (float(item["face_v"]) < 0.87 * v_bright)
+            discard_tiles.append(
+                DiscardTile(
+                    code=code,
+                    confidence=conf,
+                    bbox_stage=item["bbox_stage"],
+                    quad_stage=item["quad_stage"],
+                    seat=seat,
+                    row=item["row"],
+                    index_in_row=item["index_in_row"],
+                    is_riichi=item["is_riichi"],
+                    is_tsumogiri=is_tsumo,
+                    crop_bgr=(
+                        item["crop_bgr"].copy()
+                        if (collect_tile_crops and item.get("crop_bgr") is not None)
+                        else None
+                    ),
                 )
-            seat_codes = [t.code for t in discard_tiles]
-            rivers[seat] = PlayerRiverResult(
-                seat=seat,
-                seat_cn=RIVER_SEAT_CN[seat],
-                tiles=discard_tiles,
-                mpsz_ordered=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=False),
-                mpsz_sorted=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=True),
             )
+        seat_codes = [t.code for t in discard_tiles]
+        rivers[seat] = PlayerRiverResult(
+            seat=seat,
+            seat_cn=RIVER_SEAT_CN[seat],
+            tiles=discard_tiles,
+            mpsz_ordered=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=False),
+            mpsz_sorted=format_mpsz(seat_codes, use_zero_for_aka=True, sort_tiles=True),
+        )
 
     detected_tiles: List[DetectedTile] = []
-    if recognize_hand and (not from_screen or has_compass):
+    if not from_screen or has_compass:
         for (bbox, is_drawn, crop), (code, conf) in zip(hand_items, hand_preds):
             detected_tiles.append(
                 DetectedTile(
@@ -8606,46 +8717,45 @@ def analyze_mahjong_image(
             detected_tiles = []
 
     melds: Dict[str, PlayerMeldsResult] = {}
-    if recognize_melds:
-        meld_pred_idx = 0
-        for seat in RIVER_SEAT_ORDER:
-            slots = melds_raw.get(seat, [])
-            for slot in slots:
-                classified_tiles: List[MeldTile] = []
-                for t_info in slot["tiles"]:  # type: ignore[attr-defined]
-                    if t_info["is_face_down"]:
-                        code, conf = "5z", 0.0
-                    else:
-                        code, conf = meld_preds[meld_pred_idx]
-                        meld_pred_idx += 1
-                    classified_tiles.append(
-                        MeldTile(
-                            code=code,
-                            confidence=conf,
-                            bbox_stage=t_info["bbox_stage"],
-                            quad_stage=t_info["quad_stage"],
-                            is_called=bool(t_info["is_called"]),
-                            is_kakan_added=bool(t_info["is_kakan_added"]),
-                            is_face_down=bool(t_info["is_face_down"]),
-                            crop_bgr=(
-                                t_info["crop_bgr"].copy()
-                                if (
-                                    collect_tile_crops
-                                    and not t_info["is_face_down"]
-                                    and t_info["crop_bgr"] is not None
-                                )
-                                else None
-                            ),
-                        )
+    meld_pred_idx = 0
+    for seat in RIVER_SEAT_ORDER:
+        slots = melds_raw.get(seat, [])
+        for slot in slots:
+            classified_tiles: List[MeldTile] = []
+            for t_info in slot["tiles"]:  # type: ignore[attr-defined]
+                if t_info["is_face_down"]:
+                    code, conf = "5z", 0.0
+                else:
+                    code, conf = meld_preds[meld_pred_idx]
+                    meld_pred_idx += 1
+                classified_tiles.append(
+                    MeldTile(
+                        code=code,
+                        confidence=conf,
+                        bbox_stage=t_info["bbox_stage"],
+                        quad_stage=t_info["quad_stage"],
+                        is_called=bool(t_info["is_called"]),
+                        is_kakan_added=bool(t_info["is_kakan_added"]),
+                        is_face_down=bool(t_info["is_face_down"]),
+                        crop_bgr=(
+                            t_info["crop_bgr"].copy()
+                            if (
+                                collect_tile_crops
+                                and not t_info["is_face_down"]
+                                and t_info["crop_bgr"] is not None
+                            )
+                            else None
+                        ),
                     )
-                slot["tiles_classified"] = classified_tiles
-            seat_groups = _group_meld_slots(slots)
-            melds[seat] = PlayerMeldsResult(
-                seat=seat,
-                seat_cn=RIVER_SEAT_CN[seat],
-                melds=seat_groups,
-                mpsz_list=[g.mpsz for g in seat_groups],
-            )
+                )
+            slot["tiles_classified"] = classified_tiles
+        seat_groups = _group_meld_slots(slots)
+        melds[seat] = PlayerMeldsResult(
+            seat=seat,
+            seat_cn=RIVER_SEAT_CN[seat],
+            melds=seat_groups,
+            mpsz_list=[g.mpsz for g in seat_groups],
+        )
 
     all_codes = [t.code for t in detected_tiles]
     # 手牌本身在雀魂界面中默认已理牌（右侧摸牌除外），合并记法按日麻标准理牌输出
@@ -8674,7 +8784,7 @@ def analyze_mahjong_image(
         melds=melds,
         recognition_time_ms=recognition_time_ms,
     )
-    if compute_advice and recognize_hand and res.tiles:
+    if compute_advice and res.tiles:
         res.discard_advice = compute_discard_advice_from_recognition(res)
     return res
 
@@ -8683,9 +8793,6 @@ def capture_and_analyze_screen(
     monitor_index: Optional[int] = None,
     bbox: Optional[Tuple[int, int, int, int]] = None,
     classifier: Optional[object] = None,
-    recognize_hand: bool = True,
-    recognize_rivers: bool = True,
-    recognize_melds: bool = True,
     screen_bgr: Optional[np.ndarray] = None,
     avoid_glare: bool = True,
     glare_max_retries: int = DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
@@ -8714,9 +8821,6 @@ def capture_and_analyze_screen(
     result = analyze_mahjong_image(
         screen_bgr,
         classifier=classifier,
-        recognize_hand=recognize_hand,
-        recognize_rivers=recognize_rivers,
-        recognize_melds=recognize_melds,
         from_screen=True,
         prelocated_stage_rect=preloc.stage_rect,
         prelocated_compass_quad=preloc.compass_quad,
@@ -8944,7 +9048,6 @@ def format_recognition_report(
     result: HandRecognitionResult,
     source_desc: str,
     show_cn: bool = False,
-    show_hand: bool = True,
     show_advice: bool = True,
     advice_top_k: int = 5,
 ) -> str:
@@ -8956,23 +9059,22 @@ def format_recognition_report(
             lines.append(f"识别耗时: {format_recognition_time(result.recognition_time_ms)}")
         return "\n".join(lines)
 
-    if show_hand:
-        lines.append("--- 手牌识别结果 ---")
-        if not result.tiles:
-            lines.append("未在画面下部检测到麻将立牌（若仅识别牌河或处于非对局界面可忽略）。")
-        else:
-            hand_mpsz = result.mpsz_split_drawn or result.mpsz_compact
-            lines.append(f"日麻牌理记法 (MPSZ): {hand_mpsz}")
+    lines.append("--- 手牌识别结果 ---")
+    if not result.tiles:
+        lines.append("未在画面下部检测到麻将立牌（若处于非对局或手牌被遮挡界面可忽略）。")
+    else:
+        hand_mpsz = result.mpsz_split_drawn or result.mpsz_compact
+        lines.append(f"日麻牌理记法 (MPSZ): {hand_mpsz}")
 
-            if show_cn:
-                cn_seq = []
-                for t in result.tiles:
-                    cn = TILE_CN_NAMES.get(t.code, t.code)
-                    if t.is_drawn_tile:
-                        cn_seq.append(f"[摸牌: {cn}({t.code})]")
-                    else:
-                        cn_seq.append(f"{cn}({t.code})")
-                lines.append(f"从左到右中文牌面: {' '.join(cn_seq)}")
+        if show_cn:
+            cn_seq = []
+            for t in result.tiles:
+                cn = TILE_CN_NAMES.get(t.code, t.code)
+                if t.is_drawn_tile:
+                    cn_seq.append(f"[摸牌: {cn}({t.code})]")
+                else:
+                    cn_seq.append(f"{cn}({t.code})")
+            lines.append(f"从左到右中文牌面: {' '.join(cn_seq)}")
 
     if result.rivers:
         lines.append("--- 牌河识别结果 ---")
@@ -9008,7 +9110,7 @@ def format_recognition_report(
         combined_mpsz = format_table_visible_mpsz(result)
         lines.append(f"牌河+副露 (MPSZ): {combined_mpsz or '(空)'}")
 
-    if show_advice and show_hand and result.discard_advice is not None:
+    if show_advice and result.discard_advice is not None:
         adv = result.discard_advice
         lines.append("--- 切牌建议 ---")
         if adv.is_win:
@@ -9038,7 +9140,6 @@ def print_recognition_report(
     result: HandRecognitionResult,
     source_desc: str,
     show_cn: bool = False,
-    show_hand: bool = True,
     show_advice: bool = True,
     advice_top_k: int = 5,
 ) -> None:
@@ -9048,7 +9149,6 @@ def print_recognition_report(
             result,
             source_desc,
             show_cn=show_cn,
-            show_hand=show_hand,
             show_advice=show_advice,
             advice_top_k=advice_top_k,
         )
@@ -9485,9 +9585,6 @@ def run_watch_loop(
     window_keyword: str = "雀魂麻将",
     monitor_index: Optional[int] = None,
     interval: float = DEFAULT_WATCH_INTERVAL_SEC,
-    recognize_hand: bool = True,
-    recognize_rivers: bool = True,
-    recognize_melds: bool = True,
     show_cn: bool = False,
     save: bool = False,
     debug_dir: Path = Path("debug_output"),
@@ -9519,7 +9616,7 @@ def run_watch_loop(
     debug_path = Path(debug_dir)
     tile_dataset_path = Path(tile_dataset_dir)
     # [计划删除] 因为已经有了前置防抖，3 帧多数投票防抖默认关闭，仅在附带 --watch-meld-debounce 参数时启用
-    meld_stabilizer = _WatchMeldStabilizer(window_size=3) if (recognize_melds and watch_meld_debounce) else None
+    meld_stabilizer = _WatchMeldStabilizer(window_size=3) if watch_meld_debounce else None
     last_valid_advice: Optional[DiscardAdviceResult] = None
     last_saved_tile_sig: Optional[Tuple] = None
     total_saved_tiles: int = 0
@@ -9555,9 +9652,6 @@ def run_watch_loop(
                 result = analyze_mahjong_image(
                     client_bgr,
                     classifier=clf,
-                    recognize_hand=recognize_hand,
-                    recognize_rivers=recognize_rivers,
-                    recognize_melds=recognize_melds,
                     from_screen=from_screen,
                     prelocated_stage_rect=preloc.stage_rect,
                     prelocated_compass_quad=preloc.compass_quad,
@@ -9574,7 +9668,7 @@ def run_watch_loop(
                     meld_stabilizer.stabilize(result)
                 if not result.mahjong_detected:
                     last_valid_advice = None
-                elif recognize_hand and show_advice:
+                elif show_advice:
                     cur_adv = result.discard_advice
                     if cur_adv is not None and (cur_adv.is_win or cur_adv.options):
                         last_valid_advice = cur_adv
@@ -9584,7 +9678,6 @@ def run_watch_loop(
                     result,
                     source_desc,
                     show_cn=show_cn,
-                    show_hand=recognize_hand,
                     show_advice=show_advice,
                     advice_top_k=advice_top_k,
                 )
@@ -9668,9 +9761,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=str(DEFAULT_TILE_DATASET_DIR),
         help="配合 --save-tiles 使用：牌面训练切片输出根目录（默认：vision_training/data_set/tile）",
     )
-    parser.add_argument("--no-rivers", action="store_true", help="跳过四家牌河识别")
-    parser.add_argument("--no-hand", action="store_true", help="跳过下部手牌识别")
-    parser.add_argument("--no-melds", action="store_true", help="跳过四家副露识别")
     parser.add_argument(
         "--no-glare-debounce",
         action="store_true",
@@ -9809,9 +9899,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             window_keyword=args.window,
             monitor_index=args.monitor,
             interval=watch_interval,
-            recognize_hand=not args.no_hand,
-            recognize_rivers=not args.no_rivers,
-            recognize_melds=not args.no_melds,
             show_cn=args.show_cn,
             save=args.save,
             debug_dir=debug_dir,
@@ -9865,9 +9952,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     result = analyze_mahjong_image(
         client_bgr,
         classifier=cnn_classifier,
-        recognize_hand=not args.no_hand,
-        recognize_rivers=not args.no_rivers,
-        recognize_melds=not args.no_melds,
         from_screen=from_screen,
         prelocated_stage_rect=preloc.stage_rect,
         prelocated_compass_quad=preloc.compass_quad,
@@ -9883,7 +9967,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result,
         source_desc,
         show_cn=args.show_cn,
-        show_hand=not args.no_hand,
         show_advice=not args.no_advice,
         advice_top_k=args.top_k,
     )

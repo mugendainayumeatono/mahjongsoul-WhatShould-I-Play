@@ -135,8 +135,8 @@ vision_training/
 | 优先级 | 优化项 | 具体方案 | 预期效果 |
 |---|---|---|---|
 | **P0（最关键）** | **模型轻量化** | ① 在 [train_cnn.py](train_cnn.py) 开放 `width_mult`（如 `0.25`：参数量降到 ~0.50M / 2 MB、算力 ~68 MFLOPs，直接快 **15×**）；<br>② 进一步将残差块改为 **MobileNet 风格深度可分离卷积（DWConv + PWConv）**，压缩至 `< 0.3M 参数 / < 1 MB / ~15–25 MFLOPs` | 单牌 CPU 推理从 `65–95 ms` 降至 **`< 1–2 ms`**（整图 60 张牌 `< 60–100 ms`，提速 **15×–50×**），同时保持 99%+ 准确率 |
-| **P1（零训练成本）** | **整图批量推理** | 在 `TileCnnBackend` 新增 `classify_tiles_batch(crops)`，在 [mahjongsoul_advisor.py](../mahjongsoul_advisor.py) 中合并手牌 + 牌河 + 副露切片按 `batch=16` 统一前向 | 立即减少 Python/C++ 调用与内存搬运开销，直接提速 **25%–35%** |
-| **P2（推理加速）** | **可选 `onnxruntime` + INT8 / DirectML** | 保留 OpenCV DNN 零依赖回退，检测到 `onnxruntime` 时优先使用（Windows 可直接启用 CPU AVX2+INT8 量化或 DirectML GPU 加速） | CPU 端再提速 **2×–4×**，GPU 端整图分类可压至 **`< 10 ms`** |
+| **P1（零训练成本，已落地）** | **整桌单池批量推理** | 在 `TileCnnBackend` 提供批量前向接口（面向 GPU 推理默认 `CNN_TILE_DEFAULT_BATCH_SIZE = 32`）；[mahjongsoul_advisor.py](../mahjongsoul_advisor.py) 在 **Hybrid**（`analyze_mahjong_image`）与 **两阶段结构化 Locator**（`_analyze_stage_with_locator`）模式下均统一先完成手牌、四家牌河与四家副露的几何切片，再合并为单池按 `batch_size=32` 一次性前向（消除跨区域尾批碎片；传统分类器自动保持单张回退） | 减少 Python/C++ 调用、内存搬运与跨区域尾批碎片，提升 GPU 吞吐与 CPU 端批量利用率 |
+| **P2（推理加速，已落地）** | **GPU 优先 `onnxruntime` + 可选 INT8** | 保留 OpenCV DNN 零依赖回退，检测到 `onnxruntime` 时优先启用 GPU / CPU 执行提供程序（历史 P1+P2 基准对比见 [reports/ab_benchmark_p1_p2_onnxruntime.md](reports/ab_benchmark_p1_p2_onnxruntime.md)；后续仍可按需叠加 INT8 量化） | CPU 端提速 **2×–4×**，GPU 端整图分类可压至 **`< 10 ms`** |
 | **P3（常驻提速）** | **`--watch` 跨帧切片缓存** | 在持续监视模式下复用已加载模型（免去 `711.6 ms` 冷加载耗时），并对位置/像素未变化的牌河与副露槽位跳过重复分类 | 实时监视单帧增量识别耗时可稳定控制在 **`< 100–200 ms`** |
 
 #### 精度与泛化补充优化方向
@@ -438,15 +438,22 @@ python vision_training/start_training.py --target local --config vision_training
 本地验证与实战可直接通过根目录 [mahjongsoul_advisor.py](../mahjongsoul_advisor.py) 加载 `vision_training/outputs/` 下的模型：
 
 ```powershell
-# 使用 CNN 识别单张截图（推荐默认 hybrid 管线）
-.venv\Scripts\python.exe mahjongsoul_advisor.py --image test_data\测试图21.png --use-cnn
+# 使用单牌 CNN 识别单张截图（Hybrid 管线：传统几何定位 + TileCnnBackend）
+.venv\Scripts\python.exe mahjongsoul_advisor.py --image test_data\测试图21.png --cnn-model vision_training\outputs\tile_cnn.onnx
 
-# 实时窗口捕获并启用 CNN + 何切分析
-.venv\Scripts\python.exe mahjongsoul_advisor.py --live --use-cnn
+# 联合启用两阶段结构化 Locator 管线（TileLocatorBackend 定位 + TileCnnBackend 分类）
+.venv\Scripts\python.exe mahjongsoul_advisor.py --image test_data\测试图21.png --cnn-model vision_training\outputs\tile_cnn.onnx --locator-model vision_training\outputs\tile_locator.onnx
 
-# 使用独立集成测试跑批对比 9 张真值图
-.venv\Scripts\python.exe test\run_integration_tests.py --use-cnn
+# 实时窗口监视并启用 CNN + 何切分析
+.venv\Scripts\python.exe mahjongsoul_advisor.py --watch --interval 0.5 --cnn-model vision_training\outputs\tile_cnn.onnx
+
+# 使用独立集成测试批量运行测试截图
+.venv\Scripts\python.exe test\run_integration_tests.py
 ```
+
+> **推理批处理与三区识别说明**：
+> - 主程序始终完整识别并报告**下部手牌、四家牌河与四家副露**三个区域（始终执行全桌三区识别，无分区域跳过开关）。
+> - `TileCnnBackend` 面向 GPU 推理默认采用 `batch_size=32`（`CNN_TILE_DEFAULT_BATCH_SIZE = 32`）；**Hybrid 模式**（仅传 `--cnn-model`）与**两阶段结构化 Locator 模式**（同时传 `--cnn-model` 与 `--locator-model`）均统一采用**整桌单池合并批处理**——先完成手牌、四家牌河与四家副露全部几何定位与切片，再合并为单次整桌批量前向调用（消除跨区域尾批碎片；传统分类器或无批量接口的后端自动保持单张回退）。
 
 ---
 

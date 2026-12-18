@@ -9,6 +9,7 @@ glare debounce, watch-mode rendering, and Riichi discard advice.
 import ast
 import ctypes
 import dataclasses
+import inspect
 import io
 import itertools
 import json
@@ -640,7 +641,7 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_drawn_tile_absent_and_present_variants(self) -> None:
         # 1) Derived 13-tile closed hand has no 14th drawn tile
-        res_none = rm.analyze_mahjong_image(self.chipeng_13_stage, classifier=self.clf, recognize_rivers=False)
+        res_none = rm.analyze_mahjong_image(self.chipeng_13_stage, classifier=self.clf)
         self.assertEqual(len(res_none.tiles), 13)
         self.assertIsNone(res_none.drawn_tile)
         self.assertIsNone(res_none.mpsz_split_drawn)
@@ -652,7 +653,7 @@ class TestMahjongRecognition(unittest.TestCase):
             tile_patch = self.chipeng_13_stage[470:530, x1_s:x2_s].copy()
             with_draw = self.chipeng_13_stage.copy()
             with_draw[470:530, 615:615 + tile_patch.shape[1]] = tile_patch
-            res_d = rm.analyze_mahjong_image(with_draw, classifier=self.clf, recognize_rivers=False)
+            res_d = rm.analyze_mahjong_image(with_draw, classifier=self.clf)
             self.assertEqual(len(res_d.tiles), 14)
             self.assertIsNotNone(res_d.drawn_tile)
             assert res_d.drawn_tile is not None
@@ -664,7 +665,7 @@ class TestMahjongRecognition(unittest.TestCase):
         elevated_3m = self.chipeng_13_stage.copy()
         tile_3m = self.chipeng_13_stage[470:530, 93:131].copy()
         elevated_3m[470 - 16:530 - 16, 615:615 + tile_3m.shape[1]] = tile_3m
-        res_3m = rm.analyze_mahjong_image(elevated_3m, classifier=self.clf, recognize_rivers=False)
+        res_3m = rm.analyze_mahjong_image(elevated_3m, classifier=self.clf)
         self.assertEqual(len(res_3m.tiles), 14)
         self.assertIsNotNone(res_3m.drawn_tile)
         assert res_3m.drawn_tile is not None
@@ -675,7 +676,7 @@ class TestMahjongRecognition(unittest.TestCase):
         elevated_6m = self.chipeng_13_stage.copy()
         tile_6m = self.chipeng_stage[470:530, 615:653].copy()
         elevated_6m[470 - 16:530 - 16, 615:615 + tile_6m.shape[1]] = tile_6m
-        res_6m = rm.analyze_mahjong_image(elevated_6m, classifier=self.clf, recognize_rivers=False)
+        res_6m = rm.analyze_mahjong_image(elevated_6m, classifier=self.clf)
         self.assertEqual(len(res_6m.tiles), 14)
         self.assertIsNotNone(res_6m.drawn_tile)
         assert res_6m.drawn_tile is not None
@@ -689,7 +690,7 @@ class TestMahjongRecognition(unittest.TestCase):
             mod = self.chipeng_13_stage.copy()
             ny1 = 466 - dy
             mod[ny1:ny1 + tile_6m_full.shape[0], 613:613 + tile_6m_full.shape[1]] = tile_6m_full
-            res_hi = rm.analyze_mahjong_image(mod, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            res_hi = rm.analyze_mahjong_image(mod, classifier=self.clf)
             self.assertEqual(len(res_hi.tiles), 14, f"dy={dy}")
             self.assertIsNotNone(res_hi.drawn_tile, f"dy={dy}")
             assert res_hi.drawn_tile is not None
@@ -705,7 +706,7 @@ class TestMahjongRecognition(unittest.TestCase):
         gy1, gx1, pad = 468 - 20, 614, 4
         glow_mod[gy1 - pad:gy1 + tile_6m_box.shape[0] + pad, gx1 - pad:gx1 + tile_6m_box.shape[1] + pad] = (230, 240, 250)
         glow_mod[gy1:gy1 + tile_6m_box.shape[0], gx1:gx1 + tile_6m_box.shape[1]] = tile_6m_box
-        res_glow = rm.analyze_mahjong_image(glow_mod, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        res_glow = rm.analyze_mahjong_image(glow_mod, classifier=self.clf)
         self.assertEqual(len(res_glow.tiles), 14)
         self.assertIsNotNone(res_glow.drawn_tile)
         assert res_glow.drawn_tile is not None
@@ -720,7 +721,7 @@ class TestMahjongRecognition(unittest.TestCase):
         for dy in (24, 32):
             mod_1p = self.chipeng_13_stage.copy()
             mod_1p[470 - dy:530 - dy, 615:615 + patch_1p.shape[1]] = patch_1p
-            res_1p = rm.analyze_mahjong_image(mod_1p, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            res_1p = rm.analyze_mahjong_image(mod_1p, classifier=self.clf)
             self.assertEqual(len(res_1p.tiles), 14, f"1p dy={dy}")
             self.assertIsNotNone(res_1p.drawn_tile, f"1p dy={dy}")
             assert res_1p.drawn_tile is not None
@@ -735,7 +736,7 @@ class TestMahjongRecognition(unittest.TestCase):
         tile_8m = self.minggan_stage[466:534, 496:538].copy()
         mg_elev[455:538, 492:542] = bg_mg
         mg_elev[466 - 30:534 - 30, 496:538] = tile_8m
-        res_mg = rm.analyze_mahjong_image(mg_elev, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        res_mg = rm.analyze_mahjong_image(mg_elev, classifier=self.clf)
         self.assertEqual(len(res_mg.tiles), 11)
         self.assertIsNotNone(res_mg.drawn_tile)
         assert res_mg.drawn_tile is not None
@@ -752,7 +753,7 @@ class TestMahjongRecognition(unittest.TestCase):
             mod_t12 = t12_stage.copy()
             mod_t12[458:540, 608:655] = bg_t12
             mod_t12[466 - dy:534 - dy, 610:652] = tile_4p
-            res_t12 = rm.analyze_mahjong_image(mod_t12, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            res_t12 = rm.analyze_mahjong_image(mod_t12, classifier=self.clf)
             self.assertEqual(len(res_t12.tiles), 14, f"t12 dy={dy}")
             self.assertIsNotNone(res_t12.drawn_tile, f"t12 dy={dy}")
             assert res_t12.drawn_tile is not None
@@ -774,7 +775,7 @@ class TestMahjongRecognition(unittest.TestCase):
             for dy in (28, 36):
                 mod_d = self.chipeng_13_stage.copy()
                 mod_d[470 - dy:470 - dy + patch_dense.shape[0], 615:615 + patch_dense.shape[1]] = patch_dense
-                res_dense = rm.analyze_mahjong_image(mod_d, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+                res_dense = rm.analyze_mahjong_image(mod_d, classifier=self.clf)
                 self.assertEqual(len(res_dense.tiles), 14, f"{exp_code} dy={dy}")
                 self.assertIsNotNone(res_dense.drawn_tile, f"{exp_code} dy={dy}")
                 assert res_dense.drawn_tile is not None
@@ -786,7 +787,7 @@ class TestMahjongRecognition(unittest.TestCase):
         # Detached bright tile far above the hand (dy=75px > 1.2*tile_h) must still be rejected
         far_above = self.chipeng_13_stage.copy()
         far_above[470 - 75:530 - 75, 615:615 + tile_6m.shape[1]] = tile_6m
-        res_above = rm.analyze_mahjong_image(far_above, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        res_above = rm.analyze_mahjong_image(far_above, classifier=self.clf)
         self.assertEqual(len(res_above.tiles), 13)
         self.assertIsNone(res_above.drawn_tile)
 
@@ -794,7 +795,7 @@ class TestMahjongRecognition(unittest.TestCase):
         # 1) Riichi state on real 吃碰.png: closed 13 tiles dimmed (x0.70), 14th 6m drawn tile bright
         riichi_img = self.chipeng_stage.copy()
         riichi_img[450:535, 90:606] = np.clip(riichi_img[450:535, 90:606].astype(np.float32) * 0.70, 0, 255).astype(np.uint8)
-        res_riichi = rm.analyze_mahjong_image(riichi_img, classifier=self.clf, recognize_rivers=False)
+        res_riichi = rm.analyze_mahjong_image(riichi_img, classifier=self.clf)
         self.assertEqual(len(res_riichi.tiles), 14)
         self.assertIsNotNone(res_riichi.drawn_tile)
         assert res_riichi.drawn_tile is not None
@@ -803,7 +804,7 @@ class TestMahjongRecognition(unittest.TestCase):
         # 2) Dimmed 14th 6m drawn tile (x0.72), closed 13 tiles bright
         dim_draw = self.chipeng_stage.copy()
         dim_draw[468:532, 614:655] = np.clip(dim_draw[468:532, 614:655].astype(np.float32) * 0.72, 0, 255).astype(np.uint8)
-        res_dim = rm.analyze_mahjong_image(dim_draw, classifier=self.clf, recognize_rivers=False)
+        res_dim = rm.analyze_mahjong_image(dim_draw, classifier=self.clf)
         self.assertEqual(len(res_dim.tiles), 14)
         self.assertIsNotNone(res_dim.drawn_tile)
         assert res_dim.drawn_tile is not None
@@ -814,7 +815,7 @@ class TestMahjongRecognition(unittest.TestCase):
         meld_img = self.chipeng_13_stage.copy()
         small_tile = cv2.resize(self.chipeng_13_stage[470:530, 562:601], (31, 47), interpolation=cv2.INTER_AREA)
         meld_img[530 - 47:530, 618:618 + 31] = small_tile
-        res_meld = rm.analyze_mahjong_image(meld_img, classifier=self.clf, recognize_rivers=False)
+        res_meld = rm.analyze_mahjong_image(meld_img, classifier=self.clf)
         self.assertEqual(len(res_meld.tiles), 13)
         self.assertIsNone(res_meld.drawn_tile)
 
@@ -823,13 +824,13 @@ class TestMahjongRecognition(unittest.TestCase):
         tile_2s = self.chipeng_13_stage[470:530, 562:601].copy()
         far_x1 = 602 + 55
         far_img[470:530, far_x1:far_x1 + tile_2s.shape[1]] = tile_2s
-        res_far = rm.analyze_mahjong_image(far_img, classifier=self.clf, recognize_rivers=False)
+        res_far = rm.analyze_mahjong_image(far_img, classifier=self.clf)
         self.assertEqual(len(res_far.tiles), 13)
         self.assertIsNone(res_far.drawn_tile)
 
     def test_post_meld_10_and_11_tile_hand(self) -> None:
         # 1) Real 明杆.png has 10 closed tiles + 11th drawn tile (8m) next to open kan meld
-        res_11 = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_rivers=False)
+        res_11 = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf)
         self.assertEqual(len(res_11.tiles), 11)
         self.assertIsNotNone(res_11.drawn_tile)
         assert res_11.drawn_tile is not None
@@ -840,7 +841,7 @@ class TestMahjongRecognition(unittest.TestCase):
         bg_mg = np.median(self.minggan_stage[470:535, 550:575].reshape(-1, 3), axis=0).astype(np.uint8)
         base_10 = self.minggan_stage.copy()
         base_10[455:538, 492:542] = bg_mg
-        res_10 = rm.analyze_mahjong_image(base_10, classifier=self.clf, recognize_rivers=False)
+        res_10 = rm.analyze_mahjong_image(base_10, classifier=self.clf)
         self.assertEqual(len(res_10.tiles), 10)
         self.assertIsNone(res_10.drawn_tile)
 
@@ -850,14 +851,14 @@ class TestMahjongRecognition(unittest.TestCase):
         # Mask last 3 tiles of 吃碰.png self row 0 -> expect 3 tiles: 2z 5z 7z
         partial = self.chipeng_stage.copy()
         partial[301:332, 394:478] = mat_color
-        res_part = rm.analyze_mahjong_image(partial, classifier=self.clf, recognize_hand=False)
+        res_part = rm.analyze_mahjong_image(partial, classifier=self.clf)
         self.assertEqual([t.code for t in res_part.rivers["self"].tiles], ["2z", "5z", "7z"])
 
         # Mask across & right rivers completely -> expect 0 for those two, 6 and 8 for self & left
         half = self.chipeng_stage.copy()
         half[135:198, 320:475] = mat_color
         half[185:305, 472:560] = mat_color
-        res_half = rm.analyze_mahjong_image(half, classifier=self.clf, recognize_hand=False)
+        res_half = rm.analyze_mahjong_image(half, classifier=self.clf)
         self.assertEqual(
             {s: len(res_half.rivers[s].tiles) for s in rm.RIVER_SEAT_ORDER},
             {"self": 6, "right": 0, "across": 0, "left": 8},
@@ -898,7 +899,7 @@ class TestMahjongRecognition(unittest.TestCase):
         synthetic_img = self.chipeng_stage.copy()
         synthetic_img[reproj_mask] = reproj[reproj_mask]
 
-        res_multi = rm.analyze_mahjong_image(synthetic_img, classifier=self.clf, recognize_hand=False)
+        res_multi = rm.analyze_mahjong_image(synthetic_img, classifier=self.clf)
         got = [t.code for t in res_multi.rivers["self"].tiles]
         row0_codes = EXPECTED_TEST_DATA["下家&对家副露.png"]["rivers"]["self"]
         expected = row0_codes * 2 + row0_codes[:4]
@@ -1142,13 +1143,13 @@ class TestMahjongRecognition(unittest.TestCase):
 
     def test_meld_all_four_seats_and_all_five_types(self) -> None:
         # 1) Real 吃碰.png & 明杆.png melds across self, right, across
-        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_hand=False, recognize_rivers=False)
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
         self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_cp.melds["right"].melds], [("pon", "999s", "9s")])
         self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_cp.melds["across"].melds], [("chi", "567p", "7p"), ("pon", "888s", "8s")])
         self.assertEqual(res_cp.melds["self"].melds, [])
         self.assertEqual(res_cp.melds["left"].melds, [])
 
-        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_hand=False, recognize_rivers=False)
+        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf)
         self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_mg.melds["self"].melds], [("kakan", "3333z", "3z")])
         self.assertTrue(any(t.is_kakan_added for t in res_mg.melds["self"].melds[0].tiles))
 
@@ -1156,8 +1157,6 @@ class TestMahjongRecognition(unittest.TestCase):
         res_sj = rm.analyze_mahjong_image(
             _read_bgr(TEST_DATA_DIR / "上家副漏.png"),
             classifier=self.clf,
-            recognize_hand=False,
-            recognize_rivers=False,
         )
         self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_sj.melds["self"].melds], [("chi", "234m", "2m")])
         self.assertEqual([(m.meld_type, m.mpsz, m.called_tile) for m in res_sj.melds["right"].melds], [("pon", "666m", "6m")])
@@ -1167,8 +1166,6 @@ class TestMahjongRecognition(unittest.TestCase):
         res_rr = rm.analyze_mahjong_image(
             _read_bgr(TEST_DATA_DIR / "下家立直.png"),
             classifier=self.clf,
-            recognize_hand=False,
-            recognize_rivers=False,
         )
         self.assertEqual(res_rr.melds["self"].melds, [])
         self.assertEqual(res_rr.melds["right"].melds, [])
@@ -1210,36 +1207,26 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual([(g.meld_type, g.mpsz) for g in g_combo], [("ankan", "1111m"), ("chi", "567p")])
 
     def test_format_table_visible_mpsz(self) -> None:
-        # 1) Real fixtures: all, rivers-only, melds-only, and neither
-        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_hand=False)
+        # 1) Real fixtures: all, melds-only, rivers-only, and neither
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
         self.assertEqual(
             rm.format_table_visible_mpsz(res_cp),
             EXPECTED_TEST_DATA["下家&对家副露.png"]["table_visible_mpsz"],
         )
 
-        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_hand=False)
+        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf)
         self.assertEqual(
             rm.format_table_visible_mpsz(res_mg),
             EXPECTED_TEST_DATA["自家副露_明杆.png"]["table_visible_mpsz"],
         )
 
-        res_mg_no_r = rm.analyze_mahjong_image(
-            self.minggan_stage, classifier=self.clf, recognize_hand=False, recognize_rivers=False
-        )
+        res_mg_no_r = dataclasses.replace(res_mg, rivers={})
         self.assertEqual(rm.format_table_visible_mpsz(res_mg_no_r), "3333z")
 
-        res_mg_no_m = rm.analyze_mahjong_image(
-            self.minggan_stage, classifier=self.clf, recognize_hand=False, recognize_melds=False
-        )
+        res_mg_no_m = dataclasses.replace(res_mg, melds={})
         self.assertEqual(rm.format_table_visible_mpsz(res_mg_no_m), "1m9p19s2z")
 
-        res_mg_none = rm.analyze_mahjong_image(
-            self.minggan_stage,
-            classifier=self.clf,
-            recognize_hand=False,
-            recognize_rivers=False,
-            recognize_melds=False,
-        )
+        res_mg_none = dataclasses.replace(res_mg, rivers={}, melds={})
         self.assertEqual(rm.format_table_visible_mpsz(res_mg_none), "")
 
         # 2) Synthetic rivers + melds across seats (including aka-5 and face-down ankan tiles)
@@ -1342,11 +1329,10 @@ class TestMahjongRecognition(unittest.TestCase):
             result: rm.HandRecognitionResult,
             source_desc: str = "unit-test",
             show_cn: bool = False,
-            show_hand: bool = True,
         ) -> str:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rm.print_recognition_report(result, source_desc, show_cn=show_cn, show_hand=show_hand)
+                rm.print_recognition_report(result, source_desc, show_cn=show_cn)
             return buf.getvalue()
 
         def _make_hand_result(
@@ -1387,7 +1373,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 recognition_time_ms=recognition_time_ms,
             )
 
-        # 1) Real 吃碰.png: default report (show_cn=False, show_hand=True)
+        # 1) Real 吃碰.png: default report (show_cn=False; always includes hand, rivers, and melds)
         res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
         out_default = _capture_report(res_cp)
         rep_default = rm.format_recognition_report(res_cp, "unit-test")
@@ -1397,10 +1383,12 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("日麻牌理记法 (MPSZ): 340678m112279p2s + 6m", out_default)
         for removed in ("普通五记法", "检测张数:", "从左到右逐张编码:", "手牌 + 自摸拆分记法:", "从左到右中文牌面:", "| 中文:", "MPSZ(出牌序)", "2z 5z"):
             self.assertNotIn(removed, out_default)
+        self.assertIn("--- 牌河识别结果 ---", out_default)
         self.assertIn("自家(下) (6 张): 257212z", out_default)
         self.assertIn("下家(右) (7 张): 2p9m21z47p6m", out_default)
         self.assertIn("对家(上) (9 张): 9s47z9m8p138m2s", out_default)
         self.assertIn("上家(左) (8 张): 8s31z2m0p31s7p", out_default)
+        self.assertIn("--- 副露识别结果 ---", out_default)
         self.assertIn("--- 牌河+副露汇总 ---", out_default)
         self.assertIn(f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['下家&对家副露.png']['table_visible_mpsz']}", out_default)
         self.assertRegex(out_default.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
@@ -1417,18 +1405,13 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertNotIn(removed, out_cn)
         self.assertRegex(out_cn.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
 
-        # 3) Real 吃碰.png with show_hand=False
-        out_no_hand = _capture_report(res_cp, show_cn=True, show_hand=False)
-        self.assertEqual(
-            rm.format_recognition_report(res_cp, "unit-test", show_cn=True, show_hand=False) + "\n",
-            out_no_hand,
-        )
-        self.assertNotIn("--- 手牌识别结果 ---", out_no_hand)
-        self.assertNotIn("日麻牌理记法 (MPSZ):", out_no_hand)
-        self.assertNotIn("从左到右中文牌面:", out_no_hand)
-        self.assertIn("--- 牌河识别结果 ---", out_no_hand)
-        self.assertIn("--- 牌河+副露汇总 ---", out_no_hand)
-        self.assertRegex(out_no_hand.splitlines()[-1], r"^识别耗时: \d+\.\d ms$")
+        # 3) show_hand toggle is removed from report APIs (all detected reports include hand section)
+        self.assertNotIn("show_hand", inspect.signature(rm.format_recognition_report).parameters)
+        self.assertNotIn("show_hand", inspect.signature(rm.print_recognition_report).parameters)
+        with self.assertRaises(TypeError):
+            rm.format_recognition_report(res_cp, "unit-test", show_hand=False)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            rm.print_recognition_report(res_cp, "unit-test", show_hand=False)  # type: ignore[call-arg]
 
         # 4) Drawn tile itself is aka-5 (0m / 0p / 0s) — plain-5 line must stay hidden
         for aka_drawn in ("0m", "0p", "0s"):
@@ -1494,14 +1477,12 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertNotIn("--- 牌河+副露汇总 ---", out_hand_only)
         self.assertNotIn("牌河+副露 (MPSZ):", out_hand_only)
 
-        # 9) Empty hand with show_hand=True vs show_hand=False
+        # 9) Empty hand always prints hand section with empty-hand notice
         syn_no_tiles = _make_hand_result([], rivers=empty_rivers, melds=empty_melds)
-        out_empty_hand = _capture_report(syn_no_tiles, show_hand=True)
+        out_empty_hand = _capture_report(syn_no_tiles)
         self.assertIn("--- 手牌识别结果 ---", out_empty_hand)
         self.assertIn("未在画面下部检测到麻将立牌", out_empty_hand)
-        out_skip_empty_hand = _capture_report(syn_no_tiles, show_hand=False)
-        self.assertNotIn("--- 手牌识别结果 ---", out_skip_empty_hand)
-        self.assertNotIn("未在画面下部检测到麻将立牌", out_skip_empty_hand)
+        self.assertNotIn("若仅识别牌河", out_empty_hand)
 
         # 10) Non-Mahjong result formatting via format_recognition_report matches print_recognition_report
         res_not_detected = rm.HandRecognitionResult(
@@ -2214,62 +2195,16 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(boxes_lines[0], "1920x1080")
             self.assertEqual(len(boxes_lines), 1 + 11 + 5 + 4)
 
-        proc_no_r = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-rivers"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(proc_no_r.returncode, 0, proc_no_r.stderr)
-        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_no_r.stdout)
-        self.assertNotIn("牌河识别结果", proc_no_r.stdout)
-        self.assertIn("副露识别结果", proc_no_r.stdout)
-        self.assertIn("加杠[3333z](鸣3z)", proc_no_r.stdout)
-        self.assertIn("--- 牌河+副露汇总 ---", proc_no_r.stdout)
-        self.assertIn("牌河+副露 (MPSZ): 3333z", proc_no_r.stdout)
-        no_r_lines = [ln for ln in proc_no_r.stdout.splitlines() if ln.strip()]
-        self.assertRegex(no_r_lines[-1], r"^识别耗时: \d+\.\d ms$")
-
-        proc_no_m = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-melds"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(proc_no_m.returncode, 0, proc_no_m.stderr)
-        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_no_m.stdout)
-        self.assertNotIn("副露识别结果", proc_no_m.stdout)
-        self.assertIn("--- 牌河+副露汇总 ---", proc_no_m.stdout)
-        self.assertIn("牌河+副露 (MPSZ): 1m9p19s2z", proc_no_m.stdout)
-        no_m_lines = [ln for ln in proc_no_m.stdout.splitlines() if ln.strip()]
-        self.assertRegex(no_m_lines[-1], r"^识别耗时: \d+\.\d ms$")
-
-        proc_no_rm = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-rivers", "--no-melds"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(proc_no_rm.returncode, 0, proc_no_rm.stderr)
-        self.assertIn("--- 手牌识别结果 ---", proc_no_rm.stdout)
-        self.assertIn(f"日麻牌理记法 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['split_mpsz']}", proc_no_rm.stdout)
-        self.assertNotIn("牌河识别结果", proc_no_rm.stdout)
-        self.assertNotIn("副露识别结果", proc_no_rm.stdout)
-        self.assertNotIn("--- 牌河+副露汇总 ---", proc_no_rm.stdout)
-        self.assertNotIn("牌河+副露 (MPSZ):", proc_no_rm.stdout)
-        no_rm_lines = [ln for ln in proc_no_rm.stdout.splitlines() if ln.strip()]
-        self.assertRegex(no_rm_lines[-1], r"^识别耗时: \d+\.\d ms$")
-
-        proc_no_h = subprocess.run(
-            [sys.executable, script, "--image", str(minggan_path), "--no-hand"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(proc_no_h.returncode, 0, proc_no_h.stderr)
-        self.assertNotIn("--- 手牌识别结果 ---", proc_no_h.stdout)
-        self.assertNotIn("日麻牌理记法 (MPSZ):", proc_no_h.stdout)
-        self.assertIn("牌河识别结果", proc_no_h.stdout)
-        self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["rivers_mpsz"]["across"], proc_no_h.stdout)
-        self.assertIn("--- 牌河+副露汇总 ---", proc_no_h.stdout)
-        self.assertIn(
-            f"牌河+副露 (MPSZ): {EXPECTED_TEST_DATA['自家副露_明杆.png']['table_visible_mpsz']}",
-            proc_no_h.stdout,
-        )
-        no_h_lines = [ln for ln in proc_no_h.stdout.splitlines() if ln.strip()]
-        self.assertRegex(no_h_lines[-1], r"^识别耗时: \d+\.\d ms$")
+        # Verify removed region toggle parameters do not exist on core public/internal APIs
+        for fn in (
+            rm.analyze_mahjong_image,
+            rm._analyze_stage_with_locator,
+            rm.capture_and_analyze_screen,
+            rm.run_watch_loop,
+        ):
+            params = inspect.signature(fn).parameters
+            for removed_param in ("recognize_hand", "recognize_rivers", "recognize_melds", "show_hand"):
+                self.assertNotIn(removed_param, params, f"{fn.__name__} still has {removed_param}")
 
         proc_missing = subprocess.run(
             [sys.executable, script, "--image", str(REPO_DIR / "nonexistent.png")],
@@ -2318,8 +2253,17 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertIn("debug_output", proc_help.stdout)
         self.assertNotIn("--no-save", proc_help.stdout)
         self.assertNotIn("--window-title", proc_help.stdout)
+        self.assertNotIn("--no-hand", proc_help.stdout)
+        self.assertNotIn("--no-rivers", proc_help.stdout)
+        self.assertNotIn("--no-melds", proc_help.stdout)
 
-        for legacy_flag in (["--no-save"], ["--window-title", "雀魂麻将"]):
+        for legacy_flag in (
+            ["--no-save"],
+            ["--window-title", "雀魂麻将"],
+            ["--no-hand"],
+            ["--no-rivers"],
+            ["--no-melds"],
+        ):
             proc_legacy = subprocess.run(
                 [sys.executable, script, "--image", str(chipeng_path), *legacy_flag],
                 capture_output=True, text=True, encoding="utf-8", check=False,
@@ -2435,7 +2379,7 @@ class TestMahjongRecognition(unittest.TestCase):
             tmp_path = Path(tmpdir)
 
             # 1) save_debug_visualization must raise RuntimeError if cv2.imencode fails
-            res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+            res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf)
             fail_out = tmp_path / "编码失败_debug.png"
             with mock.patch.object(rm.cv2, "imencode", return_value=(False, np.empty(0, dtype=np.uint8))):
                 with self.assertRaises(RuntimeError):
@@ -2623,8 +2567,9 @@ class TestMahjongRecognition(unittest.TestCase):
     def test_single_frame_compass_and_face_mask_not_recomputed(self) -> None:
         stage_shape = self.chipeng_stage.shape[:2]
 
-        # 1) Full stage frame (recognize_rivers=True, recognize_melds=True):
-        #    detect_table_compass runs once; full-stage _build_river_tile_face_mask runs once.
+        # 1) Full stage frame (always inspects hand + rivers + melds):
+        #    detect_table_compass runs once; full-stage _build_river_tile_face_mask runs once;
+        #    segment_bottom_hand_tiles runs once and its hand_bboxes + shared stage_hsv are reused by melds.
         face_shapes: List[Tuple[int, int]] = []
         real_face_mask = rm._build_river_tile_face_mask
 
@@ -2635,6 +2580,8 @@ class TestMahjongRecognition(unittest.TestCase):
         with (
             mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
             mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+            mock.patch.object(rm, "segment_bottom_hand_tiles", wraps=rm.segment_bottom_hand_tiles) as m_hand,
+            mock.patch.object(rm, "segment_player_melds", wraps=rm.segment_player_melds) as m_melds,
         ):
             res_full = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
 
@@ -2643,22 +2590,16 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(m_compass.call_count, 1)
         self.assertEqual(face_shapes.count(stage_shape), 1)
         self.assertEqual(len(face_shapes), 2)  # 1 small compass ROI + 1 shared full-stage mask
+        self.assertEqual(m_hand.call_count, 1)
+        self.assertIsNotNone(m_hand.call_args.kwargs.get("stage_hsv"))
+        self.assertEqual(m_melds.call_count, 1)
+        self.assertEqual(
+            m_melds.call_args.kwargs.get("hand_bboxes"),
+            [t.bbox_stage for t in res_full.tiles],
+        )
+        self.assertIs(m_hand.call_args.kwargs.get("stage_hsv"), m_melds.call_args.kwargs.get("stage_hsv"))
 
-        # 2) Stage frame with recognize_rivers=False still reuses extract_active_stage compass
-        face_shapes.clear()
-        with (
-            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
-            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
-        ):
-            res_no_rivers = rm.analyze_mahjong_image(
-                self.chipeng_stage, classifier=self.clf, recognize_rivers=False
-            )
-
-        self.assertTrue(res_no_rivers.mahjong_detected)
-        self.assertEqual(m_compass.call_count, 1)
-        self.assertEqual(face_shapes.count(stage_shape), 1)
-
-        # 3) Blank non-Mahjong frame: detect_table_compass runs once, zero full-stage face masks
+        # 2) Blank non-Mahjong frame: detect_table_compass runs once, zero full-stage face masks
         blank_bgr = np.full((720, 1280, 3), 40, dtype=np.uint8)
         face_shapes.clear()
         with (
@@ -2715,7 +2656,7 @@ class TestMahjongRecognition(unittest.TestCase):
                     full_rot[y1:y2, x1:x2],
                 )
 
-        # 2) Full pipeline shares a single BGR INTER_CUBIC warp & single face-mask warp across rivers + melds
+        # 2) Full pipeline shares a single 2400x2400 BGR INTER_CUBIC warp & single face-mask warp across rivers + melds
         warp_calls: List[Tuple[Tuple[int, int], int, int]] = []
         real_warp = rm.cv2.warpPerspective
 
@@ -2725,6 +2666,7 @@ class TestMahjongRecognition(unittest.TestCase):
 
         with (
             mock.patch.object(rm.cv2, "warpPerspective", side_effect=_spy_warp),
+            mock.patch.object(rm, "segment_bottom_hand_tiles", wraps=rm.segment_bottom_hand_tiles) as m_hand,
             mock.patch.object(rm, "segment_discard_rivers", wraps=rm.segment_discard_rivers) as m_rivers,
             mock.patch.object(rm, "segment_player_melds", wraps=rm.segment_player_melds) as m_melds,
         ):
@@ -2732,22 +2674,14 @@ class TestMahjongRecognition(unittest.TestCase):
 
         self.assertTrue(res.mahjong_detected)
         self.assertEqual(res.mpsz_compact, EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"])
+        self.assertEqual(m_hand.call_count, 1)
+        self.assertEqual(m_melds.call_args.kwargs.get("hand_bboxes"), [t.bbox_stage for t in res.tiles])
         self.assertIsNotNone(m_rivers.call_args.kwargs.get("warp_ctx"))
         self.assertIs(m_rivers.call_args.kwargs.get("warp_ctx"), m_melds.call_args.kwargs.get("warp_ctx"))
         cubic_warps = [c for c in warp_calls if (c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC]
         self.assertEqual(len(cubic_warps), 1)
         self.assertEqual(cubic_warps[0][0], (2400, 2400))
         self.assertEqual(len(warp_calls), 3)  # 1x BGR(INTER_CUBIC) + 1x face_mask + 1x back_mask
-
-        # 3) recognize_melds=False uses compact 1800x1800 warp (1x BGR + 1x face_mask)
-        warp_calls.clear()
-        with mock.patch.object(rm.cv2, "warpPerspective", side_effect=_spy_warp):
-            res_rivers_only = rm.analyze_mahjong_image(
-                self.chipeng_stage, classifier=self.clf, recognize_melds=False
-            )
-        self.assertTrue(res_rivers_only.mahjong_detected)
-        self.assertEqual(len(warp_calls), 2)
-        self.assertEqual(warp_calls[0][0], (1800, 1800))
 
     def test_no_intrusive_window_apis_in_codebase(self) -> None:
         src_path = REPO_DIR / "mahjongsoul_advisor.py"
@@ -3544,7 +3478,7 @@ class TestMahjongRecognition(unittest.TestCase):
         rep_no_adv = rm.format_recognition_report(res_14, "unit-test", show_advice=False)
         self.assertNotIn("--- 切牌建议 ---", rep_no_adv)
 
-        res_13 = rm.analyze_mahjong_image(self.chipeng_13_stage, classifier=self.clf, recognize_rivers=False)
+        res_13 = rm.analyze_mahjong_image(self.chipeng_13_stage, classifier=self.clf)
         self.assertIsNotNone(res_13.discard_advice)
         assert res_13.discard_advice is not None
         self.assertIsNotNone(res_13.discard_advice.current_shanten)
@@ -3688,8 +3622,8 @@ class TestMahjongRecognition(unittest.TestCase):
         blank_desktop = np.full((1080, 1920, 3), 32, dtype=np.uint8)
 
         # Expected top discard strings for each drawn-turn frame
-        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
-        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf, recognize_rivers=False, recognize_melds=False)
+        res_cp = rm.analyze_mahjong_image(self.chipeng_stage, classifier=self.clf)
+        res_mg = rm.analyze_mahjong_image(self.minggan_stage, classifier=self.clf)
         assert res_cp.discard_advice is not None and res_cp.discard_advice.options
         assert res_mg.discard_advice is not None and res_mg.discard_advice.options
         cp_top_opt = res_cp.discard_advice.options[0]
@@ -3732,8 +3666,6 @@ class TestMahjongRecognition(unittest.TestCase):
             rc = rm.run_watch_loop(
                 from_screen=False,
                 interval=0.5,
-                recognize_rivers=False,
-                recognize_melds=False,
                 classifier=self.clf,
                 renderer=rend,
                 sleep_fn=lambda _: None,
@@ -4256,28 +4188,7 @@ class TestMahjongRecognition(unittest.TestCase):
                 img = _read_bgr(p)
                 self.assertEqual(img.ndim, 3)
 
-        # 2) Region flag combinations: --no-hand, --no-rivers, --no-melds, and --save
-        region_cases = [
-            (["--no-rivers", "--no-melds"], 14),
-            (["--no-hand", "--no-melds"], 30),
-            (["--no-hand", "--no-rivers"], 9),
-        ]
-        for extra_flags, exp_count in region_cases:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tile_dir = Path(tmpdir) / "tiles"
-                proc = subprocess.run(
-                    [
-                        sys.executable, script,
-                        "--image", str(chipeng_path),
-                        "--save-tiles", "--tile-dataset-dir", str(tile_dir),
-                        *extra_flags,
-                    ],
-                    capture_output=True, text=True, encoding="utf-8", check=False,
-                )
-                self.assertEqual(proc.returncode, 0, f"{extra_flags}: {proc.stderr}")
-                self.assertIn(f"牌面切片已保存 (共 {exp_count} 张) 至:", proc.stdout)
-                self.assertEqual(len(list(tile_dir.rglob("*.png"))), exp_count)
-
+        # 2) Combined --save and --save-tiles writes all 3 debug artifacts + all 53 tile crops
         with tempfile.TemporaryDirectory() as tmpdir:
             dbg_dir = Path(tmpdir) / "dbg"
             tile_dir = Path(tmpdir) / "tiles"
@@ -4771,26 +4682,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(len(blank_boxes), 1)
             self.assertEqual(blank_boxes[0].read_text(encoding="utf-8"), "1280x720\n")
 
-        # 4) Region flags (--no-hand --no-melds --save) include only river tiles
-        with tempfile.TemporaryDirectory() as tmpdir:
-            dbg_dir = Path(tmpdir) / "dbg"
-            chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
-            proc_rivers = subprocess.run(
-                [
-                    sys.executable, str(REPO_DIR / "mahjongsoul_advisor.py"),
-                    "--image", str(chipeng_path),
-                    "--no-hand", "--no-melds", "--save", "--debug-dir", str(dbg_dir),
-                ],
-                capture_output=True, text=True, encoding="utf-8", check=False,
-            )
-            self.assertEqual(proc_rivers.returncode, 0, proc_rivers.stderr)
-            river_boxes = list(dbg_dir.glob("下家&对家副露_*_boxes.txt"))
-            self.assertEqual(len(river_boxes), 1)
-            river_lines = river_boxes[0].read_text(encoding="utf-8").splitlines()
-            self.assertEqual(river_lines[0], "1920x1080")
-            self.assertEqual(len(river_lines), 1 + 30)
-
-        # 5) recognition_time_ms excludes save_debug_boxes_txt disk I/O
+        # 4) recognition_time_ms excludes save_debug_boxes_txt disk I/O
         clock = [300.0]
         real_extract = rm.extract_active_stage
         real_save_txt = rm.save_debug_boxes_txt
@@ -5242,7 +5134,6 @@ class TestCnnLocatorAndIntegration(unittest.TestCase):
         boxes_elev[13] = rm.LocatorBox(b14.x1, b14.y1 - 28.0, b14.x2, b14.y2 - 28.0, 0.95)
         res_elev = rm.analyze_mahjong_image(
             elev_stage, classifier=stub_clf_cp, locator=_StubLocator(boxes_elev),
-            recognize_rivers=False, recognize_melds=False,
         )
         self.assertEqual(len(res_elev.tiles), 14)
         self.assertIsNotNone(res_elev.drawn_tile)
@@ -5261,6 +5152,193 @@ class TestCnnLocatorAndIntegration(unittest.TestCase):
             self.assertEqual(
                 [(m.meld_type, m.mpsz, m.called_tile) for m in res_real.melds["self"].melds],
                 exp_mg["melds"]["self"],
+            )
+
+    def test_locator_whole_table_single_batch_and_single_tile_fallback(self) -> None:
+        class _StubLocator:
+            def __init__(self, boxes: List[rm.LocatorBox]) -> None:
+                self._boxes = boxes
+
+            def locate(self, stage_bgr, score_thresh=0.35, nms_iou=0.45):
+                return list(self._boxes)
+
+        class _BatchSpyLocatorClassifier:
+            def __init__(self, inner_stub: object) -> None:
+                self._inner = inner_stub
+                self.batch_calls: List[Tuple[int, int]] = []
+                self.single_calls: int = 0
+
+            def _predict_probs_summary(self, crop_bgr: np.ndarray):
+                self.single_calls += 1
+                return self._inner._predict_probs_summary(crop_bgr)  # type: ignore[attr-defined]
+
+            def _predict_probs_summary_batch(self, crops_bgr, batch_size: int = 32):
+                self.batch_calls.append((len(crops_bgr), int(batch_size)))
+                return self._inner._predict_probs_summary_batch(crops_bgr)  # type: ignore[attr-defined]
+
+        # 1) Whole-table merged batching on 下家&对家副露.png:
+        #    hand (14) + 4 rivers (30) + 4 melds (9) == 53 crops in EXACTLY 1 batch call with batch_size=32,
+        #    and Locator warp uses 1x 2400x2400 BGR warp with 0 full-stage face-mask calls.
+        boxes_cp, stub_clf_cp = self._build_gt_boxes_and_stub_classifier("下家&对家副露.png", self.chipeng_full)
+        spy_cp = _BatchSpyLocatorClassifier(stub_clf_cp)
+        warp_calls: List[Tuple[Tuple[int, int], int, int]] = []
+        face_shapes: List[Tuple[int, int]] = []
+        real_warp = rm.cv2.warpPerspective
+        real_face_mask = rm._build_river_tile_face_mask
+
+        def _spy_warp(src, M, dsize, flags=cv2.INTER_LINEAR, *args, **kwargs):
+            warp_calls.append((tuple(dsize), int(flags), int(src.ndim)))
+            return real_warp(src, M, dsize, flags=flags, *args, **kwargs)
+
+        def _spy_face_mask(bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> np.ndarray:
+            face_shapes.append(bgr.shape[:2])
+            return real_face_mask(bgr, hsv=hsv)
+
+        stage_cp, _ = rm.extract_active_stage(self.chipeng_full)
+        with (
+            mock.patch.object(rm.cv2, "warpPerspective", side_effect=_spy_warp),
+            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+        ):
+            res_cp = rm.analyze_mahjong_image(
+                stage_cp,
+                classifier=spy_cp,
+                locator=_StubLocator(boxes_cp),
+                compute_advice=False,
+            )
+
+        exp_cp = EXPECTED_TEST_DATA["下家&对家副露.png"]
+        self.assertTrue(res_cp.mahjong_detected)
+        self.assertEqual(len(spy_cp.batch_calls), 1, f"Expected 1 whole-table locator batch call, got {spy_cp.batch_calls}")
+        self.assertEqual(spy_cp.batch_calls[0], (53, 32))
+        self.assertEqual(spy_cp.single_calls, 0)
+        self.assertEqual([t.code for t in res_cp.tiles], exp_cp["hand_codes"])
+        self.assertEqual(res_cp.mpsz_split_drawn, exp_cp["split_mpsz"])
+        for seat in rm.RIVER_SEAT_ORDER:
+            self.assertEqual([t.code for t in res_cp.rivers[seat].tiles], exp_cp["rivers"][seat], seat)
+            self.assertEqual(
+                [(m.meld_type, m.mpsz, m.called_tile) for m in res_cp.melds[seat].melds],
+                exp_cp["melds"][seat],
+                seat,
+            )
+        self.assertEqual(rm.format_table_visible_mpsz(res_cp), exp_cp["table_visible_mpsz"])
+        # Locator skips face-mask warp (include_face_mask=False): only 1x 2400x2400 BGR warp, 0 full-stage face masks
+        self.assertEqual(len(warp_calls), 1)
+        self.assertEqual(warp_calls[0][0], (2400, 2400))
+        self.assertEqual(warp_calls[0][2], 3)
+        self.assertEqual(face_shapes.count(stage_cp.shape[:2]), 0)
+
+        # 2) 测试图_12.png (with ankan 2222p, both with & without face-down boxes) also runs in 1 batch_size=32 call
+        exp_t12 = EXPECTED_TEST_DATA["测试图_12.png"]
+        for omit_backs, exp_crops in ((False, 60), (True, 58)):
+            b_12, stub_12 = self._build_gt_boxes_and_stub_classifier(
+                "测试图_12.png", self.t12_full, omit_face_down_boxes=omit_backs
+            )
+            spy_12 = _BatchSpyLocatorClassifier(stub_12)
+            res_12 = rm.analyze_mahjong_image(
+                self.t12_full,
+                classifier=spy_12,
+                locator=_StubLocator(b_12),
+                compute_advice=False,
+            )
+            self.assertTrue(res_12.mahjong_detected, f"omit_backs={omit_backs}")
+            self.assertEqual(spy_12.batch_calls, [(exp_crops, 32)], f"omit_backs={omit_backs}")
+            self.assertEqual(spy_12.single_calls, 0)
+            self.assertEqual([t.code for t in res_12.tiles], exp_t12["hand_codes"])
+            self.assertEqual(
+                [(m.meld_type, m.mpsz, m.called_tile) for m in res_12.melds["right"].melds],
+                exp_t12["melds"]["right"],
+            )
+            self.assertEqual(rm.format_table_visible_mpsz(res_12), exp_t12["table_visible_mpsz"])
+
+        # 3) Legacy 1-arg _predict_probs_summary_batch(crops) stub remains compatible and still runs in 1 call
+        legacy_batch_lens: List[int] = []
+
+        class _LegacyOneArgStub:
+            def _predict_probs_summary_batch(self, crops_bgr):
+                legacy_batch_lens.append(len(crops_bgr))
+                return stub_clf_cp._predict_probs_summary_batch(crops_bgr)  # type: ignore[attr-defined]
+
+        res_legacy = rm.analyze_mahjong_image(
+            self.chipeng_full,
+            classifier=_LegacyOneArgStub(),
+            locator=_StubLocator(boxes_cp),
+            compute_advice=False,
+        )
+        self.assertEqual(legacy_batch_lens, [53])
+        self.assertEqual(res_legacy.mpsz_split_drawn, exp_cp["split_mpsz"])
+
+        # 4) Single-tile fallback (only classify_tile, no _predict_probs_summary_batch) preserves
+        #    is_low_res=False for hand and is_low_res=True for rivers & melds
+        class _SingleTileOnlyLocatorStub:
+            def __init__(self, inner_stub: object) -> None:
+                self._inner = inner_stub
+                self.low_res_flags: List[bool] = []
+
+            def classify_tile(self, crop_bgr: np.ndarray, is_low_res: bool = False):
+                self.low_res_flags.append(bool(is_low_res))
+                _, _, _, best_tile, tile_prob, _ = self._inner._predict_probs_summary(crop_bgr)  # type: ignore[attr-defined]
+                return str(best_tile), float(tile_prob)
+
+        single_stub = _SingleTileOnlyLocatorStub(stub_clf_cp)
+        res_single = rm.analyze_mahjong_image(
+            self.chipeng_full,
+            classifier=single_stub,
+            locator=_StubLocator(boxes_cp),
+            compute_advice=False,
+        )
+        self.assertTrue(res_single.mahjong_detected)
+        self.assertEqual(len(single_stub.low_res_flags), 53)
+        self.assertEqual(single_stub.low_res_flags[:14], [False] * 14)
+        self.assertEqual(single_stub.low_res_flags[14:], [True] * 39)
+        self.assertEqual([t.code for t in res_single.tiles], exp_cp["hand_codes"])
+        self.assertEqual(rm.format_table_visible_mpsz(res_single), exp_cp["table_visible_mpsz"])
+
+        # 5) Real tile_cnn.onnx Locator end-to-end check: 1 whole-table batch call with batch_size=32
+        tile_onnx = REPO_DIR / "vision_training" / "outputs" / "tile_cnn.onnx"
+        if tile_onnx.is_file():
+            real_cnn = rm.TileCnnBackend(tile_onnx)
+            b_12_real, _ = self._build_gt_boxes_and_stub_classifier("测试图_12.png", self.t12_full)
+            real_batch_calls: List[Tuple[int, int]] = []
+            orig_summary_batch = real_cnn._predict_probs_summary_batch
+
+            def _spy_real_summary_batch(crops_bgr, batch_size: int = rm.CNN_TILE_DEFAULT_BATCH_SIZE):
+                real_batch_calls.append((len(crops_bgr), int(batch_size)))
+                return orig_summary_batch(crops_bgr, batch_size=batch_size)
+
+            ort_chunks: List[int] = []
+            if isinstance(real_cnn._net, rm._OrtOnnxNet):
+                orig_ort_run = real_cnn._net.session.run
+
+                def _spy_ort_run(output_names, input_feed, *args, **kwargs):
+                    ort_chunks.append(int(next(iter(input_feed.values())).shape[0]))
+                    return orig_ort_run(output_names, input_feed, *args, **kwargs)
+
+                with (
+                    mock.patch.object(real_cnn, "_predict_probs_summary_batch", side_effect=_spy_real_summary_batch),
+                    mock.patch.object(real_cnn._net.session, "run", side_effect=_spy_ort_run),
+                ):
+                    res_real_12 = rm.analyze_mahjong_image(
+                        self.t12_full,
+                        classifier=real_cnn,
+                        locator=_StubLocator(b_12_real),
+                        compute_advice=False,
+                    )
+                self.assertEqual(ort_chunks, [32, 28])
+            else:
+                with mock.patch.object(real_cnn, "_predict_probs_summary_batch", side_effect=_spy_real_summary_batch):
+                    res_real_12 = rm.analyze_mahjong_image(
+                        self.t12_full,
+                        classifier=real_cnn,
+                        locator=_StubLocator(b_12_real),
+                        compute_advice=False,
+                    )
+            self.assertEqual(real_batch_calls, [(60, 32)])
+            self.assertEqual([t.code for t in res_real_12.tiles], exp_t12["hand_codes"])
+            for seat in rm.RIVER_SEAT_ORDER:
+                self.assertEqual([t.code for t in res_real_12.rivers[seat].tiles], exp_t12["rivers"][seat], seat)
+            self.assertEqual(
+                [(m.meld_type, m.mpsz, m.called_tile) for m in res_real_12.melds["right"].melds],
+                exp_t12["melds"]["right"],
             )
 
     def test_locator_cli_validation_wiring_and_watch_reuse(self) -> None:
@@ -5675,7 +5753,24 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
             self.assertFalse(loc_b.tile_classifier.prefer_ort)
 
     def test_classify_tiles_batch_and_whole_table_single_batch_in_analyze(self) -> None:
-        # 1) Spy classifier with classify_tiles_batch -> exactly 1 batch call for entire table
+        # 0) Verify default batch_size == 32 across TileCnnBackend and inference helpers
+        self.assertEqual(rm.CNN_TILE_DEFAULT_BATCH_SIZE, 32)
+        for fn in (
+            rm.TileCnnBackend._forward_probs_batch,
+            rm.TileCnnBackend._predict_probs_summary_batch,
+            rm.TileCnnBackend.classify_tiles_batch,
+            rm._classify_crops_with_backend,
+            rm._call_predict_probs_summary_batch,
+            rm.BoardDetectorBackend.detect,
+            rm.TileLocatorBackend.detect,
+        ):
+            self.assertEqual(
+                inspect.signature(fn).parameters["batch_size"].default,
+                32,
+                f"Expected batch_size default 32 on {fn.__qualname__}",
+            )
+
+        # 1) Spy classifier with classify_tiles_batch -> exactly 1 batch call for entire table with batch_size=32
         class _BatchSpyClassifier:
             def __init__(self) -> None:
                 self.batch_calls: List[Tuple[int, int]] = []
@@ -5685,7 +5780,7 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
                 self.single_calls += 1
                 return ("1m", 0.9)
 
-            def classify_tiles_batch(self, crops_bgr, is_low_res=False, batch_size=16):
+            def classify_tiles_batch(self, crops_bgr, is_low_res=False, batch_size=32):
                 self.batch_calls.append((len(crops_bgr), batch_size))
                 return [("1m", 0.95) for _ in crops_bgr]
 
@@ -5693,7 +5788,7 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
         res_batch = rm.analyze_mahjong_image(self.t12_full, classifier=spy_clf, compute_advice=False)
         self.assertTrue(res_batch.mahjong_detected)
         self.assertEqual(len(spy_clf.batch_calls), 1, f"Expected 1 whole-table batch call, got {spy_clf.batch_calls}")
-        self.assertEqual(spy_clf.batch_calls[0][1], 16)
+        self.assertEqual(spy_clf.batch_calls[0][1], 32)
         self.assertEqual(spy_clf.single_calls, 0)
         total_face_up_melds = sum(
             1
@@ -5729,7 +5824,7 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
         self.assertEqual(low_res_count, total_rivers + total_face_up_melds)
         self.assertEqual(default_count, len(res_single.tiles))
 
-        # 3) TileCnnBackend.classify_tiles_batch handles empty, invalid crops, bad clamping, and _batch_supported fallback
+        # 3) TileCnnBackend.classify_tiles_batch defaults to batch_size=32, handles empty, invalid crops, bad clamping, and _batch_supported fallback
         class _FakeCnnNet:
             def __init__(self, fail_batch: bool = False) -> None:
                 self.fail_batch = fail_batch
@@ -5762,7 +5857,7 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
                 clf_ok = rm.TileCnnBackend(dummy_onnx)
             self.assertEqual(clf_ok.classify_tiles_batch([]), [])
             good_crop = np.full((32, 24, 3), 200, dtype=np.uint8)
-            preds_ok = clf_ok.classify_tiles_batch([good_crop, None, good_crop], batch_size=16)
+            preds_ok = clf_ok.classify_tiles_batch([good_crop, None, good_crop])
             self.assertEqual(preds_ok[0][0], "2p")
             self.assertGreater(preds_ok[0][1], 0.99)
             self.assertEqual(preds_ok[1][1], 0.05)  # invalid crop fallback
@@ -5770,10 +5865,16 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
             self.assertLessEqual(preds_ok[2][1], 0.25)  # bad crop clamped to <= 0.25
             self.assertEqual(fake_ok.batch_shapes, [(2, 3, 64, 64)])
 
+            # Default batch_size=32 chunks 35 crops into 32 + 3
+            fake_ok.batch_shapes.clear()
+            preds_35 = clf_ok.classify_tiles_batch([good_crop] * 35)
+            self.assertEqual(len(preds_35), 35)
+            self.assertEqual(fake_ok.batch_shapes, [(32, 3, 64, 64), (3, 3, 64, 64)])
+
             fake_no_batch = _FakeCnnNet(fail_batch=True)
             with mock.patch.object(rm, "_load_onnx_net", return_value=fake_no_batch):
                 clf_fb = rm.TileCnnBackend(dummy_onnx)
-            preds_fb = clf_fb.classify_tiles_batch([good_crop, good_crop, good_crop], batch_size=16)
+            preds_fb = clf_fb.classify_tiles_batch([good_crop, good_crop, good_crop])
             self.assertFalse(clf_fb._batch_supported)
             self.assertEqual(len(preds_fb), 3)
             self.assertEqual(preds_fb[0][0], "2p")
@@ -5795,7 +5896,7 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
         self.assertTrue(tile_ort._net.dynamic_batch_patched)
 
         rng = np.random.default_rng(42)
-        crops_16 = [rng.integers(0, 255, size=(60, 42, 3), dtype=np.uint8) for _ in range(16)]
+        crops_32 = [rng.integers(0, 255, size=(60, 42, 3), dtype=np.uint8) for _ in range(32)]
         orig_run = tile_ort._net.session.run
         run_batches: List[int] = []
 
@@ -5804,10 +5905,10 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
             return orig_run(output_names, input_feed, *args, **kwargs)
 
         with mock.patch.object(tile_ort._net.session, "run", side_effect=_counting_run):
-            ort_preds = tile_ort.classify_tiles_batch(crops_16, batch_size=16)
-        self.assertEqual(run_batches, [16], "batch=16 must execute in 1 ORT session.run call")
+            ort_preds = tile_ort.classify_tiles_batch(crops_32)
+        self.assertEqual(run_batches, [32], "default batch=32 must execute in 1 ORT session.run call")
 
-        cv_preds = tile_cv.classify_tiles_batch(crops_16, batch_size=16)
+        cv_preds = tile_cv.classify_tiles_batch(crops_32)
         self.assertEqual([c for c, _ in ort_preds], [c for c, _ in cv_preds])
         max_tile_diff = max(abs(p1 - p2) for (_, p1), (_, p2) in zip(ort_preds, cv_preds))
         self.assertLess(max_tile_diff, 1e-4, f"Tile ORT vs cv2.dnn diff={max_tile_diff}")
@@ -5835,6 +5936,102 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
             self.assertLess(float(np.max(np.abs(d_hm_o - d_hm_c))), 1e-4)
             self.assertLess(float(np.max(np.abs(d_box_o - d_box_c))), 1e-4)
             self.assertLess(float(np.max(np.abs(d_cls_o - d_cls_c))), 1e-4)
+
+    def test_removed_region_toggles_cli_rejection_and_always_all_regions_reuse(self) -> None:
+        script = str(REPO_DIR / "mahjongsoul_advisor.py")
+        chipeng_path = TEST_DATA_DIR / "下家&对家副露.png"
+
+        # 1) CLI --help omits --no-hand/--no-rivers/--no-melds and rejects each with exit code 2
+        proc_help = subprocess.run(
+            [sys.executable, script, "--help"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
+        for removed_flag in ("--no-hand", "--no-rivers", "--no-melds"):
+            self.assertNotIn(removed_flag, proc_help.stdout)
+            proc_bad = subprocess.run(
+                [sys.executable, script, "--image", str(chipeng_path), removed_flag],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 2, f"Expected exit code 2 for {removed_flag}")
+
+        # 2) Public & internal APIs no longer accept recognize_hand/recognize_rivers/recognize_melds/show_hand
+        for fn in (
+            rm.analyze_mahjong_image,
+            rm._analyze_stage_with_locator,
+            rm.capture_and_analyze_screen,
+            rm.run_watch_loop,
+            rm.format_recognition_report,
+            rm.print_recognition_report,
+        ):
+            params = inspect.signature(fn).parameters
+            for removed_param in ("recognize_hand", "recognize_rivers", "recognize_melds", "show_hand"):
+                self.assertNotIn(removed_param, params, f"{fn.__name__} still accepts {removed_param}")
+
+        # 3) Always-all-regions optimization (font-independent via TileCnnBackend or batch stub):
+        #    single 2400x2400 BGR warp, single full-stage face_mask, single hand segmentation with
+        #    hand_bboxes & stage_hsv reused by melds, and full report includes hand + rivers + melds.
+        tile_onnx = REPO_DIR / "vision_training" / "outputs" / "tile_cnn.onnx"
+        if tile_onnx.is_file():
+            clf_obj: object = rm.TileCnnBackend(tile_onnx)
+            check_exact_mpsz = True
+        else:
+            class _FastStub:
+                def classify_tiles_batch(self, crops_bgr, is_low_res=False, batch_size=32):
+                    return [("1m", 0.95) for _ in crops_bgr]
+
+            clf_obj = _FastStub()
+            check_exact_mpsz = False
+
+        chipeng_stage, _ = rm.extract_active_stage(_read_bgr(chipeng_path))
+        face_shapes: List[Tuple[int, int]] = []
+        warp_calls: List[Tuple[Tuple[int, int], int, int]] = []
+        real_face_mask = rm._build_river_tile_face_mask
+        real_warp = rm.cv2.warpPerspective
+
+        def _spy_face_mask(bgr: np.ndarray, hsv: Optional[np.ndarray] = None) -> np.ndarray:
+            face_shapes.append(bgr.shape[:2])
+            return real_face_mask(bgr, hsv=hsv)
+
+        def _spy_warp(src, M, dsize, flags=cv2.INTER_LINEAR, *args, **kwargs):
+            warp_calls.append((tuple(dsize), int(flags), int(src.ndim)))
+            return real_warp(src, M, dsize, flags=flags, *args, **kwargs)
+
+        with (
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
+            mock.patch.object(rm, "_build_river_tile_face_mask", side_effect=_spy_face_mask),
+            mock.patch.object(rm.cv2, "warpPerspective", side_effect=_spy_warp),
+            mock.patch.object(rm, "segment_bottom_hand_tiles", wraps=rm.segment_bottom_hand_tiles) as m_hand,
+            mock.patch.object(rm, "segment_discard_rivers", wraps=rm.segment_discard_rivers) as m_rivers,
+            mock.patch.object(rm, "segment_player_melds", wraps=rm.segment_player_melds) as m_melds,
+        ):
+            res = rm.analyze_mahjong_image(chipeng_stage, classifier=clf_obj)
+
+        self.assertTrue(res.mahjong_detected)
+        self.assertEqual(m_compass.call_count, 1)
+        self.assertEqual(face_shapes.count(chipeng_stage.shape[:2]), 1)
+        self.assertEqual(len(face_shapes), 2)
+        self.assertEqual(m_hand.call_count, 1)
+        self.assertIsNotNone(m_hand.call_args.kwargs.get("stage_hsv"))
+        self.assertEqual(m_melds.call_count, 1)
+        self.assertEqual(m_melds.call_args.kwargs.get("hand_bboxes"), [t.bbox_stage for t in res.tiles])
+        self.assertIs(m_hand.call_args.kwargs.get("stage_hsv"), m_melds.call_args.kwargs.get("stage_hsv"))
+        self.assertIsNotNone(m_rivers.call_args.kwargs.get("warp_ctx"))
+        self.assertIs(m_rivers.call_args.kwargs.get("warp_ctx"), m_melds.call_args.kwargs.get("warp_ctx"))
+        cubic_warps = [c for c in warp_calls if (c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC]
+        self.assertEqual(len(cubic_warps), 1)
+        self.assertEqual(cubic_warps[0][0], (2400, 2400))
+        self.assertEqual(len(warp_calls), 3)
+
+        report = rm.format_recognition_report(res, "unit-test")
+        self.assertIn("--- 手牌识别结果 ---", report)
+        self.assertIn("--- 牌河识别结果 ---", report)
+        self.assertIn("--- 副露识别结果 ---", report)
+        self.assertIn("--- 牌河+副露汇总 ---", report)
+        if check_exact_mpsz:
+            exp = EXPECTED_TEST_DATA["下家&对家副露.png"]
+            self.assertEqual(res.mpsz_split_drawn, exp["split_mpsz"])
+            self.assertEqual(rm.format_table_visible_mpsz(res), exp["table_visible_mpsz"])
 
 
 if __name__ == "__main__":
