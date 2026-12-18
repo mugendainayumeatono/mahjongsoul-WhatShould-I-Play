@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -128,6 +128,16 @@ class _PrelocatedStage:
     stage_rect: Optional[Tuple[int, int, int, int]] = None
     compass_quad: Optional[np.ndarray] = None
     compass_checked: bool = False
+    glare_detected: bool = False
+
+
+@dataclass
+class _WatchGeometryCache:
+    """--watch 模式 Tier L1 跨帧游戏舞台与记分盘几何缓存"""
+    frame_shape: Tuple[int, int]
+    stage_rect: Tuple[int, int, int, int]
+    compass_quad: np.ndarray
+    H_val_96: np.ndarray
 
 
 @dataclass
@@ -862,20 +872,154 @@ def _fast_strip_black_borders_with_rect(client_bgr: np.ndarray) -> Tuple[np.ndar
     return client_bgr[sy1:sy2, sx1:sx2], (sx1, sy1, sx2, sy2)
 
 
+_WATCH_VAL_96_DST: np.ndarray = np.array(
+    [[16.0, 16.0], [80.0, 16.0], [80.0, 80.0], [16.0, 80.0]],
+    dtype=np.float32,
+)
+
+
+def _make_watch_geometry_cache(
+    frame_shape: Tuple[int, int],
+    stage_rect: Tuple[int, int, int, int],
+    compass_quad: Union[np.ndarray, Sequence[Tuple[float, float]]],
+) -> Optional[_WatchGeometryCache]:
+    """根据已定位的舞台矩形与记分盘四角构造 Tier L1 几何验证缓存（预计算 96x96 透视矩阵）。"""
+    fh, fw = int(frame_shape[0]), int(frame_shape[1])
+    sx1, sy1, sx2, sy2 = (int(stage_rect[0]), int(stage_rect[1]), int(stage_rect[2]), int(stage_rect[3]))
+    if not (0 <= sx1 < sx2 <= fw and 0 <= sy1 < sy2 <= fh and (sx2 - sx1) >= 240 and (sy2 - sy1) >= 180):
+        return None
+    quad = np.asarray(compass_quad, dtype=np.float32).reshape(-1, 2)
+    if quad.shape != (4, 2) or not np.all(np.isfinite(quad)):
+        return None
+    quad_copy = np.ascontiguousarray(quad, dtype=np.float32).copy()
+    try:
+        h_val = cv2.getPerspectiveTransform(quad_copy, _WATCH_VAL_96_DST)
+    except cv2.error:
+        return None
+    if h_val is None or not np.all(np.isfinite(h_val)):
+        return None
+    return _WatchGeometryCache(
+        frame_shape=(fh, fw),
+        stage_rect=(sx1, sy1, sx2, sy2),
+        compass_quad=quad_copy,
+        H_val_96=h_val,
+    )
+
+
+def _validate_cached_stage_and_compass(
+    client_bgr: np.ndarray,
+    cache: _WatchGeometryCache,
+) -> bool:
+    """
+    < 1 ms 极速校验缓存的舞台矩形与记分盘四角在当前帧中是否仍然精确对齐：
+    1. 校验整帧尺寸与舞台矩形越界。
+    2. 仅透视变换 96x96 记分盘检验片，检查内部深灰主体、金色文字与亮度对比度。
+    3. 检查四条边框内外带对比度（灵敏捕获窗口拖拽/缩放，同时容忍立直棒与回合发光条）。
+    """
+    if client_bgr is None or client_bgr.ndim != 3 or client_bgr.shape[:2] != cache.frame_shape:
+        return False
+    fh, fw = client_bgr.shape[:2]
+    sx1, sy1, sx2, sy2 = cache.stage_rect
+    if not (0 <= sx1 < sx2 <= fw and 0 <= sy1 < sy2 <= fh and (sx2 - sx1) >= 240 and (sy2 - sy1) >= 180):
+        return False
+
+    stage_bgr = client_bgr[sy1:sy2, sx1:sx2]
+    patch = cv2.warpPerspective(stage_bgr, cache.H_val_96, (96, 96), flags=cv2.INTER_LINEAR)
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    body, gold = _compass_body_and_gold(hsv)
+
+    # 1) 内部区域校验 [20:76, 20:76]
+    if float(body[20:76, 20:76].mean()) < 0.55:
+        return False
+    if float(gold[20:76, 20:76].mean()) < 0.008:
+        return False
+    if float(gray[20:76, 20:76].std()) < 12.0:
+        return False
+
+    # 2) 四边对齐校验（容忍立直棒亮白条与回合金色发光条，拒绝窗口平移/缩放/换界面）
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    inside_ok = (
+        body
+        | ((v_ch >= 165) & (s_ch <= 55))
+        | ((h_ch >= 14) & (h_ch <= 42) & (s_ch >= 45) & (v_ch >= 130))
+    )
+
+    in_ok_top = float(inside_ok[17:22, 26:70].mean())
+    in_ok_bot = float(inside_ok[74:79, 26:70].mean())
+    in_ok_left = float(inside_ok[26:70, 17:22].mean())
+    in_ok_right = float(inside_ok[26:70, 74:79].mean())
+    if in_ok_top < 0.58 or in_ok_bot < 0.58 or in_ok_left < 0.58 or in_ok_right < 0.58:
+        return False
+
+    raw_body_edges = (
+        float(body[17:22, 26:70].mean()),
+        float(body[74:79, 26:70].mean()),
+        float(body[26:70, 17:22].mean()),
+        float(body[26:70, 74:79].mean()),
+    )
+    if sum(1 for val in raw_body_edges if val >= 0.70) < 2:
+        return False
+
+    out_top = float(body[8:14, 26:70].mean())
+    out_bot = float(body[82:88, 26:70].mean())
+    out_left = float(body[26:70, 11:15].mean())
+    out_right = float(body[26:70, 81:85].mean())
+    if out_top > 0.42 or out_bot > 0.35 or out_left > 0.35 or out_right > 0.35:
+        return False
+
+    if (
+        (in_ok_top - out_top) < 0.30
+        or (in_ok_bot - out_bot) < 0.30
+        or (in_ok_left - out_left) < 0.30
+        or (in_ok_right - out_right) < 0.30
+    ):
+        return False
+
+    # 3) 紧贴边界 1-2px 阶跃对齐校验（记分盘外框映射到 [16..80]，精准捕获小幅拖拽与缩放；顶边适度放宽以兼容对家立直棒）
+    if (
+        float(inside_ok[26:70, 17:19].mean()) < 0.65
+        or float(inside_ok[26:70, 78:80].mean()) < 0.65
+        or float(inside_ok[78:80, 26:70].mean()) < 0.65
+        or float(inside_ok[18:20, 26:70].mean()) < 0.50
+    ):
+        return False
+    if (
+        float(body[26:70, 14:16].mean()) > 0.25
+        or float(body[26:70, 81:83].mean()) > 0.25
+        or float(body[81:82, 26:70].mean()) > 0.35
+    ):
+        return False
+
+    return True
+
+
 def _locate_stage_for_glare_check(
     client_bgr: np.ndarray,
     from_screen: bool,
     stage_rect_hint: Optional[Tuple[int, int, int, int]] = None,
     compass_quad_hint: Optional[np.ndarray] = None,
+    geometry_cache: Optional[_WatchGeometryCache] = None,
+    static_nogame_bgr: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int, int, int]], Optional[np.ndarray], bool]:
     """
     为高光预检定位雀魂游戏舞台，返回 (stage_bgr, stage_rect, compass_quad, compass_checked)：
-    - 窗口捕获模式 (from_screen=False)：画面本身已是游戏窗口，仅快速裁黑边 (<0.2ms)，不执行记分盘检测。
+    - 若传入 --watch Tier L1 几何缓存且极速验证命中，直接复用舞台矩形与记分盘四角（同时加速 --screen 与 --window）。
+    - 窗口捕获模式 (from_screen=False)：未命中缓存时仅快速裁黑边 (<0.2ms)，不执行记分盘检测。
     - 直接读屏模式 (from_screen=True)：不假设窗口全屏/最大化，通过桌央记分盘自动查找并裁出桌面中任意位置/大小的雀魂窗口；
       重截期间优先复用首帧定位到的 stage_rect_hint 与 compass_quad_hint，并透传给后续 analyze_mahjong_image 避免重复定位。
     """
     h, w = client_bgr.shape[:2]
+    if stage_rect_hint is None and geometry_cache is not None:
+        if _validate_cached_stage_and_compass(client_bgr, geometry_cache):
+            cx1, cy1, cx2, cy2 = geometry_cache.stage_rect
+            return client_bgr[cy1:cy2, cx1:cx2], geometry_cache.stage_rect, geometry_cache.compass_quad, True
+
     if not from_screen:
+        if stage_rect_hint is not None and compass_quad_hint is not None:
+            hx1, hy1, hx2, hy2 = stage_rect_hint
+            if 0 <= hx1 < hx2 <= w and 0 <= hy1 < hy2 <= h and (hx2 - hx1) >= 240 and (hy2 - hy1) >= 180:
+                return client_bgr[hy1:hy2, hx1:hx2], stage_rect_hint, compass_quad_hint, True
         stage, rect = _fast_strip_black_borders_with_rect(client_bgr)
         return stage, rect, None, False
 
@@ -883,6 +1027,13 @@ def _locate_stage_for_glare_check(
         hx1, hy1, hx2, hy2 = stage_rect_hint
         if 0 <= hx1 < hx2 <= w and 0 <= hy1 < hy2 <= h and (hx2 - hx1) >= 240 and (hy2 - hy1) >= 180:
             return client_bgr[hy1:hy2, hx1:hx2], stage_rect_hint, compass_quad_hint, (compass_quad_hint is not None)
+
+    if (
+        static_nogame_bgr is not None
+        and client_bgr.shape == static_nogame_bgr.shape
+        and np.array_equal(client_bgr, static_nogame_bgr)
+    ):
+        return None, None, None, True
 
     base_stage, (sx1, sy1, sx2, sy2) = _fast_strip_black_borders_with_rect(client_bgr)
     compass = detect_table_compass(base_stage)
@@ -902,6 +1053,8 @@ def detect_tile_face_glare(
     from_screen: bool = False,
     stage_rect_hint: Optional[Tuple[int, int, int, int]] = None,
     compass_quad_hint: Optional[np.ndarray] = None,
+    geometry_cache: Optional[_WatchGeometryCache] = None,
+    static_nogame_bgr: Optional[np.ndarray] = None,
 ) -> TileGlareCheckResult:
     """
     手牌区整体极速高光遮挡检测（不做牌河检测、不做逐张手牌切分）：
@@ -917,6 +1070,8 @@ def detect_tile_face_glare(
         from_screen=from_screen,
         stage_rect_hint=stage_rect_hint,
         compass_quad_hint=compass_quad_hint,
+        geometry_cache=geometry_cache,
+        static_nogame_bgr=static_nogame_bgr,
     )
     if stage is None:
         return TileGlareCheckResult(
@@ -1068,6 +1223,8 @@ def _capture_with_glare_debounce(
     retry_delay_sec: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
     sleep_fn: Optional[Callable[[float], None]] = None,
     prelocated_out: Optional[_PrelocatedStage] = None,
+    geometry_cache: Optional[_WatchGeometryCache] = None,
+    static_nogame_bgr: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     通用截图高光防抖包装器：
@@ -1089,19 +1246,25 @@ def _capture_with_glare_debounce(
 
     def _fill_prelocated(chk: Optional[TileGlareCheckResult]) -> None:
         if prelocated_out is not None and chk is not None:
-            prelocated_out.stage_rect = chk.stage_rect
-            prelocated_out.compass_quad = chk.compass_quad
-            prelocated_out.compass_checked = chk.compass_checked
+            if from_screen or chk.compass_checked:
+                prelocated_out.stage_rect = chk.stage_rect
+                prelocated_out.compass_quad = chk.compass_quad
+                prelocated_out.compass_checked = chk.compass_checked
+            prelocated_out.glare_detected = bool(chk.has_glare)
 
     for attempt in range(attempts):
         frame = capture_fn()
-        check = detect_tile_face_glare(
-            frame,
-            from_screen=from_screen,
-            stage_rect_hint=cached_stage_rect,
-            compass_quad_hint=cached_compass_quad,
-        )
-        if check.stage_rect is not None:
+        glare_kwargs: Dict[str, object] = {
+            "from_screen": from_screen,
+            "stage_rect_hint": cached_stage_rect,
+            "compass_quad_hint": cached_compass_quad,
+        }
+        if attempt == 0 and geometry_cache is not None:
+            glare_kwargs["geometry_cache"] = geometry_cache
+        if attempt == 0 and static_nogame_bgr is not None:
+            glare_kwargs["static_nogame_bgr"] = static_nogame_bgr
+        check = detect_tile_face_glare(frame, **glare_kwargs)  # type: ignore[arg-type]
+        if check.stage_rect is not None and (from_screen or check.compass_checked):
             cached_stage_rect = check.stage_rect
         if check.compass_quad is not None:
             cached_compass_quad = check.compass_quad
@@ -1125,6 +1288,8 @@ def capture_window_client_bgr(
     avoid_glare: bool = True,
     glare_max_retries: int = DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
     glare_retry_delay: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
+    _prelocated_out: Optional[_PrelocatedStage] = None,
+    _geometry_cache: Optional[_WatchGeometryCache] = None,
 ) -> np.ndarray:
     """
     通过 Windows Graphics Capture (WGC) 零入侵捕获指定窗口的客户区 (Client Area) 画面，
@@ -1156,6 +1321,8 @@ def capture_window_client_bgr(
         from_screen=False,
         max_retries=glare_max_retries,
         retry_delay_sec=glare_retry_delay,
+        prelocated_out=_prelocated_out,
+        geometry_cache=_geometry_cache,
     )
 
 
@@ -1209,6 +1376,8 @@ def capture_screen_buffer_bgr(
     glare_max_retries: int = DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
     glare_retry_delay: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
     _prelocated_out: Optional[_PrelocatedStage] = None,
+    _geometry_cache: Optional[_WatchGeometryCache] = None,
+    _static_nogame_bgr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
     """
     通过 mss 直接从系统屏幕显示缓冲区抓取屏幕图像，返回 (screen_bgr, (left, top, right, bottom))。
@@ -1289,6 +1458,8 @@ def capture_screen_buffer_bgr(
                 max_retries=glare_max_retries,
                 retry_delay_sec=glare_retry_delay,
                 prelocated_out=_prelocated_out,
+                geometry_cache=_geometry_cache,
+                static_nogame_bgr=_static_nogame_bgr,
             )
         else:
             final_bgr = _grab_once()
@@ -1386,10 +1557,11 @@ def _locate_embedded_mahjong_stage_with_compass(
     h_r = max(1, wy2_r - wy1_r)
     wx1_r = max(0, int(round(fcx - 0.5 * h_r * (4.0 / 3.0))))
     wx2_r = min(fw, int(round(fcx + 0.5 * h_r * (4.0 / 3.0))))
+    q_rough: Optional[np.ndarray] = None
     if (wx2_r - wx1_r) >= 240 and (wy2_r - wy1_r) >= 180:
         q_rough = detect_table_compass(full_bgr[wy1_r:wy2_r, wx1_r:wx2_r])
         if q_rough is not None:
-            q_abs = q_rough + np.array([wx1_r, wy1_r], dtype=np.float32)
+            q_abs = q_rough.astype(np.float64) + np.array([wx1_r, wy1_r], dtype=np.float64)
             q_top = 0.5 * float(q_abs[0, 1] + q_abs[1, 1])
             q_bot = 0.5 * float(q_abs[2, 1] + q_abs[3, 1])
             q_h = q_bot - q_top
@@ -1408,12 +1580,12 @@ def _locate_embedded_mahjong_stage_with_compass(
         wy1_est = wy1_r
         wy2_est = wy2_r
 
-    full_gray = cv2.cvtColor(full_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     xa_h = max(0, int(round(fcx - 1.5 * fcw)))
     xb_h = min(fw, int(round(fcx + 1.5 * fcw)))
     if xb_h - xa_h < 20:
         return None
-    dy = np.abs(full_gray[1:, xa_h:xb_h] - full_gray[:-1, xa_h:xb_h]).mean(axis=1)
+    h_strip_gray = cv2.cvtColor(full_bgr[:, xa_h:xb_h], cv2.COLOR_BGR2GRAY)
+    dy = cv2.absdiff(h_strip_gray[1:, :], h_strip_gray[:-1, :]).mean(axis=1)
     snap_y = max(3, int(round(0.025 * h_est)))
     ty_a = max(0, wy1_est - snap_y)
     ty_b = min(fh - 2, wy1_est + snap_y)
@@ -1437,7 +1609,8 @@ def _locate_embedded_mahjong_stage_with_compass(
     yb_v = min(wy2 - 10, int(round(fcy + 1.5 * fch)))
     if yb_v - ya_v < 20:
         return None
-    dx = np.abs(full_gray[ya_v:yb_v, 1:] - full_gray[ya_v:yb_v, :-1]).mean(axis=0)
+    v_strip_gray = cv2.cvtColor(full_bgr[ya_v:yb_v, :], cv2.COLOR_BGR2GRAY)
+    dx = cv2.absdiff(v_strip_gray[:, 1:], v_strip_gray[:, :-1]).mean(axis=0)
 
     best_pair: Optional[Tuple[int, int]] = None
     best_edge = 5.0
@@ -1468,10 +1641,94 @@ def _locate_embedded_mahjong_stage_with_compass(
     if (wx2 - wx1) < 320 or (wy2 - wy1) < 240:
         return None
     crop = full_bgr[wy1:wy2, wx1:wx2]
-    crop_compass = detect_table_compass(crop)
+    crop_compass: Optional[np.ndarray] = None
+    if q_rough is not None:
+        cw_crop = float(wx2 - wx1)
+        ch_crop = float(wy2 - wy1)
+        h_diff_ratio = abs(float(wy2_r - wy1_r) - ch_crop) / max(ch_crop, 1.0)
+        q_shifted = (
+            q_rough.astype(np.float64) + np.array([wx1_r - wx1, wy1_r - wy1], dtype=np.float64)
+        ).astype(np.float32)
+        if (
+            h_diff_ratio <= 0.15
+            and float(q_shifted[:, 0].min()) >= 0.33 * cw_crop
+            and float(q_shifted[:, 0].max()) <= 0.67 * cw_crop
+            and float(q_shifted[:, 1].min()) >= 0.24 * ch_crop
+            and float(q_shifted[:, 1].max()) <= 0.60 * ch_crop
+        ):
+            crop_compass = q_shifted
+    if crop_compass is None:
+        crop_compass = detect_table_compass(crop)
     if crop_compass is None:
         return None
     return (wx1, wy1, wx2, wy2), crop, crop_compass
+
+
+def _row_or_col_p95_gt_16(vec_u8: np.ndarray) -> bool:
+    """精确判定 uint8 一维向量的 95 分位数是否严格大于 16（与 np.percentile(..., 95) > 16 位精确等价）。"""
+    n = vec_u8.size
+    if n == 0:
+        return False
+    pos = 0.95 * float(n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    cnt = int(np.count_nonzero(vec_u8 > 16))
+    if cnt >= n - lo:
+        return True
+    if lo == hi or cnt < n - hi:
+        return False
+    return float(np.percentile(vec_u8, 95)) > 16.0
+
+
+def _detect_nonblack_stage_rect(client_bgr: np.ndarray) -> Tuple[int, int, int, int]:
+    """
+    精确检测上下左右纯黑边 (95 分位 <= 16) 并返回有效画布矩形 (sx1, sy1, sx2, sy2)。
+    与全帧 np.percentile(gray, 95, axis=1/0) 数学上 100% 等价：无黑边帧仅需检测四条最外边缘 (<0.05ms)。
+    """
+    h, w = client_bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return (0, 0, w, h)
+
+    # 若四条最外边界的 p95 均 > 16，无论内部如何，有效行/列首尾必覆盖全画幅 (0, 0, w, h)
+    top_gray = cv2.cvtColor(client_bgr[0:1, :], cv2.COLOR_BGR2GRAY)[0]
+    bot_gray = cv2.cvtColor(client_bgr[h - 1:h, :], cv2.COLOR_BGR2GRAY)[0]
+    left_gray = cv2.cvtColor(client_bgr[:, 0:1], cv2.COLOR_BGR2GRAY)[:, 0]
+    right_gray = cv2.cvtColor(client_bgr[:, w - 1:w], cv2.COLOR_BGR2GRAY)[:, 0]
+    if (
+        _row_or_col_p95_gt_16(top_gray)
+        and _row_or_col_p95_gt_16(bot_gray)
+        and _row_or_col_p95_gt_16(left_gray)
+        and _row_or_col_p95_gt_16(right_gray)
+    ):
+        return (0, 0, w, h)
+
+    gray = cv2.cvtColor(client_bgr, cv2.COLOR_BGR2GRAY)
+    gt16 = gray > 16
+
+    def _valid_indices(cnts: np.ndarray, axis_len: int, is_row: bool) -> np.ndarray:
+        pos = 0.95 * float(axis_len - 1)
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        valid = cnts >= (axis_len - lo)
+        if lo < hi:
+            borderline = np.where(cnts == (axis_len - hi))[0]
+            for idx in borderline:
+                line = gray[idx, :] if is_row else gray[:, idx]
+                if float(np.percentile(line, 95)) > 16.0:
+                    valid[idx] = True
+        return np.where(valid)[0]
+
+    valid_rows = _valid_indices(np.count_nonzero(gt16, axis=1), w, is_row=True)
+    valid_cols = _valid_indices(np.count_nonzero(gt16, axis=0), h, is_row=False)
+
+    if len(valid_rows) < h * 0.4 or len(valid_cols) < w * 0.4:
+        return (0, 0, w, h)
+    return (
+        int(valid_cols[0]),
+        int(valid_rows[0]),
+        int(valid_cols[-1]) + 1,
+        int(valid_rows[-1]) + 1,
+    )
 
 
 def _extract_active_stage_with_compass(
@@ -1481,21 +1738,10 @@ def _extract_active_stage_with_compass(
     去除窗口黑边并定位雀魂画布，同时返回已检测到的桌央记分盘四角坐标以避免重复检测。
     """
     h, w = client_bgr.shape[:2]
-    gray = cv2.cvtColor(client_bgr, cv2.COLOR_BGR2GRAY)
-
-    # 检测上下左右纯黑边 (亮度均值与高分位都很低)
-    row_p95 = np.percentile(gray, 95, axis=1)
-    col_p95 = np.percentile(gray, 95, axis=0)
-
-    valid_rows = np.where(row_p95 > 16)[0]
-    valid_cols = np.where(col_p95 > 16)[0]
-
-    if len(valid_rows) < h * 0.4 or len(valid_cols) < w * 0.4:
-        sx1, sy1, sx2, sy2 = 0, 0, w, h
+    sx1, sy1, sx2, sy2 = _detect_nonblack_stage_rect(client_bgr)
+    if (sx1, sy1, sx2, sy2) == (0, 0, w, h):
         stage_bgr = client_bgr
     else:
-        sy1, sy2 = int(valid_rows[0]), int(valid_rows[-1]) + 1
-        sx1, sx2 = int(valid_cols[0]), int(valid_cols[-1]) + 1
         stage_bgr = client_bgr[sy1:sy2, sx1:sx2]
 
     compass_quad = detect_table_compass(stage_bgr)
@@ -1524,6 +1770,63 @@ def extract_active_stage(client_bgr: np.ndarray) -> Tuple[np.ndarray, Tuple[int,
     return stage_bgr, stage_rect
 
 
+def _percentile_u8_bincount(arr: np.ndarray, q: float) -> float:
+    """利用 256-bin 直方图精确计算 uint8 数组的线性插值分位数（与 np.percentile 位精确等价）。"""
+    flat = arr.ravel()
+    n = flat.size
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(flat[0])
+    pos = (q / 100.0) * float(n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    hist = np.bincount(flat, minlength=256)
+    cdf = np.cumsum(hist)
+    v_lo = int(np.searchsorted(cdf, lo + 1, side="left"))
+    if lo == hi:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cdf, hi + 1, side="left"))
+    return float(v_lo) + float(v_hi - v_lo) * (pos - float(lo))
+
+
+def _percentile_1d_fast(arr: np.ndarray, q: float) -> float:
+    """基于 np.partition 的一维精确线性插值分位数（等价于 np.percentile(arr, q)）。"""
+    flat = arr.ravel()
+    n = flat.size
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(flat[0])
+    pos = (q / 100.0) * float(n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(np.partition(flat, lo)[lo])
+    part = np.partition(flat, (lo, hi))
+    v_lo = float(part[lo])
+    v_hi = float(part[hi])
+    return v_lo + (v_hi - v_lo) * (pos - float(lo))
+
+
+def _percentile_rows_fast(mat: np.ndarray, q: float) -> np.ndarray:
+    """基于 np.partition 的按行批量线性插值分位数（等价于 np.percentile(mat, q, axis=1)）。"""
+    m = mat.shape[1]
+    if m == 0:
+        return np.zeros(mat.shape[0], dtype=np.float64)
+    if m == 1:
+        return mat[:, 0].astype(np.float64)
+    pos = (q / 100.0) * float(m - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return np.partition(mat, lo, axis=1)[:, lo].astype(np.float64)
+    part = np.partition(mat, (lo, hi), axis=1)
+    v_lo = part[:, lo].astype(np.float64)
+    v_hi = part[:, hi].astype(np.float64)
+    return v_lo + (v_hi - v_lo) * (pos - float(lo))
+
+
 def _compute_vertical_seam_signal(
     gray_band: np.ndarray, col_top: np.ndarray, col_bot: np.ndarray, min_col_h: float,
     margin_end_frac: float = 0.13, default_margin: float = 235.0,
@@ -1533,26 +1836,70 @@ def _compute_vertical_seam_signal(
     """计算相邻麻将牌垂直拼缝响应信号（复用手牌、牌河与副露三处共用的上下留白暗度 + 可选梯度/高度阶跃逻辑）。"""
     h, w = gray_band.shape[:2]
     seam_sig = np.zeros(w, dtype=np.float32)
-    for rx in range(2, w - 2):
-        if col_valid is not None and not col_valid[rx]:
-            continue
-        yt = max(0, int(col_top[rx]))
-        yb = min(h, int(col_bot[rx]))
-        ch = yb - yt
-        if ch < min_col_h:
-            continue
-        m_top = gray_band[yt + int(0.03 * ch):yt + int(margin_end_frac * ch), rx]
-        m_bot = gray_band[yb - int(margin_end_frac * ch):yb - int(0.03 * ch), rx]
-        margin_dark = 255.0 - 0.5 * (
-            (float(m_top.mean()) if m_top.size else default_margin) +
-            (float(m_bot.mean()) if m_bot.size else default_margin)
+    if w <= 4 or h <= 0:
+        return seam_sig
+
+    rx_all = np.arange(2, w - 2, dtype=np.intp)
+    yt_all = np.maximum(0, col_top[rx_all].astype(np.intp))
+    yb_all = np.minimum(h, col_bot[rx_all].astype(np.intp))
+    ch_all = yb_all - yt_all
+    active = ch_all >= min_col_h
+    if col_valid is not None:
+        active &= np.asarray(col_valid[rx_all], dtype=bool)
+    if not np.any(active):
+        return seam_sig
+
+    rx = rx_all[active]
+    yt = yt_all[active]
+    yb = yb_all[active]
+    ch_f = (yb - yt).astype(np.float64)
+    k = np.arange(rx.size, dtype=np.intp)
+
+    cs_gray = np.empty((h + 1, rx.size), dtype=np.float64)
+    cs_gray[0, :] = 0.0
+    np.cumsum(gray_band[:, rx], axis=0, dtype=np.float64, out=cs_gray[1:, :])
+
+    t1 = np.clip(yt + (0.03 * ch_f).astype(np.intp), 0, h)
+    t2 = np.clip(yt + (float(margin_end_frac) * ch_f).astype(np.intp), 0, h)
+    b1 = np.clip(yb - (float(margin_end_frac) * ch_f).astype(np.intp), 0, h)
+    b2 = np.clip(yb - (0.03 * ch_f).astype(np.intp), 0, h)
+
+    t_cnt = t2 - t1
+    b_cnt = b2 - b1
+    t_mean = np.where(
+        t_cnt > 0,
+        (cs_gray[t2, k] - cs_gray[t1, k]) / np.maximum(t_cnt, 1),
+        float(default_margin),
+    )
+    b_mean = np.where(
+        b_cnt > 0,
+        (cs_gray[b2, k] - cs_gray[b1, k]) / np.maximum(b_cnt, 1),
+        float(default_margin),
+    )
+    val = (255.0 - 0.5 * (t_mean + b_mean)) * 1.4
+
+    if grad_x is not None:
+        cs_gx = np.empty((h + 1, rx.size), dtype=np.float64)
+        cs_gx[0, :] = 0.0
+        np.cumsum(grad_x[:, rx], axis=0, dtype=np.float64, out=cs_gx[1:, :])
+        g1 = np.clip(yt + (0.05 * ch_f).astype(np.intp), 0, h)
+        g2 = np.clip(yb - (0.05 * ch_f).astype(np.intp), 0, h)
+        g_cnt = g2 - g1
+        g_mean = np.where(
+            g_cnt > 0,
+            (cs_gx[g2, k] - cs_gx[g1, k]) / np.maximum(g_cnt, 1),
+            np.nan,
         )
-        val = margin_dark * 1.4
-        if grad_x is not None:
-            val += float(grad_x[yt + int(0.05 * ch):yb - int(0.05 * ch), rx].mean()) * 0.5
-        if step_weight > 0.0:
-            val += abs(float(col_top[min(w - 1, rx + 2)]) - float(col_top[max(0, rx - 2)])) * step_weight
-        seam_sig[rx] = max(0.0, val) if clamp_nonneg else val
+        val = val + g_mean * 0.5
+
+    if step_weight > 0.0:
+        val = val + np.abs(
+            col_top[rx + 2].astype(np.float64) - col_top[rx - 2].astype(np.float64)
+        ) * float(step_weight)
+
+    if clamp_nonneg:
+        val = np.maximum(0.0, val)
+    seam_sig[rx] = val.astype(np.float32)
     return seam_sig
 
 
@@ -1561,18 +1908,21 @@ def _fill_interior_holes(mask_u8: np.ndarray, max_hole_area: Optional[int] = Non
     h, w = mask_u8.shape
     padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
     padded[1:-1, 1:-1] = mask_u8
-    flood = padded.copy()
     ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
-    cv2.floodFill(flood, ff_mask, (0, 0), 255)
-    holes = cv2.bitwise_not(flood)[1:-1, 1:-1]
+    cv2.floodFill(padded, ff_mask, (0, 0), 255)
+    holes = cv2.bitwise_not(padded[1:-1, 1:-1])
     if max_hole_area is not None:
-        n_hl, lbl_hl, st_hl, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
-        if n_hl > 1:
-            keep_lut = np.zeros(n_hl, dtype=np.uint8)
-            keep_lut[1:] = (st_hl[1:, cv2.CC_STAT_AREA] <= max_hole_area).astype(np.uint8) * 255
-            holes = keep_lut[lbl_hl]
-        else:
-            holes = np.zeros_like(holes)
+        total_holes = cv2.countNonZero(holes)
+        if total_holes == 0:
+            return mask_u8.copy()
+        if total_holes > max_hole_area:
+            n_hl, lbl_hl, st_hl, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
+            if n_hl > 1:
+                keep_lut = np.zeros(n_hl, dtype=np.uint8)
+                keep_lut[1:] = (st_hl[1:, cv2.CC_STAT_AREA] <= max_hole_area).astype(np.uint8) * 255
+                holes = keep_lut[lbl_hl]
+            else:
+                holes = np.zeros_like(holes)
     return cv2.bitwise_or(mask_u8, holes)
 
 
@@ -1603,7 +1953,7 @@ def segment_bottom_hand_tiles(
     L_ch = lab[:, :, 0]
 
     # 自适应象牙白牌底阈值（兼顾正常亮牌与立直/食替变暗状态）
-    p92_v = float(np.percentile(V_ch, 92))
+    p92_v = _percentile_u8_bincount(V_ch, 92.0)
     v_thresh = max(130, min(172, int(round(p92_v * 0.68))))
     ivory = ((V_ch >= v_thresh) & (S_ch <= 68) & (L_ch >= max(125, v_thresh - 10))).astype(np.uint8) * 255
 
@@ -2037,19 +2387,94 @@ def _build_river_tile_face_mask(
     """构建牌河白色/模切灰白/粉色宝牌底二值掩码，排除高饱和桌布花纹干扰"""
     if hsv is None:
         hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
-    b = stage_bgr[:, :, 0].astype(np.int16)
-    g = stage_bgr[:, :, 1].astype(np.int16)
-    r = stage_bgr[:, :, 2].astype(np.int16)
-    chroma = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
-    neutral = (hsv[:, :, 2] >= 130) & (hsv[:, :, 1] <= 26) & (chroma <= 26)
-    pink_dora = (
-        (r >= 182) & (g >= 125) & (b >= 118)
-        & ((r - g) >= 18) & ((r - g) <= 68)
-        & ((r - b) >= 16)
-        & (np.abs(g - b) <= 16)
-        & (hsv[:, :, 1] <= 74)
-    )
-    return (neutral | pink_dora).astype(np.uint8) * 255
+    # 数学上在 OpenCV uint8 HSV 空间中 (V >= 130) & (S <= 26) 必蕴含 chroma <= 26（与原式位精确等价）
+    fm = cv2.inRange(hsv, (0, 0, 130), (255, 26, 255))
+    pink_cand = cv2.inRange(stage_bgr, (118, 125, 182), (255, 255, 255))
+    cv2.subtract(pink_cand, fm, dst=pink_cand)
+    pts = cv2.findNonZero(pink_cand)
+    if pts is not None:
+        xy = pts.reshape(-1, 2)
+        xs = xy[:, 0]
+        ys = xy[:, 1]
+        s_ok = hsv[ys, xs, 1] <= 74
+        if np.any(s_ok):
+            ys = ys[s_ok]
+            xs = xs[s_ok]
+            px = stage_bgr[ys, xs]
+            b = px[:, 0].astype(np.int16)
+            g = px[:, 1].astype(np.int16)
+            r = px[:, 2].astype(np.int16)
+            rg = r - g
+            ok = (rg >= 18) & (rg <= 68) & ((r - b) >= 16) & (np.abs(g - b) <= 16)
+            if np.any(ok):
+                fm[ys[ok], xs[ok]] = 255
+    return fm
+
+
+def _fit_compass_x_of_y(ys: np.ndarray, xs: np.ndarray) -> Optional[Tuple[float, float]]:
+    # 先以首点平移归零再调用 Huber fitLine，确保跨窗口裁剪原点平移完全不变 (0 ULP 漂移)
+    y_ref = float(ys[0])
+    x_ref = float(xs[0])
+    pts = np.stack([xs - x_ref, ys - y_ref], axis=1).reshape(-1, 1, 2).astype(np.float32)
+    vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
+    if abs(float(vy)) < 1e-4:
+        return None
+    m = float(vx) / float(vy)
+    b = (float(x0) - m * float(y0)) + x_ref - m * y_ref
+    return m, b
+
+
+def _fit_compass_outer_side(
+    ys: Sequence[float] | np.ndarray,
+    xs: Sequence[float] | np.ndarray,
+    side: str,
+) -> Optional[Tuple[float, float]]:
+    """拟合外包络直线，免疫彩色/异形立直棒或回合发光条在边中段造成的内凹缺口（float64 向量化等价实现）。"""
+    y_arr = np.asarray(ys, dtype=np.float64)
+    x_arr = np.asarray(xs, dtype=np.float64)
+    n = y_arr.size
+    span_y = float(y_arr[-1] - y_arr[0]) if n >= 2 else 0.0
+    if n < 8 or span_y < 15.0:
+        return _fit_compass_x_of_y(y_arr, x_arr)
+    idx_top = np.where(y_arr <= y_arr[0] + 0.40 * span_y)[0][::2]
+    idx_bot = np.where(y_arr >= y_arr[0] + 0.60 * span_y)[0][::2]
+    if idx_top.size == 0 or idx_bot.size == 0:
+        return _fit_compass_x_of_y(y_arr, x_arr)
+
+    yi = y_arr[idx_top][:, None]
+    xi = x_arr[idx_top][:, None]
+    yj = y_arr[idx_bot][None, :]
+    xj = x_arr[idx_bot][None, :]
+    dy = yj - yi
+    valid_pair = dy >= 15.0
+    safe_dy = np.where(valid_pair, dy, 1.0)
+    m_mat = (xj - xi) / safe_dy
+    valid_pair &= np.abs(m_mat) <= 0.30
+    if not np.any(valid_pair):
+        return _fit_compass_x_of_y(y_arr, x_arr)
+
+    ii_flat, jj_flat = np.nonzero(valid_pair)
+    m_cand = m_mat[ii_flat, jj_flat]
+    b_cand = x_arr[idx_top[ii_flat]] - m_cand * y_arr[idx_top[ii_flat]]
+    pred = m_cand[:, None] * y_arr[None, :] + b_cand[:, None]
+    diff = (x_arr[None, :] - pred) if side == "right" else (pred - x_arr[None, :])
+    n_out = np.count_nonzero(diff > 2.0, axis=1)
+    max_out = max(2, int(0.06 * n))
+    ok_cand = n_out <= max_out
+    if not np.any(ok_cand):
+        return _fit_compass_x_of_y(y_arr, x_arr)
+
+    n_in = np.count_nonzero(np.abs(diff) <= 2.2, axis=1)
+    scores = np.where(ok_cand, n_in.astype(np.float64) - 3.0 * n_out.astype(np.float64), -np.inf)
+    best_k = int(np.argmax(scores))
+    m = float(m_cand[best_k])
+    b = float(b_cand[best_k])
+    inliers = np.abs(x_arr - (m * y_arr + b)) <= 2.5
+    if int(np.count_nonzero(inliers)) >= 6:
+        refit = _fit_compass_x_of_y(y_arr[inliers], x_arr[inliers])
+        if refit is not None:
+            return refit
+    return m, b
 
 
 def detect_table_compass(
@@ -2071,21 +2496,25 @@ def detect_table_compass(
         scale = float(H_WORK) / float(orig_h)
         work_w = max(64, int(round(orig_w * scale)))
         work_h = H_WORK
-        interp = cv2.INTER_AREA if orig_h > H_WORK else cv2.INTER_CUBIC
-        work_bgr = cv2.resize(stage_bgr, (work_w, work_h), interpolation=interp)
     else:
         work_w, work_h = orig_w, orig_h
-        work_bgr = stage_bgr
-
-    scale_x = float(work_w) / float(orig_w)
-    scale_y = float(work_h) / float(orig_h)
 
     rx1, rx2 = int(round(work_w * 0.33)), int(round(work_w * 0.67))
     ry1, ry2 = int(round(work_h * 0.24)), int(round(work_h * 0.60))
     if rx2 - rx1 < 40 or ry2 - ry1 < 40:
         return None
 
-    roi_bgr = work_bgr[ry1:ry2, rx1:rx2]
+    if not is_work_native:
+        ox1 = max(0, min(orig_w - 1, int(round(float(rx1) * float(orig_w) / float(work_w)))))
+        ox2 = max(ox1 + 1, min(orig_w, int(round(float(rx2) * float(orig_w) / float(work_w)))))
+        oy1 = max(0, min(orig_h - 1, int(round(float(ry1) * float(orig_h) / float(work_h)))))
+        oy2 = max(oy1 + 1, min(orig_h, int(round(float(ry2) * float(orig_h) / float(work_h)))))
+        interp = cv2.INTER_AREA if orig_h > H_WORK else cv2.INTER_CUBIC
+        roi_bgr = cv2.resize(stage_bgr[oy1:oy2, ox1:ox2], (rx2 - rx1, ry2 - ry1), interpolation=interp)
+    else:
+        ox1, oy1, ox2, oy2 = rx1, ry1, rx2, ry2
+        roi_bgr = stage_bgr[ry1:ry2, rx1:rx2]
+
     roi_h, roi_w = roi_bgr.shape[:2]
     roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
     roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
@@ -2097,19 +2526,21 @@ def detect_table_compass(
     else:
         raw_tm = _build_river_tile_face_mask(roi_bgr, hsv=roi_hsv)
     n_tm, lbl_tm, st_tm, _ = cv2.connectedComponentsWithStats(raw_tm, connectivity=8)
-    clean_tm = np.zeros_like(raw_tm)
-    stick_mask = np.zeros_like(raw_tm)
+    clean_lut = np.zeros(n_tm, dtype=np.uint8)
+    stick_lut = np.zeros(n_tm, dtype=np.uint8)
     for t_lbl in range(1, n_tm):
         tx, ty, tw, th, t_area = st_tm[t_lbl]
         touches_border = (tx <= 1 or ty <= 1 or (tx + tw) >= (roi_w - 1) or (ty + th) >= (roi_h - 1))
         short_side = min(tw, th)
         long_side = max(tw, th)
         if (not touches_border) and short_side <= 15 and long_side >= 20 and (float(long_side) / float(max(short_side, 1)) >= 2.1) and t_area <= 550:
-            stick_mask[lbl_tm == t_lbl] = 255
+            stick_lut[t_lbl] = 255
             continue
         if (not touches_border) and t_area < 250 and short_side <= 16 and long_side <= 22:
             continue
-        clean_tm[lbl_tm == t_lbl] = 255
+        clean_lut[t_lbl] = 255
+    clean_tm = clean_lut[lbl_tm]
+    stick_mask = stick_lut[lbl_tm]
 
     tile_barrier = cv2.dilate(clean_tm, np.ones((3, 3), dtype=np.uint8))
     stick_fill = cv2.dilate(stick_mask, np.ones((5, 5), dtype=np.uint8)) > 0
@@ -2154,80 +2585,41 @@ def detect_table_compass(
         return None
 
     bx, by, bw, bh, _ = stats[best_lbl]
-    comp = (labels == best_lbl)
+    comp_box = labels[by:by + bh, bx:bx + bw] == best_lbl
 
-    ys_list: List[float] = []
-    ls_list: List[float] = []
-    rs_list: List[float] = []
-    for yr in range(int(bh * 0.12), int(bh * 0.88)):
-        xs = np.where(comp[by + yr, bx:bx + bw])[0]
-        if len(xs) > bw * 0.55:
-            ys_list.append(float(ry1 + by + yr))
-            ls_list.append(float(rx1 + bx + xs[0]))
-            rs_list.append(float(rx1 + bx + xs[-1]))
+    yr_a, yr_b = int(bh * 0.12), int(bh * 0.88)
+    if yr_b > yr_a:
+        row_sub = comp_box[yr_a:yr_b, :]
+        row_ok = np.count_nonzero(row_sub, axis=1) > (bw * 0.55)
+        if np.any(row_ok):
+            row_sel = row_sub[row_ok]
+            ys_arr = (ry1 + by + yr_a + np.nonzero(row_ok)[0]).astype(np.float64)
+            ls_arr = (rx1 + bx + np.argmax(row_sel, axis=1)).astype(np.float64)
+            rs_arr = (rx1 + bx + (bw - 1 - np.argmax(row_sel[:, ::-1], axis=1))).astype(np.float64)
+        else:
+            ys_arr = ls_arr = rs_arr = np.empty(0, dtype=np.float64)
+    else:
+        ys_arr = ls_arr = rs_arr = np.empty(0, dtype=np.float64)
 
-    tops: List[float] = []
-    bots: List[float] = []
-    for xr in range(int(bw * 0.18), int(bw * 0.82)):
-        ys = np.where(comp[by:by + bh, bx + xr])[0]
-        if len(ys) > bh * 0.55:
-            tops.append(float(ry1 + by + ys[0]))
-            bots.append(float(ry1 + by + ys[-1]))
+    xr_a, xr_b = int(bw * 0.18), int(bw * 0.82)
+    if xr_b > xr_a:
+        col_sub = comp_box[:, xr_a:xr_b]
+        col_ok = np.count_nonzero(col_sub, axis=0) > (bh * 0.55)
+        if np.any(col_ok):
+            col_sel = col_sub[:, col_ok]
+            tops_arr = (ry1 + by + np.argmax(col_sel, axis=0)).astype(np.float64)
+            bots_arr = (ry1 + by + (bh - 1 - np.argmax(col_sel[::-1, :], axis=0))).astype(np.float64)
+        else:
+            tops_arr = bots_arr = np.empty(0, dtype=np.float64)
+    else:
+        tops_arr = bots_arr = np.empty(0, dtype=np.float64)
 
-    if len(ys_list) < 8 or len(tops) < 8 or len(bots) < 8:
+    if ys_arr.size < 8 or tops_arr.size < 8 or bots_arr.size < 8:
         return None
 
-    def _fit_x_of_y(ys: List[float], xs: List[float]) -> Optional[Tuple[float, float]]:
-        pts = np.stack([xs, ys], axis=1).reshape(-1, 1, 2).astype(np.float32)
-        vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
-        if abs(float(vy)) < 1e-4:
-            return None
-        m = float(vx) / float(vy)
-        b = float(x0) - m * float(y0)
-        return m, b
-
-    def _fit_outer_side(ys: List[float], xs: List[float], side: str) -> Optional[Tuple[float, float]]:
-        """拟合外包络直线，免疫彩色/异形立直棒或回合发光条在边中段造成的内凹缺口"""
-        y_arr = np.array(ys, dtype=np.float32)
-        x_arr = np.array(xs, dtype=np.float32)
-        n = len(y_arr)
-        span_y = float(y_arr[-1] - y_arr[0])
-        if n < 8 or span_y < 15.0:
-            return _fit_x_of_y(ys, xs)
-        idx_top = np.where(y_arr <= y_arr[0] + 0.40 * span_y)[0]
-        idx_bot = np.where(y_arr >= y_arr[0] + 0.60 * span_y)[0]
-        best: Optional[Tuple[float, float, float]] = None
-        for i in idx_top[::2]:
-            for j in idx_bot[::2]:
-                dy = float(y_arr[j] - y_arr[i])
-                if dy < 15.0:
-                    continue
-                m = float(x_arr[j] - x_arr[i]) / dy
-                if abs(m) > 0.30:
-                    continue
-                b = float(x_arr[i]) - m * float(y_arr[i])
-                pred = m * y_arr + b
-                diff = (x_arr - pred) if side == "right" else (pred - x_arr)
-                n_out = int((diff > 2.0).sum())
-                if n_out > max(2, int(0.06 * n)):
-                    continue
-                n_in = int((np.abs(diff) <= 2.2).sum())
-                score = float(n_in) - 3.0 * float(n_out)
-                if best is None or score > best[0]:
-                    best = (score, m, b)
-        if best is None:
-            return _fit_x_of_y(ys, xs)
-        _, m, b = best
-        inliers = np.abs(x_arr - (m * y_arr + b)) <= 2.5
-        if int(inliers.sum()) >= 6:
-            refit = _fit_x_of_y(y_arr[inliers].tolist(), x_arr[inliers].tolist())
-            if refit is not None:
-                return refit
-        return m, b
-
-    def _outer_plateau(vals: List[float], want_min: bool) -> float:
+    def _outer_plateau(vals: np.ndarray, want_min: bool) -> float:
         """取最外侧平台中位数，同时忽略极端角落风牌凸起与中段立直棒凹槽"""
-        arr = np.sort(np.array(vals, dtype=np.float32))
+        arr = np.sort(vals.astype(np.float32))
         if not want_min:
             arr = arr[::-1]
         min_cnt = max(4, int(round(0.12 * len(arr))))
@@ -2237,15 +2629,15 @@ def detect_table_compass(
                 return float(np.median(inliers))
         return float(np.median(arr))
 
-    fit_l = _fit_outer_side(ys_list, ls_list, side="left")
-    fit_r = _fit_outer_side(ys_list, rs_list, side="right")
+    fit_l = _fit_compass_outer_side(ys_arr, ls_arr, side="left")
+    fit_r = _fit_compass_outer_side(ys_arr, rs_arr, side="right")
     if fit_l is None or fit_r is None:
         return None
 
     ml, bl = fit_l
     mr, br = fit_r
-    y_top = _outer_plateau(tops, want_min=True)
-    y_bot = _outer_plateau(bots, want_min=False)
+    y_top = _outer_plateau(tops_arr, want_min=True)
+    y_bot = _outer_plateau(bots_arr, want_min=False)
     if y_bot - y_top <= 20.0:
         return None
 
@@ -2262,8 +2654,11 @@ def detect_table_compass(
         return None
 
     quad_work = np.array([tl, tr, br_pt, bl_pt], dtype=np.float32)
-    quad_work[:, 0] /= scale_x
-    quad_work[:, 1] /= scale_y
+    if not is_work_native:
+        inv_sx = float(ox2 - ox1) / float(rx2 - rx1)
+        inv_sy = float(oy2 - oy1) / float(ry2 - ry1)
+        quad_work[:, 0] = float(ox1) + (quad_work[:, 0] - float(rx1)) * inv_sx
+        quad_work[:, 1] = float(oy1) + (quad_work[:, 1] - float(ry1)) * inv_sy
     return quad_work
 
 
@@ -2293,35 +2688,33 @@ def _trim_discard_tile_face(crop_bgr: np.ndarray, south_edge: str) -> Tuple[np.n
     if white_vals.size < 8:
         white_vals = v_ch[s_ch < 32]
     if white_vals.size < 8:
-        return crop_bgr, float(np.percentile(v_ch, 85))
+        return crop_bgr, _percentile_1d_fast(v_ch, 85.0)
 
     # 排除宝牌流光/镜面高光像素 (V>=246) 对基准象牙白亮度的拉偏，防止 3D 侧壁剥离误吞正常牌面
     non_glare_vals = white_vals[white_vals < 246]
     ref_white_vals = non_glare_vals if non_glare_vals.size >= max(8, int(white_vals.size * 0.25)) else white_vals
-    face_v = float(np.percentile(ref_white_vals, 85))
+    face_v = _percentile_1d_fast(ref_white_vals, 85.0)
 
     def _scan_trim(edge: str, max_frac: float, v_ratio: float) -> int:
+        thresh = face_v * v_ratio
         if edge in ("top", "bottom"):
             limit = int(ch * max_frac)
-            rng = range(0, limit) if edge == "top" else range(ch - 1, ch - 1 - limit, -1)
-            trimmed = 0
-            for idx in rng:
-                rv80 = float(np.percentile(v_ch[idx, :], 80))
-                if rv80 < face_v * v_ratio:
-                    trimmed += 1
-                else:
-                    break
-            return trimmed
-        limit = int(cw * max_frac)
-        rng = range(0, limit) if edge == "left" else range(cw - 1, cw - 1 - limit, -1)
-        trimmed = 0
-        for idx in rng:
-            cv80 = float(np.percentile(v_ch[:, idx], 80))
-            if cv80 < face_v * v_ratio:
-                trimmed += 1
+            if limit <= 0:
+                return 0
+            strip = v_ch[:limit, :] if edge == "top" else v_ch[ch - limit:ch, :][::-1]
+        else:
+            limit = int(cw * max_frac)
+            if limit <= 0:
+                return 0
+            if edge == "left":
+                strip = np.ascontiguousarray(v_ch[:, :limit].T)
             else:
-                break
-        return trimmed
+                strip = np.ascontiguousarray(v_ch[:, cw - limit:cw][:, ::-1].T)
+        p80 = _percentile_rows_fast(strip, 80.0)
+        ok = p80 >= thresh
+        if not np.any(ok):
+            return limit
+        return int(np.argmax(ok))
 
     south_v_ratio = 0.92 if face_v < 200.0 else 0.90
     other_v_ratio = 0.88 if face_v < 200.0 else 0.85
@@ -2339,6 +2732,40 @@ def _trim_discard_tile_face(crop_bgr: np.ndarray, south_edge: str) -> Tuple[np.n
     if ny2 - ny1 >= 10 and nx2 - nx1 >= 10:
         return crop_bgr[ny1:ny2, nx1:nx2], face_v
     return crop_bgr, face_v
+
+
+def _forward_rotate_points(pts: np.ndarray, rot_code: Optional[int], size: int) -> np.ndarray:
+    """将旋转前 size x size 正方形画布上的点映射到旋转后画布坐标（_inverse_rotate_points 的逆变换）。"""
+    if rot_code is None:
+        return pts
+    out = np.empty_like(pts, dtype=np.float32)
+    n_m1 = float(size - 1)
+    if rot_code == cv2.ROTATE_90_CLOCKWISE:
+        out[:, 0] = n_m1 - pts[:, 1]
+        out[:, 1] = pts[:, 0]
+    elif rot_code == cv2.ROTATE_180:
+        out[:, 0] = n_m1 - pts[:, 0]
+        out[:, 1] = n_m1 - pts[:, 1]
+    elif rot_code == cv2.ROTATE_90_COUNTERCLOCKWISE:
+        out[:, 0] = pts[:, 1]
+        out[:, 1] = n_m1 - pts[:, 0]
+    else:
+        return pts
+    return out
+
+
+def _rotation_homography(rot_code: Optional[int], size: int) -> np.ndarray:
+    """返回等价于 cv2.rotate(size x size, rot_code) 的 3x3 像素坐标变换矩阵 (float64)。"""
+    n_m1 = float(size - 1)
+    if rot_code is None:
+        return np.eye(3, dtype=np.float64)
+    if rot_code == cv2.ROTATE_90_CLOCKWISE:
+        return np.array([[0.0, -1.0, n_m1], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    if rot_code == cv2.ROTATE_180:
+        return np.array([[-1.0, 0.0, n_m1], [0.0, -1.0, n_m1], [0.0, 0.0, 1.0]], dtype=np.float64)
+    if rot_code == cv2.ROTATE_90_COUNTERCLOCKWISE:
+        return np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, n_m1], [0.0, 0.0, 1.0]], dtype=np.float64)
+    raise ValueError(f"Unsupported rot_code: {rot_code}")
 
 
 def _inverse_rotate_points(pts: np.ndarray, rot_code: Optional[int], size: int) -> np.ndarray:
@@ -2476,7 +2903,7 @@ def _detect_riichi_tile_interval(
     if neutral_v.size < 20:
         return None
 
-    b_msk = sub_msk & (v_r >= float(np.percentile(neutral_v, 85)) * 0.85)
+    b_msk = sub_msk & (v_r >= _percentile_u8_bincount(neutral_v, 85.0) * 0.85)
     b_has, rh_sub = b_msk.any(axis=0), b_msk.shape[0]
     b_top = np.where(b_has, np.argmax(b_msk, axis=0), rh_sub).astype(np.float32)
     b_bot = np.where(b_has, rh_sub - np.argmax(b_msk[::-1, :], axis=0), 0).astype(np.float32)
@@ -2485,7 +2912,7 @@ def _detect_riichi_tile_interval(
     if int(b_valid.sum()) < int(tw_nom * 0.8):
         return None
 
-    b_ref_h = float(np.percentile(b_h[b_valid], 80))
+    b_ref_h = _percentile_1d_fast(b_h[b_valid], 80.0)
     low_b = b_valid & ((b_ref_h - b_h) >= max(8.0, 0.12 * th_nom))
     low_b_u8 = cv2.morphologyEx((low_b.astype(np.uint8))[None, :] * 255, cv2.MORPH_CLOSE, np.ones((1, 7), dtype=np.uint8))[0] > 0
 
@@ -2517,15 +2944,70 @@ def _detect_riichi_tile_interval(
 
 @dataclass
 class _TableWarpContext:
-    """单帧共用的桌央透视校正画布（2400x2400 中央 1800x1800 子区域对应牌河标准画布）"""
+    """单帧共用的桌央透视校正上下文（按需组合单应性 INTER_CUBIC 局部变换 + 惰性完整 2400x2400 画布）"""
     compass_quad: np.ndarray
     H_mat: np.ndarray
     H_inv: np.ndarray
-    warped_bgr: np.ndarray
+    stage_bgr: np.ndarray
     warped_face: Optional[np.ndarray]
     canvas_size: int = 2400
     square_size: float = 360.0
     center: float = 1200.0
+    _warped_bgr: Optional[np.ndarray] = field(default=None, repr=False)
+
+    @property
+    def warped_bgr(self) -> np.ndarray:
+        """惰性生成完整 canvas_size x canvas_size 的 INTER_CUBIC 透视画布（保持向后兼容）。"""
+        if self._warped_bgr is None:
+            self._warped_bgr = cv2.warpPerspective(
+                self.stage_bgr, self.H_mat, (self.canvas_size, self.canvas_size), flags=cv2.INTER_CUBIC
+            )
+        return self._warped_bgr
+
+    def warp_rotated_roi(
+        self,
+        src: np.ndarray,
+        rot_code: Optional[int],
+        y1: int,
+        y2: int,
+        x1: int,
+        x2: int,
+        pad: int = 0,
+        flags: int = cv2.INTER_CUBIC,
+    ) -> np.ndarray:
+        """组合平移 + 旋转 + H_mat，直接对源图 (BGR 或单通道掩码) 按需透视变换出目标旋转 ROI。"""
+        out_h = int(y2) - int(y1)
+        out_w = int(x2) - int(x1)
+        if out_h <= 0 or out_w <= 0:
+            shape = (max(0, out_h), max(0, out_w)) + src.shape[2:]
+            return np.empty(shape, dtype=src.dtype)
+        rot_h = _rotation_homography(rot_code, self.canvas_size)
+        trans_h = np.array(
+            [[1.0, 0.0, -float(x1 + pad)], [0.0, 1.0, -float(y1 + pad)], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        m_roi = (trans_h @ rot_h) @ self.H_mat.astype(np.float64, copy=False)
+        return cv2.warpPerspective(src, m_roi, (out_w, out_h), flags=flags)
+
+    def warp_bgr_rotated_roi(
+        self,
+        rot_code: Optional[int],
+        y1: int,
+        y2: int,
+        x1: int,
+        x2: int,
+        pad: int = 0,
+        flags: int = cv2.INTER_CUBIC,
+    ) -> np.ndarray:
+        """等价于 _slice_rotated_roi(warped_bgr[pad:N-pad, pad:N-pad], rot_code, y1, y2, x1, x2)，仅对目标 ROI 做 INTER_CUBIC 透视变换。"""
+        if self._warped_bgr is not None and flags == cv2.INTER_CUBIC:
+            base = (
+                self._warped_bgr[pad:self.canvas_size - pad, pad:self.canvas_size - pad]
+                if pad > 0
+                else self._warped_bgr
+            )
+            return _slice_rotated_roi(base, rot_code, y1, y2, x1, x2)
+        return self.warp_rotated_roi(self.stage_bgr, rot_code, y1, y2, x1, x2, pad=pad, flags=flags)
 
 
 def _build_table_warp_context(
@@ -2535,7 +3017,7 @@ def _build_table_warp_context(
     canvas_size: int = 2400,
     include_face_mask: bool = True,
 ) -> Optional[_TableWarpContext]:
-    """构建牌河与副露共用的单应性透视画布与可选白底掩码"""
+    """构建牌河与副露共用的单应性透视上下文（BGR 采用按需 ROI INTER_CUBIC 变换，避免整张 2400x2400 冗余计算）"""
     S = 360.0
     C = float(canvas_size) * 0.5
     dst_sq = np.array(
@@ -2553,7 +3035,6 @@ def _build_table_warp_context(
     except np.linalg.LinAlgError:
         return None
 
-    warped_bgr = cv2.warpPerspective(stage_bgr, H_mat, (canvas_size, canvas_size), flags=cv2.INTER_CUBIC)
     warped_face: Optional[np.ndarray] = None
     if include_face_mask:
         face_mask = tile_face_mask if tile_face_mask is not None else _build_river_tile_face_mask(stage_bgr)
@@ -2562,7 +3043,7 @@ def _build_table_warp_context(
         compass_quad=compass_quad,
         H_mat=H_mat,
         H_inv=H_inv,
-        warped_bgr=warped_bgr,
+        stage_bgr=stage_bgr,
         warped_face=warped_face,
         canvas_size=canvas_size,
         square_size=S,
@@ -2623,7 +3104,6 @@ def segment_discard_rivers(
     CANVAS = 1800
     pad = (warp_ctx.canvas_size - CANVAS) // 2
     H_inv = warp_ctx.H_inv
-    warped = warp_ctx.warped_bgr[pad:pad + CANVAS, pad:pad + CANVAS] if pad > 0 else warp_ctx.warped_bgr
     raw_warped_face = warp_ctx.warped_face
     if raw_warped_face is None:
         face_mask = tile_bg_mask if tile_bg_mask is not None else _build_river_tile_face_mask(stage_bgr)
@@ -2631,10 +3111,8 @@ def segment_discard_rivers(
             face_mask, warp_ctx.H_mat, (warp_ctx.canvas_size, warp_ctx.canvas_size), flags=cv2.INTER_NEAREST
         )
     w_tile = raw_warped_face[pad:pad + CANVAS, pad:pad + CANVAS] if pad > 0 else raw_warped_face
-    w_solid = cv2.morphologyEx(w_tile, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
-    # 限制最大填洞面积 (~2.5 张牌)，防止桌面闭合反光线围成的整块桌布背景被误填成虚假第 3 排牌河
-    w_solid = _fill_interior_holes(w_solid, max_hole_area=int(round(0.12 * S * S)))
-    w_solid = cv2.morphologyEx(w_solid, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+    max_river_hole_area = int(round(0.12 * S * S))
+    morph_k5 = np.ones((5, 5), dtype=np.uint8)
 
     seat_configs = [
         ("self",   None,                          "bottom", 0.181),
@@ -2652,20 +3130,24 @@ def segment_discard_rivers(
     y_scan_a = int(round(C + 0.52 * S))
     y_scan_b = int(round(C + 0.72 * S))
     y_roi1 = max(0, int(round(C + 0.45 * S)))
-    y_roi2 = CANVAS
+    y_roi_end = min(CANVAS, int(round(C + 1.62 * S)))
 
     for seat, rot_code, south_edge, tw_ratio in seat_configs:
-        w_msk = w_solid if rot_code is None else cv2.rotate(w_solid, rot_code)
-        w_raw_t = w_tile if rot_code is None else cv2.rotate(w_tile, rot_code)
+        w_raw_t_roi = _slice_rotated_roi(w_tile, rot_code, y_roi1, y_roi_end, x_zone1, x_zone2)
+        if cv2.countNonZero(w_raw_t_roi) == 0:
+            continue
+        w_msk_roi = cv2.morphologyEx(w_raw_t_roi, cv2.MORPH_CLOSE, morph_k5)
+        # 限制最大填洞面积 (~2.5 张牌)，防止桌面闭合反光线围成的整块桌布背景被误填成虚假第 3 排牌河
+        w_msk_roi = _fill_interior_holes(w_msk_roi, max_hole_area=max_river_hole_area)
+        w_msk_roi = cv2.morphologyEx(w_msk_roi, cv2.MORPH_OPEN, morph_k5)
 
-        # 定位第 0 排起始 y（先判空，无河牌的座位直接跳过，避免无意义的 BGR ROI 旋转与灰度转换）
-        slot0_row_occ = (w_msk[y_scan_a:y_scan_b, slot0_a:slot0_b] > 0).mean(axis=1)
+        # 定位第 0 排起始 y（先判空，无河牌的座位直接跳过，避免无意义的 BGR ROI 透视变换与灰度转换）
+        slot0_row_occ = (
+            w_msk_roi[y_scan_a - y_roi1:y_scan_b - y_roi1, slot0_a - x_zone1:slot0_b - x_zone1] > 0
+        ).mean(axis=1)
         hit_y = np.where(slot0_row_occ >= 0.30)[0]
         if len(hit_y) == 0:
             continue
-
-        w_img_roi = _slice_rotated_roi(warped, rot_code, y_roi1, y_roi2, x_zone1, x_zone2)
-        w_gray_roi = cv2.cvtColor(w_img_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
         tw_nom = tw_ratio * S
         th_nom = 0.252 * S
@@ -2683,51 +3165,78 @@ def segment_discard_rivers(
                     break
 
                 # 在上一排底边下方寻找第 r_idx 排起始 y
-                sx_a = x_row0_start if x_row0_start is not None else slot0_a
-                sx_b = min(CANVAS, sx_a + int(round(0.20 * S)))
+                sx_a = max(x_zone1, x_row0_start if x_row0_start is not None else slot0_a)
+                sx_b = min(x_zone2, sx_a + int(round(0.20 * S)))
                 if prev_seam_line is not None:
                     sm_p, y0_p, x0_p = prev_seam_line
                     sx_mid = 0.5 * float(sx_a + sx_b)
                     search_ya = max(ry_cur + int(0.18 * S), int(round(y0_p + sm_p * (sx_mid - x0_p))))
                 else:
                     search_ya = max(ry_cur + int(0.18 * S), ry_prev_bot)
-                search_yb = min(CANVAS - int(0.20 * S), search_ya + int(0.14 * S))
-                if search_yb <= search_ya:
+                search_yb = min(y_roi_end, CANVAS - int(0.20 * S), search_ya + int(0.14 * S))
+                if search_yb <= search_ya or sx_b <= sx_a:
                     break
-                occ_next = (w_msk[search_ya:search_yb, sx_a:sx_b] > 0).mean(axis=1)
+                occ_next = (
+                    w_msk_roi[search_ya - y_roi1:search_yb - y_roi1, sx_a - x_zone1:sx_b - x_zone1] > 0
+                ).mean(axis=1)
                 hits_next = np.where(occ_next >= 0.30)[0]
                 if len(hits_next) == 0:
                     break
                 ry_cand = search_ya + int(hits_next[0])
                 # 确认左侧第 0 张位置确实存在实体白底牌块（同时校验填洞前原始白底掩码，防止误入桌布/头像/按钮）
-                check_h = min(CANVAS, ry_cand + int(round(0.20 * S)))
+                check_h = min(y_roi_end, ry_cand + int(round(0.20 * S)))
                 if (
-                    float((w_msk[ry_cand:check_h, sx_a:sx_b] > 0).mean()) < 0.35
-                    or float((w_raw_t[ry_cand:check_h, sx_a:sx_b] > 0).mean()) < 0.25
+                    check_h <= ry_cand
+                    or float((w_msk_roi[ry_cand - y_roi1:check_h - y_roi1, sx_a - x_zone1:sx_b - x_zone1] > 0).mean()) < 0.35
+                    or float((w_raw_t_roi[ry_cand - y_roi1:check_h - y_roi1, sx_a - x_zone1:sx_b - x_zone1] > 0).mean()) < 0.25
                 ):
                     break
                 ry_cur = ry_cand
 
+            # 按需仅对当前有效排执行 INTER_CUBIC 局部透视变换（保留完整三次插值锐度，跳过空排与无用区域）
+            x_row_max = min(x_zone2, int(round(C + 0.92 * S))) if r_idx < 2 else x_zone2
+            row_w = x_row_max - x_zone1
+            extra_top_shift = int(round(0.08 * S)) if (r_idx == 0 and south_edge == "top") else 0
+            extra_bot_margin = int(round(0.04 * S)) if r_idx == 2 else 0
+            y_band1 = max(y_roi1, ry_cur - int(round(0.06 * S)))
+            y_band2 = min(y_roi_end, ry_cur + extra_top_shift + int(round(0.295 * S)) + extra_bot_margin)
+            if y_band2 <= y_band1 or row_w <= 0:
+                break
+            w_img_band = warp_ctx.warp_bgr_rotated_roi(
+                rot_code, y_band1, y_band2, x_zone1, x_row_max, pad=pad, flags=cv2.INTER_CUBIC
+            )
+            w_gray_band = cv2.cvtColor(w_img_band, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
             # 对家(across)第0排顶边在原画面为南侧(+y)，先剥离顶边露出的3D牌身立面再搜索排间暗缝
             if r_idx == 0 and south_edge == "top":
-                fv_ya = min(CANVAS - 2, ry_cur + int(round(0.08 * S)))
-                fv_yb = min(CANVAS - 1, ry_cur + int(round(0.18 * S)))
+                fv_ya = min(y_band2 - 2, ry_cur + int(round(0.08 * S)))
+                fv_yb = min(y_band2 - 1, ry_cur + int(round(0.18 * S)))
                 if fv_yb > fv_ya:
-                    fv_top = float(np.percentile(w_gray_roi[fv_ya - y_roi1:fv_yb - y_roi1, slot0_a - x_zone1:slot0_b - x_zone1], 85))
-                    top_lim = min(CANVAS - 2, ry_cur + int(round(0.08 * S)))
-                    while ry_cur < top_lim and float(np.percentile(w_gray_roi[ry_cur - y_roi1, slot0_a - x_zone1:slot0_b - x_zone1], 85)) < fv_top * 0.90:
-                        ry_cur += 1
+                    fv_top = _percentile_1d_fast(
+                        w_gray_band[fv_ya - y_band1:fv_yb - y_band1, slot0_a - x_zone1:slot0_b - x_zone1],
+                        85.0,
+                    )
+                    top_lim = min(y_band2 - 2, ry_cur + int(round(0.08 * S)))
+                    if top_lim > ry_cur:
+                        top_p85 = _percentile_rows_fast(
+                            w_gray_band[ry_cur - y_band1:top_lim - y_band1, slot0_a - x_zone1:slot0_b - x_zone1],
+                            85.0,
+                        )
+                        ok_top = top_p85 >= fv_top * 0.90
+                        ry_cur += int(np.argmax(ok_top)) if np.any(ok_top) else (top_lim - ry_cur)
 
             # 确定本排底边 ry2：默认约 0.285*S，若下方存在紧邻下一排则在 [0.195*S, 0.285*S] 找水平/微倾暗缝谷底
-            ry_max = min(CANVAS, ry_cur + int(round(0.295 * S)))
+            ry_max = min(y_band2, ry_cur + int(round(0.295 * S)))
             seam_ya = ry_cur + int(round(0.21 * S))
             seam_yb = min(ry_max, ry_cur + int(round(0.288 * S)))
             ry2 = ry_max
             cur_seam_line: Optional[Tuple[float, float, float]] = None
             if seam_yb > seam_ya + 4:
-                x_check_a = x_row0_start if x_row0_start is not None else slot0_a
-                x_check_b = min(CANVAS, x_check_a + int(round(0.95 * S)))
-                row_fill_seam = (w_msk[seam_ya:seam_yb, x_check_a:x_check_b] > 0).mean(axis=1)
+                x_check_a = max(x_zone1, x_row0_start if x_row0_start is not None else slot0_a)
+                x_check_b = min(x_row_max, x_check_a + int(round(0.95 * S)))
+                row_fill_seam = (
+                    w_msk_roi[seam_ya - y_roi1:seam_yb - y_roi1, x_check_a - x_zone1:x_check_b - x_zone1] > 0
+                ).mean(axis=1)
                 min_idx = int(np.argmin(row_fill_seam))
                 if float(row_fill_seam[min_idx]) < 0.38:
                     ry2 = seam_ya + min_idx + 1
@@ -2736,17 +3245,23 @@ def segment_discard_rivers(
                     seam_g_ya = ry_cur + int(round(0.195 * S))
                     seam_g_yb = min(ry_max, ry_cur + int(round(0.285 * S)))
                     if seam_g_yb > seam_g_ya + 2:
-                        row_p85_seam = np.percentile(w_gray_roi[seam_g_ya - y_roi1:seam_g_yb - y_roi1, x_check_a - x_zone1:x_check_b - x_zone1], 85, axis=1)
+                        row_p85_seam = _percentile_rows_fast(
+                            w_gray_band[seam_g_ya - y_band1:seam_g_yb - y_band1, x_check_a - x_zone1:x_check_b - x_zone1],
+                            85.0,
+                        )
                         ry2 = seam_g_ya + int(np.argmin(row_p85_seam)) + 1
                         s_pts_x: List[float] = []
                         s_pts_y: List[float] = []
                         for k_sl in range(6):
                             sl_a = int(round(x_check_a + k_sl * tw_nom))
-                            sl_b = min(CANVAS, int(round(x_check_a + (k_sl + 1) * tw_nom)))
+                            sl_b = min(x_row_max, int(round(x_check_a + (k_sl + 1) * tw_nom)))
                             if sl_b - sl_a < 16:
                                 break
-                            if float((w_msk[seam_g_ya:seam_g_yb, sl_a:sl_b] > 0).mean()) >= 0.50:
-                                sl_p85 = np.percentile(w_gray_roi[seam_g_ya - y_roi1:seam_g_yb - y_roi1, sl_a - x_zone1:sl_b - x_zone1], 85, axis=1)
+                            if float((w_msk_roi[seam_g_ya - y_roi1:seam_g_yb - y_roi1, sl_a - x_zone1:sl_b - x_zone1] > 0).mean()) >= 0.50:
+                                sl_p85 = _percentile_rows_fast(
+                                    w_gray_band[seam_g_ya - y_band1:seam_g_yb - y_band1, sl_a - x_zone1:sl_b - x_zone1],
+                                    85.0,
+                                )
                                 s_pts_x.append(0.5 * float(sl_a + sl_b))
                                 s_pts_y.append(float(seam_g_ya + int(np.argmin(sl_p85)) + 1))
                         if len(s_pts_x) >= 3:
@@ -2762,8 +3277,8 @@ def segment_discard_rivers(
             if ry2 - ry_cur < int(0.14 * S):
                 break
 
-            row_msk = w_msk[ry_cur:ry2, x_zone1:x_zone2] > 0
-            row_gray = w_gray_roi[ry_cur - y_roi1:ry2 - y_roi1, :]
+            row_msk = w_msk_roi[ry_cur - y_roi1:ry2 - y_roi1, :row_w] > 0
+            row_gray = w_gray_band[ry_cur - y_band1:ry2 - y_band1, :]
             col_fill = row_msk.mean(axis=0)
 
             # 寻找本排最左侧起点 x_start（第 0 排在初始左侧槽位附近搜索，第 1+ 排约束在 x_row0_start 附近）
@@ -2799,45 +3314,73 @@ def segment_discard_rivers(
             if x_end - x_start < int(round(0.48 * tw_nom)):
                 break
 
-            # 剥离左右两家首/尾牌在原图南侧(+y)突出的 3D 牌身立面，避免整体网格偏移
-            w_hsv_row = cv2.cvtColor(w_img_roi[ry_cur - y_roi1:ry2 - y_roi1, :], cv2.COLOR_BGR2HSV)
-            v_row = w_hsv_row[:, :, 2]
-            s_row = w_hsv_row[:, :, 1]
+            # 剥离左右两家首/尾牌在原图南侧(+y)突出的 3D 牌身立面（仅对首/尾窄带转 HSV，自家/对家零开销）
             if south_edge == "left":
                 ref_a = max(0, rel_start + int(round(0.06 * S)))
-                ref_b = min(v_row.shape[1], rel_start + int(round(0.16 * S)))
+                ref_b = min(row_w, rel_start + int(round(0.16 * S)))
+                trim_lim = min(rel_end - int(round(0.45 * tw_nom)), rel_start + int(round(0.08 * S)))
                 if ref_b > ref_a:
-                    ref_vals = v_row[:, ref_a:ref_b][s_row[:, ref_a:ref_b] < 74]
-                    if ref_vals.size >= 12:
-                        ng_vals = ref_vals[ref_vals < 246]
-                        use_vals = ng_vals if ng_vals.size >= max(8, int(ref_vals.size * 0.25)) else ref_vals
-                        fv0 = float(np.percentile(use_vals, 85))
-                        trim_lim = min(rel_end - int(round(0.45 * tw_nom)), rel_start + int(round(0.08 * S)))
-                        while rel_start < trim_lim and float(np.percentile(v_row[:, rel_start], 80)) < fv0 * 0.90:
-                            rel_start += 1
-                        x_start = x_zone1 + rel_start
-                        if r_idx == 0:
-                            x_row0_start = x_start
+                    strip_a = rel_start
+                    strip_b = max(ref_b, trim_lim)
+                    if strip_b > strip_a:
+                        w_hsv_strip = cv2.cvtColor(
+                            w_img_band[ry_cur - y_band1:ry2 - y_band1, strip_a:strip_b],
+                            cv2.COLOR_BGR2HSV,
+                        )
+                        v_strip = w_hsv_strip[:, :, 2]
+                        s_strip = w_hsv_strip[:, :, 1]
+                        ra_s, rb_s = ref_a - strip_a, ref_b - strip_a
+                        ref_vals = v_strip[:, ra_s:rb_s][s_strip[:, ra_s:rb_s] < 74]
+                        if ref_vals.size >= 12:
+                            ng_vals = ref_vals[ref_vals < 246]
+                            use_vals = ng_vals if ng_vals.size >= max(8, int(ref_vals.size * 0.25)) else ref_vals
+                            fv0 = _percentile_1d_fast(use_vals, 85.0)
+                            if trim_lim > rel_start:
+                                col_p80 = _percentile_rows_fast(
+                                    np.ascontiguousarray(v_strip[:, :trim_lim - strip_a].T),
+                                    80.0,
+                                )
+                                ok_cols = col_p80 >= fv0 * 0.90
+                                rel_start += int(np.argmax(ok_cols)) if np.any(ok_cols) else (trim_lim - rel_start)
+                            x_start = x_zone1 + rel_start
+                            if r_idx == 0:
+                                x_row0_start = x_start
             elif south_edge == "right":
                 ref_a = max(0, rel_end - int(round(0.16 * S)))
-                ref_b = min(v_row.shape[1], rel_end - int(round(0.06 * S)))
+                ref_b = min(row_w, rel_end - int(round(0.06 * S)))
+                trim_lim = max(rel_start + int(round(0.45 * tw_nom)), rel_end - int(round(0.08 * S)))
                 if ref_b > ref_a:
-                    ref_vals = v_row[:, ref_a:ref_b][s_row[:, ref_a:ref_b] < 74]
-                    if ref_vals.size >= 12:
-                        ng_vals = ref_vals[ref_vals < 246]
-                        use_vals = ng_vals if ng_vals.size >= max(8, int(ref_vals.size * 0.25)) else ref_vals
-                        fvn = float(np.percentile(use_vals, 85))
-                        trim_lim = max(rel_start + int(round(0.45 * tw_nom)), rel_end - int(round(0.08 * S)))
-                        while rel_end > trim_lim and float(np.percentile(v_row[:, rel_end - 1], 80)) < fvn * 0.90:
-                            rel_end -= 1
-                        x_end = x_zone1 + rel_end
+                    strip_a = min(ref_a, trim_lim)
+                    strip_b = rel_end
+                    if strip_b > strip_a:
+                        w_hsv_strip = cv2.cvtColor(
+                            w_img_band[ry_cur - y_band1:ry2 - y_band1, strip_a:strip_b],
+                            cv2.COLOR_BGR2HSV,
+                        )
+                        v_strip = w_hsv_strip[:, :, 2]
+                        s_strip = w_hsv_strip[:, :, 1]
+                        ra_s, rb_s = ref_a - strip_a, ref_b - strip_a
+                        ref_vals = v_strip[:, ra_s:rb_s][s_strip[:, ra_s:rb_s] < 74]
+                        if ref_vals.size >= 12:
+                            ng_vals = ref_vals[ref_vals < 246]
+                            use_vals = ng_vals if ng_vals.size >= max(8, int(ref_vals.size * 0.25)) else ref_vals
+                            fvn = _percentile_1d_fast(use_vals, 85.0)
+                            if rel_end > trim_lim:
+                                col_p80 = _percentile_rows_fast(
+                                    np.ascontiguousarray(
+                                        v_strip[:, trim_lim - strip_a:rel_end - strip_a][:, ::-1].T
+                                    ),
+                                    80.0,
+                                )
+                                ok_cols = col_p80 >= fvn * 0.90
+                                rel_end -= int(np.argmax(ok_cols)) if np.any(ok_cols) else (rel_end - trim_lim)
+                            x_end = x_zone1 + rel_end
 
             if x_end - x_start < int(round(0.48 * tw_nom)):
                 break
 
             # 计算垂直拼缝信号与每列顶边/高度（用于精确定位切分边界与横置立直牌）
             rh = ry2 - ry_cur
-            rw = row_msk.shape[1]
             col_has = row_msk.any(axis=0)
             col_top = np.where(col_has, np.argmax(row_msk, axis=0), rh).astype(np.float32)
             col_bot = np.where(col_has, rh - np.argmax(row_msk[::-1, :], axis=0), 0).astype(np.float32)
@@ -2856,7 +3399,7 @@ def segment_discard_rivers(
 
             riichi_iv = _detect_riichi_tile_interval(
                 x_start, x_end, tw_nom, th_nom, col_top, col_h, x_zone1,
-                w_img_row=w_img_roi[ry_cur - y_roi1:ry2 - y_roi1, :],
+                w_img_row=w_img_band[ry_cur - y_band1:ry2 - y_band1, :],
                 row_msk_full=row_msk,
                 seam_sig=seam_sig,
             )
@@ -2885,16 +3428,16 @@ def segment_discard_rivers(
                 loc_ry1 = ry_cur
                 if prev_seam_line is not None:
                     sm_p, y0_p, x0_p = prev_seam_line
-                    loc_ry1 = max(0, min(ry2 - 14, int(round(y0_p + sm_p * (tx_ctr - x0_p)))))
+                    loc_ry1 = max(y_roi1, min(ry2 - 14, int(round(y0_p + sm_p * (tx_ctr - x0_p)))))
                 loc_ry2 = ry2
                 if cur_seam_line is not None:
                     sm_c, y0_c, x0_c = cur_seam_line
-                    loc_ry2 = min(CANVAS, max(loc_ry1 + 14, int(round(y0_c + sm_c * (tx_ctr - x0_c)))))
+                    loc_ry2 = min(y_roi_end, max(loc_ry1 + 14, int(round(y0_c + sm_c * (tx_ctr - x0_c)))))
 
                 tw_slice = max(1, tx2 - tx1)
                 mc1 = tx1 + int(tw_slice * 0.20)
                 mc2 = max(mc1 + 1, tx2 - int(tw_slice * 0.20))
-                inner_msk = w_msk[loc_ry1:loc_ry2, mc1:mc2] > 0
+                inner_msk = w_msk_roi[loc_ry1 - y_roi1:loc_ry2 - y_roi1, mc1 - x_zone1:mc2 - x_zone1] > 0
                 valid_cols = np.where(inner_msk.sum(axis=0) >= th_nom * 0.35)[0]
                 if len(valid_cols) > 0:
                     tops = np.argmax(inner_msk[:, valid_cols], axis=0)
@@ -2923,7 +3466,12 @@ def segment_discard_rivers(
                 if ty2 - ty1 < 12 or tx2 - tx1 < 10:
                     continue
 
-                raw_crop = w_img_roi[ty1 - y_roi1:ty2 - y_roi1, tx1 - x_zone1:tx2 - x_zone1]
+                if y_band1 <= ty1 < ty2 <= y_band2 and x_zone1 <= tx1 < tx2 <= x_row_max:
+                    raw_crop = w_img_band[ty1 - y_band1:ty2 - y_band1, tx1 - x_zone1:tx2 - x_zone1]
+                else:
+                    raw_crop = warp_ctx.warp_bgr_rotated_roi(
+                        rot_code, ty1, ty2, tx1, tx2, pad=pad, flags=cv2.INTER_CUBIC
+                    )
                 clean_crop, face_v = _trim_discard_tile_face(raw_crop, south_edge=south_edge)
                 if is_riichi:
                     clean_crop = cv2.rotate(clean_crop, cv2.ROTATE_90_CLOCKWISE)
@@ -2957,19 +3505,86 @@ def _build_tile_back_mask(
     """构建雀魂青绿色牌背二值掩码（用于暗杠两端扣放牌检测），排除蓝色桌布底色"""
     if hsv is None:
         hsv = cv2.cvtColor(stage_bgr, cv2.COLOR_BGR2HSV)
-    b = stage_bgr[:, :, 0].astype(np.int16)
-    g = stage_bgr[:, :, 1].astype(np.int16)
-    r = stage_bgr[:, :, 2].astype(np.int16)
-    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    back = (
-        (h_ch >= 52) & (h_ch <= 92)
-        & (s_ch >= 24) & (s_ch <= 115)
-        & (v_ch >= 95) & (v_ch <= 225)
-        & ((g - r) > 6)
-        & (g >= (b - 12))
-        & ((b - g) <= 15)
-    )
-    return back.astype(np.uint8) * 255
+    out = cv2.inRange(hsv, (52, 24, 95), (92, 115, 225))
+    pts = cv2.findNonZero(out)
+    if pts is None:
+        return out
+    xy = pts.reshape(-1, 2)
+    xs = xy[:, 0]
+    ys = xy[:, 1]
+    px = stage_bgr[ys, xs]
+    b = px[:, 0].astype(np.int16)
+    g = px[:, 1].astype(np.int16)
+    r = px[:, 2].astype(np.int16)
+    drop = ~(((g - r) > 6) & ((b - g) <= 12))
+    if np.any(drop):
+        out[ys[drop], xs[drop]] = 0
+    return out
+
+
+def _track_meld_columns(
+    seg_comb: np.ndarray,
+    y_base_off: int,
+    max_v_gap: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    向量化前缀和副露逐列底座向上连通追踪，返回 (col_top_raw, col_bot_raw, col_has)。
+    与逐列向下找底再向上追踪至 > max_v_gap 空隙止的循环数学上 100% 位精确等价。
+    """
+    h_roi, rw_seg = seg_comb.shape[:2]
+    col_top_raw = np.full(rw_seg, float(h_roi), dtype=np.float32)
+    col_bot_raw = np.zeros(rw_seg, dtype=np.float32)
+    if rw_seg == 0 or h_roi == 0 or y_base_off >= h_roi:
+        return col_top_raw, col_bot_raw, np.zeros(rw_seg, dtype=bool)
+
+    base_slice = seg_comb[y_base_off:, :]
+    col_has = base_slice.any(axis=0)
+    if not np.any(col_has):
+        return col_top_raw, col_bot_raw, col_has
+
+    bot_v = h_roi - np.argmax(base_slice[::-1, :], axis=0)
+    win = int(max_v_gap) + 1
+    first_true = np.argmax(seg_comb, axis=0)
+    if h_roi > win:
+        cs = np.empty((h_roi + 1, rw_seg), dtype=np.int32)
+        cs[0, :] = 0
+        np.cumsum(seg_comb, axis=0, dtype=np.int32, out=cs[1:, :])
+        zero_win = (cs[win:, :] - cs[:-win, :]) == 0
+        rows = np.arange(h_roi - win + 1, dtype=np.intp)[:, None]
+        is_break = zero_win & (rows < (bot_v[None, :] - win))
+        has_break = is_break.any(axis=0)
+        n_rows = is_break.shape[0]
+        max_break_r = (n_rows - 1) - np.argmax(is_break[::-1, :], axis=0)
+        top_v = np.where(has_break, max_break_r + win, first_true)
+    else:
+        top_v = first_true
+
+    col_top_raw = np.where(col_has, top_v, h_roi).astype(np.float32)
+    col_bot_raw = np.where(col_has, bot_v, 0).astype(np.float32)
+    return col_top_raw, col_bot_raw, col_has
+
+
+def _medfilt1d(arr: np.ndarray, valid: np.ndarray, k: int = 7) -> np.ndarray:
+    """向量化带有效掩码的一维中值滤波（与逐元素 np.median 循环 100% 位精确等价）。"""
+    out_a = arr.copy()
+    n = arr.size
+    if n == 0:
+        return out_a
+    half = int(k) // 2
+    win_len = 2 * half + 1
+    vals = np.where(valid, arr.astype(np.float64), np.nan)
+    padded = np.pad(vals, (half, half), mode="constant", constant_values=np.nan)
+    windows = np.lib.stride_tricks.sliding_window_view(padded, win_len)
+    sorted_w = np.sort(windows, axis=1)
+    cnt = np.count_nonzero(~np.isnan(sorted_w), axis=1)
+    idx = np.nonzero(cnt > 0)[0]
+    if idx.size > 0:
+        c = cnt[idx]
+        mid_lo = (c - 1) // 2
+        mid_hi = c // 2
+        med = 0.5 * (sorted_w[idx, mid_lo] + sorted_w[idx, mid_hi])
+        out_a[idx] = med.astype(out_a.dtype)
+    return out_a
 
 
 def _adjust_meld_run_3d_sidewall(
@@ -3084,12 +3699,9 @@ def segment_player_melds(
     H_mat = warp_ctx.H_mat
     H_inv = warp_ctx.H_inv
 
-    stage_back_mask = _build_tile_back_mask(stage_bgr, hsv=stage_hsv)
-
-    # 先擦除下部手牌立牌区域的掩码，避免立牌误渗入自家或上家(left)副露角落
+    # 预先计算下部手牌立牌区域的擦除多边形，按座位局部裁剪后再擦除（免除 5.76MB 整图拷贝与 2400x2400 牌背变换）
     if hand_bboxes is None:
         hand_bboxes = [bbox for bbox, _ in segment_bottom_hand_tiles(stage_bgr, stage_hsv=stage_hsv)]
-    warped_bgr = warp_ctx.warped_bgr
     raw_warped_face = warp_ctx.warped_face
     if raw_warped_face is None:
         face_mask = (
@@ -3100,22 +3712,25 @@ def segment_player_melds(
         raw_warped_face = cv2.warpPerspective(
             face_mask, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_NEAREST
         )
-    warped_face = raw_warped_face.copy() if hand_bboxes else raw_warped_face
+
+    hand_stage_rects: List[Tuple[int, int, int, int]] = []
+    hand_polys_unrot: List[np.ndarray] = []
     for hx1, hy1, hx2, hy2 in hand_bboxes:
         px1 = max(0, int(hx1) - 4)
         py1 = max(0, int(hy1) - 4)
         px2 = min(sw, int(hx2) + 4)
         py2 = min(sh, int(hy2) + 4)
         if px2 > px1 and py2 > py1:
-            stage_back_mask[py1:py2, px1:px2] = 0
+            hand_stage_rects.append((px1, py1, px2, py2))
             box_pts = np.array(
                 [[px1, py1], [px2, py1], [px2, py2], [px1, py2]],
                 dtype=np.float32,
             ).reshape(1, 4, 2)
             poly_w = cv2.perspectiveTransform(box_pts, H_mat).reshape(4, 2)
-            cv2.fillConvexPoly(warped_face, np.round(poly_w).astype(np.int32), 0)
+            hand_polys_unrot.append(poly_w)
 
-    warped_back = cv2.warpPerspective(stage_back_mask, H_mat, (CANVAS, CANVAS), flags=cv2.INTER_NEAREST)
+    use_lazy_stage_back = (sh * sw) <= 700_000
+    stage_back_mask: Optional[np.ndarray] = None
 
     seat_cfgs = {
         "self":   {"rot": None,                          "south": "bottom", "y_base": (2.00, 2.48), "y_kakan": 1.78, "x_anchor": (1.90, 2.38), "x_min": 0.25, "tw_up": 0.194 * S, "tw_side": 0.264 * S},
@@ -3126,6 +3741,9 @@ def segment_player_melds(
 
     def _project_rect(tx1: int, ty1: int, tx2: int, ty2: int, rot_code: Optional[int]) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[int, int, int, int]]:
         return _project_warped_rect_to_stage(tx1, ty1, tx2, ty2, rot_code, CANVAS, H_inv, sw, sh)
+
+    morph_k3 = np.ones((3, 3), dtype=np.uint8)
+    morph_k75 = np.ones((7, 5), dtype=np.uint8)
 
     for seat in RIVER_SEAT_ORDER:
         cfg = seat_cfgs[seat]
@@ -3140,35 +3758,72 @@ def segment_player_melds(
         if yb - ya < 30 or xb - xa < 40:
             continue
 
-        w_face_roi = _slice_rotated_roi(warped_face, rot_code, ya, yb, xa, xb)
-        face_roi = cv2.morphologyEx(w_face_roi, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
-        face_roi = cv2.morphologyEx(face_roi, cv2.MORPH_CLOSE, np.ones((7, 5), dtype=np.uint8))
-        face_roi = _fill_interior_holes(face_roi)
-        w_back_roi = _slice_rotated_roi(warped_back, rot_code, ya, yb, xa, xb)
-        back_raw = cv2.morphologyEx(w_back_roi, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
-        back_roi = _fill_interior_holes(back_raw)
+        w_face_roi = _slice_rotated_roi(raw_warped_face, rot_code, ya, yb, xa, xb)
+        local_hand_polys: List[np.ndarray] = []
+        if hand_polys_unrot:
+            offset_xy = np.array([float(xa), float(ya)], dtype=np.float32)
+            for poly_w in hand_polys_unrot:
+                poly_r = _forward_rotate_points(poly_w, rot_code, CANVAS)
+                if (
+                    float(poly_r[:, 0].max()) >= xa
+                    and float(poly_r[:, 0].min()) < xb
+                    and float(poly_r[:, 1].max()) >= ya
+                    and float(poly_r[:, 1].min()) < yb
+                ):
+                    local_hand_polys.append(np.round(poly_r - offset_xy).astype(np.int32))
+            if local_hand_polys:
+                if rot_code is None:
+                    w_face_roi = w_face_roi.copy()
+                for poly_loc in local_hand_polys:
+                    cv2.fillConvexPoly(w_face_roi, poly_loc, 0)
 
-        # 仅保留真正成块的暗杠牌背（宽度 >= 0.13*S 且位于底座高度，剥离 3D 牌身侧面薄绿边），且要求水平上邻近亮牌面
-        back_roi_base = np.zeros_like(back_roi)
-        y_base_off_b = max(0, y_base_a)
-        b_nc, b_lbls, b_stats, _ = cv2.connectedComponentsWithStats(back_roi[y_base_off_b:, :], connectivity=8)
-        min_back_w = max(16, int(round(0.13 * S)))
-        min_back_h = max(18, int(round(0.16 * S)))
+        face_roi = cv2.morphologyEx(w_face_roi, cv2.MORPH_OPEN, morph_k3)
+        face_roi = cv2.morphologyEx(face_roi, cv2.MORPH_CLOSE, morph_k75)
+        face_roi = _fill_interior_holes(face_roi)
+
         has_face_cols = (face_roi > 0).any(axis=0)
         if not has_face_cols.any():
             continue
-        face_horiz = cv2.dilate(
-            (has_face_cols.astype(np.uint8))[None, :] * 255,
-            np.ones((1, max(3, int(round(0.24 * S)))), dtype=np.uint8),
-        )[0] > 0
-        for blbl in range(1, b_nc):
-            bbx, bby, bbw, bbh, barea = b_stats[blbl]
-            if bbw >= min_back_w and bbh >= min_back_h and barea >= min_back_w * min_back_h * 0.55:
-                sub_f = float((face_roi[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
-                sub_raw_b = float((back_raw[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
-                if (sub_f < 0.25 or (sub_f < 0.48 and sub_raw_b >= 0.30)) and bool(face_horiz[bbx:bbx + bbw].any()):
-                    sub_b = (b_lbls[bby:bby + bbh, bbx:bbx + bbw] == blbl)
-                    back_roi_base[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw][sub_b] = 255
+
+        # 仅对存在亮牌面的座位按需计算局部牌背掩码（INTER_NEAREST 与逐像素掩码完全可交换）
+        if use_lazy_stage_back:
+            if stage_back_mask is None:
+                stage_back_mask = _build_tile_back_mask(stage_bgr, hsv=stage_hsv)
+                for px1, py1, px2, py2 in hand_stage_rects:
+                    stage_back_mask[py1:py2, px1:px2] = 0
+            w_back_roi = warp_ctx.warp_rotated_roi(
+                stage_back_mask, rot_code, ya, yb, xa, xb, pad=0, flags=cv2.INTER_NEAREST
+            )
+        else:
+            roi_bgr_nn = warp_ctx.warp_rotated_roi(
+                stage_bgr, rot_code, ya, yb, xa, xb, pad=0, flags=cv2.INTER_NEAREST
+            )
+            w_back_roi = _build_tile_back_mask(roi_bgr_nn)
+            if local_hand_polys:
+                for poly_loc in local_hand_polys:
+                    cv2.fillConvexPoly(w_back_roi, poly_loc, 0)
+
+        # 仅保留真正成块的暗杠牌背（宽度 >= 0.13*S 且位于底座高度，剥离 3D 牌身侧面薄绿边），且要求水平上邻近亮牌面
+        back_roi_base = np.zeros_like(w_back_roi)
+        if cv2.countNonZero(w_back_roi) > 0:
+            back_raw = cv2.morphologyEx(w_back_roi, cv2.MORPH_OPEN, morph_k3)
+            back_roi = _fill_interior_holes(back_raw)
+            y_base_off_b = max(0, y_base_a)
+            b_nc, b_lbls, b_stats, _ = cv2.connectedComponentsWithStats(back_roi[y_base_off_b:, :], connectivity=8)
+            min_back_w = max(16, int(round(0.13 * S)))
+            min_back_h = max(18, int(round(0.16 * S)))
+            face_horiz = cv2.dilate(
+                (has_face_cols.astype(np.uint8))[None, :] * 255,
+                np.ones((1, max(3, int(round(0.24 * S)))), dtype=np.uint8),
+            )[0] > 0
+            for blbl in range(1, b_nc):
+                bbx, bby, bbw, bbh, barea = b_stats[blbl]
+                if bbw >= min_back_w and bbh >= min_back_h and barea >= min_back_w * min_back_h * 0.55:
+                    sub_f = float((face_roi[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
+                    sub_raw_b = float((back_raw[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw] > 0).mean())
+                    if (sub_f < 0.25 or (sub_f < 0.48 and sub_raw_b >= 0.30)) and bool(face_horiz[bbx:bbx + bbw].any()):
+                        sub_b = (b_lbls[bby:bby + bbh, bbx:bbx + bbw] == blbl)
+                        back_roi_base[y_base_off_b + bby:y_base_off_b + bby + bbh, bbx:bbx + bbw][sub_b] = 255
 
         comb_roi = (face_roi > 0) | (back_roi_base > 0)
         base_occ = (comb_roi[max(0, y_base_a):, :]).mean(axis=0)
@@ -3202,40 +3857,9 @@ def segment_player_melds(
         # 按列从底座向上连通追踪轮廓并用中值滤波消除锯齿（隔离上方头像/牌墙等非副露像素）
         seg_comb = comb_roi[:, rel_start:rel_end]
         rw_seg = rel_end - rel_start
-        col_top_raw = np.full(rw_seg, float(comb_roi.shape[0]), dtype=np.float32)
-        col_bot_raw = np.zeros(rw_seg, dtype=np.float32)
-        col_has = np.zeros(rw_seg, dtype=bool)
         max_v_gap = max(14, int(round(0.05 * S)))
         y_base_off = max(0, y_base_a)
-        for ii in range(rw_seg):
-            hits = np.where(seg_comb[y_base_off:, ii])[0]
-            if len(hits) == 0:
-                continue
-            bot_v = y_base_off + int(hits[-1]) + 1
-            top_v = bot_v
-            v_gap = 0
-            for yy in range(bot_v - 1, -1, -1):
-                if seg_comb[yy, ii]:
-                    top_v = yy
-                    v_gap = 0
-                else:
-                    v_gap += 1
-                    if v_gap > max_v_gap:
-                        break
-            col_top_raw[ii] = float(top_v)
-            col_bot_raw[ii] = float(bot_v)
-            col_has[ii] = True
-
-        def _medfilt1d(arr: np.ndarray, valid: np.ndarray, k: int = 7) -> np.ndarray:
-            out_a = arr.copy()
-            half = k // 2
-            for ii in range(len(arr)):
-                lo = max(0, ii - half)
-                hi = min(len(arr), ii + half + 1)
-                sub = arr[lo:hi][valid[lo:hi]]
-                if sub.size > 0:
-                    out_a[ii] = float(np.median(sub))
-            return out_a
+        col_top_raw, col_bot_raw, col_has = _track_meld_columns(seg_comb, y_base_off, max_v_gap)
 
         col_top = _medfilt1d(col_top_raw, col_has, k=7)
         col_bot = _medfilt1d(col_bot_raw, col_has, k=7)
@@ -3323,23 +3947,25 @@ def segment_player_melds(
                 merged_runs[1] = (merged_runs[1][0], merged_runs[0][1], merged_runs[1][2])
                 merged_runs.pop(0)
 
-        w_img_roi = _slice_rotated_roi(warped_bgr, rot_code, ya, yb, xa, xb)
+        x_origin_abs = xa + rel_start
+        w_img_seg = warp_ctx.warp_bgr_rotated_roi(
+            rot_code, ya, yb, x_origin_abs, xa + rel_end, pad=0, flags=cv2.INTER_CUBIC
+        )
 
         if len(merged_runs) >= 2 and south_edge in ("left", "right"):
             _adjust_meld_run_3d_sidewall(
                 merged_runs,
-                w_img_roi,
+                w_img_seg,
                 col_top,
                 valid_cols,
-                rel_start,
+                0,
                 y_up_top_rel,
                 yb - ya,
                 min_run,
                 S,
             )
 
-        roi_gray = cv2.cvtColor(w_img_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        seg_gray = roi_gray[:, rel_start:rel_end]
+        seg_gray = cv2.cvtColor(w_img_seg, cv2.COLOR_BGR2GRAY).astype(np.float32)
         seam_sig = _compute_vertical_seam_signal(
             seg_gray,
             col_top,
@@ -3353,7 +3979,6 @@ def segment_player_melds(
 
         tw_up = float(cfg["tw_up"])
         tw_side = float(cfg["tw_side"])
-        x_origin_abs = xa + rel_start
 
         for lbl, ra, rb in merged_runs:
             run_x1 = x_origin_abs + ra
@@ -3376,19 +4001,19 @@ def segment_player_melds(
                     my_b = min(ty_bot_s - 10, mid_nom + s_win)
                     if my_b > my_a:
                         col_mid = cv2.cvtColor(
-                            w_img_roi[my_a - ya:my_b - ya, tx1 + 4 - xa:max(tx1 + 5, tx2 - 4) - xa],
+                            w_img_seg[my_a - ya:my_b - ya, tx1 + 4 - x_origin_abs:max(tx1 + 5, tx2 - 4) - x_origin_abs],
                             cv2.COLOR_BGR2GRAY,
                         )
-                        y_mid = my_a + int(np.argmin(np.percentile(col_mid, 85, axis=1))) + 1
+                        y_mid = my_a + int(np.argmin(_percentile_rows_fast(col_mid, 85.0))) + 1
                     else:
                         y_mid = mid_nom
 
                     clean_up, _ = _trim_discard_tile_face(
-                        w_img_roi[ty_top_s - ya:y_mid - ya, tx1 - xa:tx2 - xa],
+                        w_img_seg[ty_top_s - ya:y_mid - ya, tx1 - x_origin_abs:tx2 - x_origin_abs],
                         south_edge=south_edge,
                     )
                     clean_lo, _ = _trim_discard_tile_face(
-                        w_img_roi[y_mid - ya:ty_bot_s - ya, tx1 - xa:tx2 - xa],
+                        w_img_seg[y_mid - ya:ty_bot_s - ya, tx1 - x_origin_abs:tx2 - x_origin_abs],
                         south_edge=south_edge,
                     )
                     quad_lo, bbox_lo = _project_rect(tx1, y_mid, tx2, ty_bot_s, rot_code)
@@ -3428,13 +4053,13 @@ def segment_player_melds(
                         kind, tile_info = "back", _make_meld_tile_info(None, quad_s, bbox_s, is_face_down=True)
                     else:
                         clean_crop, _ = _trim_discard_tile_face(
-                            w_img_roi[ty1 - ya:ty2 - ya, tx1 - xa:tx2 - xa],
+                            w_img_seg[ty1 - ya:ty2 - ya, tx1 - x_origin_abs:tx2 - x_origin_abs],
                             south_edge=south_edge,
                         )
                         kind, tile_info = "upright", _make_meld_tile_info(clean_crop, quad_s, bbox_s)
                 else:
                     clean_crop, _ = _trim_discard_tile_face(
-                        w_img_roi[ty1 - ya:ty2 - ya, tx1 - xa:tx2 - xa],
+                        w_img_seg[ty1 - ya:ty2 - ya, tx1 - x_origin_abs:tx2 - x_origin_abs],
                         south_edge=south_edge,
                     )
                     kind = "sideways"
@@ -4623,11 +5248,63 @@ def _letterbox_square_rgb(
     return canvas
 
 
+_CNN_NORM_LUT: np.ndarray = (
+    (np.arange(256, dtype=np.uint8).astype(np.float32) / 255.0 - CNN_NORM_MEAN) / CNN_NORM_STD
+).astype(np.float32)
+
+
 def _normalize_rgb_chw(rgb_u8: np.ndarray) -> np.ndarray:
     """将 uint8 RGB 图像 (H, W, 3) 归一化为 [-1, 1] 区间 float32 CHW 张量。"""
     arr = (rgb_u8.astype(np.float32) / 255.0 - CNN_NORM_MEAN) / CNN_NORM_STD
     chw = np.transpose(arr, (2, 0, 1))
     return np.ascontiguousarray(chw, dtype=np.float32)
+
+
+def _letterbox_bgr_into_chw(
+    bgr: np.ndarray,
+    out_chw: np.ndarray,
+    size: int = CNN_TILE_INPUT_SIZE,
+    pad_color: Tuple[int, int, int] = CNN_PAD_COLOR,
+) -> None:
+    """直接对 BGR 缩放并经预计算 float32 LUT 写入预分配 (3, size, size) CHW 缓冲（IEEE-754 位精确等价）。"""
+    if bgr.ndim == 2:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+    elif bgr.ndim == 3 and bgr.shape[2] == 4:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_BGRA2BGR)
+
+    src_h, src_w = bgr.shape[:2]
+    if src_h <= 0 or src_w <= 0:
+        raise ValueError(f"Invalid crop dimensions: {bgr.shape}")
+
+    scale = min(float(size) / float(src_h), float(size) / float(src_w))
+    new_w = max(1, min(size, int(round(src_w * scale))))
+    new_h = max(1, min(size, int(round(src_h * scale))))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized_bgr = cv2.resize(bgr, (new_w, new_h), interpolation=interp)
+
+    y0 = (size - new_h) // 2
+    x0 = (size - new_w) // 2
+    if y0 > 0 or (y0 + new_h) < size or x0 > 0 or (x0 + new_w) < size:
+        out_chw[0].fill(_CNN_NORM_LUT[pad_color[0]])
+        out_chw[1].fill(_CNN_NORM_LUT[pad_color[1]])
+        out_chw[2].fill(_CNN_NORM_LUT[pad_color[2]])
+
+    out_chw[0, y0:y0 + new_h, x0:x0 + new_w] = _CNN_NORM_LUT[resized_bgr[:, :, 2]]
+    out_chw[1, y0:y0 + new_h, x0:x0 + new_w] = _CNN_NORM_LUT[resized_bgr[:, :, 1]]
+    out_chw[2, y0:y0 + new_h, x0:x0 + new_w] = _CNN_NORM_LUT[resized_bgr[:, :, 0]]
+
+
+def _letterbox_bgr_to_nchw_batch(
+    bgrs: Sequence[np.ndarray],
+    size: int = CNN_TILE_INPUT_SIZE,
+    pad_color: Tuple[int, int, int] = CNN_PAD_COLOR,
+) -> np.ndarray:
+    """批量将 BGR 图像经 LUT 直接预处理为连续 (N, 3, size, size) float32 NCHW 张量。"""
+    n = len(bgrs)
+    batch = np.empty((n, 3, size, size), dtype=np.float32)
+    for idx, bgr in enumerate(bgrs):
+        _letterbox_bgr_into_chw(bgr, batch[idx], size=size, pad_color=pad_color)
+    return batch
 
 
 def _cnn_softmax(logits: np.ndarray) -> np.ndarray:
@@ -5537,12 +6214,12 @@ class TileCnnBackend:
         ]
 
     def _preprocess_crop_chw(self, crop_bgr: np.ndarray) -> np.ndarray:
-        rgb_u8 = _letterbox_square_rgb(crop_bgr, size=self.input_size, pad_color=CNN_PAD_COLOR)
-        return _normalize_rgb_chw(rgb_u8)
+        chw = np.empty((3, self.input_size, self.input_size), dtype=np.float32)
+        _letterbox_bgr_into_chw(crop_bgr, chw, size=self.input_size, pad_color=CNN_PAD_COLOR)
+        return chw
 
     def _forward_probs(self, crop_bgr: np.ndarray) -> np.ndarray:
-        chw = self._preprocess_crop_chw(crop_bgr)
-        nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
+        nchw = _letterbox_bgr_to_nchw_batch([crop_bgr], size=self.input_size, pad_color=CNN_PAD_COLOR)
 
         if self._net is not None:
             if isinstance(self._net, _OrtOnnxNet):
@@ -5576,9 +6253,9 @@ class TileCnnBackend:
                 for c in chunk:
                     results.append(self._forward_probs(c))
                 continue
-            batch_nchw = np.stack(
-                [self._preprocess_crop_chw(c) for c in chunk], axis=0
-            ).astype(np.float32, copy=False)
+            batch_nchw = _letterbox_bgr_to_nchw_batch(
+                chunk, size=self.input_size, pad_color=CNN_PAD_COLOR
+            )
             try:
                 if self._net is not None:
                     if isinstance(self._net, _OrtOnnxNet):
@@ -5815,11 +6492,9 @@ class BoardDetectorBackend:
     def _forward_heads(
         self, img_bgr: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        rgb_u8 = _letterbox_square_rgb(
-            img_bgr, size=self.input_size, pad_color=CNN_PAD_COLOR
+        nchw = _letterbox_bgr_to_nchw_batch(
+            [img_bgr], size=self.input_size, pad_color=CNN_PAD_COLOR
         )
-        chw = _normalize_rgb_chw(rgb_u8)
-        nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
 
         if self._net is not None:
             if isinstance(self._net, _OrtOnnxNet):
@@ -6009,11 +6684,9 @@ class TileLocatorBackend:
             self.tile_classifier = None
 
     def _forward_heads(self, img_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        rgb_u8 = _letterbox_square_rgb(
-            img_bgr, size=self.input_size, pad_color=CNN_PAD_COLOR
+        nchw = _letterbox_bgr_to_nchw_batch(
+            [img_bgr], size=self.input_size, pad_color=CNN_PAD_COLOR
         )
-        chw = _normalize_rgb_chw(rgb_u8)
-        nchw = np.expand_dims(chw, axis=0).astype(np.float32, copy=False)
 
         if self._net is not None:
             if isinstance(self._net, _OrtOnnxNet):
@@ -7513,7 +8186,7 @@ def _extract_locator_warped_tile_crop(
     wx2 = int(round(proj["wx2"]))
     wy2 = int(round(proj["wy2"]))
     if 0 <= wx1 < wx2 <= canvas and 0 <= wy1 < wy2 <= canvas and (wx2 - wx1) >= 10 and (wy2 - wy1) >= 10:
-        raw_crop = _slice_rotated_roi(warp_ctx.warped_bgr, rot_code, wy1, wy2, wx1, wx2)
+        raw_crop = warp_ctx.warp_bgr_rotated_roi(rot_code, wy1, wy2, wx1, wx2, pad=0, flags=cv2.INTER_CUBIC)
         quad_stage, _ = _project_warped_rect_to_stage(
             wx1, wy1, wx2, wy2, rot_code, canvas, warp_ctx.H_inv, sw, sh
         )
@@ -7910,7 +8583,7 @@ def _probe_flank_ankan_back_slot(
     wy2 = int(round(cy_w + hh))
     if not (0 <= wx1 < wx2 <= canvas and 0 <= wy1 < wy2 <= canvas and (wx2 - wx1) >= 10 and (wy2 - wy1) >= 12):
         return None
-    patch = _slice_rotated_roi(warp_ctx.warped_bgr, rot_code, wy1, wy2, wx1, wx2)
+    patch = warp_ctx.warp_bgr_rotated_roi(rot_code, wy1, wy2, wx1, wx2, pad=0, flags=cv2.INTER_CUBIC)
     if patch.size == 0:
         return None
     patch_hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
@@ -9291,16 +9964,23 @@ def _capture_live_source(
     glare_max_retries: int = DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
     glare_retry_delay: float = DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
     _prelocated_out: Optional[_PrelocatedStage] = None,
+    _geometry_cache: Optional[_WatchGeometryCache] = None,
+    _static_nogame_bgr: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, str]:
     """实时捕获屏幕缓冲区或雀魂窗口画面（内置牌面高光防抖重截），返回 (client_bgr, source_desc)。"""
     if from_screen:
-        client_bgr, cap_rect = capture_screen_buffer_bgr(
-            monitor_index=monitor_index,
-            avoid_glare=avoid_glare,
-            glare_max_retries=glare_max_retries,
-            glare_retry_delay=glare_retry_delay,
-            _prelocated_out=_prelocated_out,
-        )
+        scr_kwargs: Dict[str, object] = {
+            "monitor_index": monitor_index,
+            "avoid_glare": avoid_glare,
+            "glare_max_retries": glare_max_retries,
+            "glare_retry_delay": glare_retry_delay,
+            "_prelocated_out": _prelocated_out,
+        }
+        if _geometry_cache is not None:
+            scr_kwargs["_geometry_cache"] = _geometry_cache
+        if _static_nogame_bgr is not None:
+            scr_kwargs["_static_nogame_bgr"] = _static_nogame_bgr
+        client_bgr, cap_rect = capture_screen_buffer_bgr(**scr_kwargs)  # type: ignore[arg-type]
         source_desc = (
             f"屏幕缓冲区 (区域={cap_rect[0]},{cap_rect[1]}..{cap_rect[2]},{cap_rect[3]}, "
             f"分辨率={client_bgr.shape[1]}x{client_bgr.shape[0]})"
@@ -9308,12 +9988,16 @@ def _capture_live_source(
         return client_bgr, source_desc
 
     hwnd, win_title, proc_name = find_mahjong_window(window_keyword)
-    client_bgr = capture_window_client_bgr(
-        hwnd,
-        avoid_glare=avoid_glare,
-        glare_max_retries=glare_max_retries,
-        glare_retry_delay=glare_retry_delay,
-    )
+    win_kwargs: Dict[str, object] = {
+        "avoid_glare": avoid_glare,
+        "glare_max_retries": glare_max_retries,
+        "glare_retry_delay": glare_retry_delay,
+    }
+    if _prelocated_out is not None:
+        win_kwargs["_prelocated_out"] = _prelocated_out
+    if _geometry_cache is not None:
+        win_kwargs["_geometry_cache"] = _geometry_cache
+    client_bgr = capture_window_client_bgr(hwnd, **win_kwargs)  # type: ignore[arg-type]
     source_desc = (
         f"窗口「{win_title}」(WGC, HWND={hwnd}, 进程={proc_name or '未知'}, "
         f"分辨率={client_bgr.shape[1]}x{client_bgr.shape[0]})"
@@ -9620,6 +10304,13 @@ def run_watch_loop(
     last_valid_advice: Optional[DiscardAdviceResult] = None
     last_saved_tile_sig: Optional[Tuple] = None
     total_saved_tiles: int = 0
+    # Tier L1: 跨帧舞台矩形与记分盘四角几何缓存
+    geometry_cache: Optional[_WatchGeometryCache] = None
+    # Tier L2: 严格逐像素全等 (np.array_equal) 静止帧识别结果缓存（--watch-meld-debounce 时禁用）
+    l2_stage_bgr: Optional[np.ndarray] = None
+    l2_stage_rect: Optional[Tuple[int, int, int, int]] = None
+    l2_client_bgr: Optional[np.ndarray] = None
+    l2_result: Optional[HandRecognitionResult] = None
 
     count = 0
     try:
@@ -9630,6 +10321,17 @@ def run_watch_loop(
             error_text: Optional[str] = None
 
             preloc = _PrelocatedStage()
+            static_nogame_hint: Optional[np.ndarray] = (
+                l2_client_bgr
+                if (
+                    from_screen
+                    and not watch_meld_debounce
+                    and l2_result is not None
+                    and not l2_result.mahjong_detected
+                    and l2_client_bgr is not None
+                )
+                else None
+            )
             try:
                 client_bgr, source_desc = _capture_live_source(
                     from_screen=from_screen,
@@ -9639,6 +10341,8 @@ def run_watch_loop(
                     glare_max_retries=glare_max_retries,
                     glare_retry_delay=glare_retry_delay,
                     _prelocated_out=preloc,
+                    _geometry_cache=geometry_cache,
+                    _static_nogame_bgr=static_nogame_hint,
                 )
             except (RuntimeError, ValueError) as exc:
                 if from_screen:
@@ -9647,33 +10351,127 @@ def run_watch_loop(
                     error_text = f"画面来源: 窗口「{window_keyword}」\n窗口获取失败：{exc}"
 
             if error_text is not None or client_bgr is None:
+                geometry_cache = None
+                l2_stage_bgr = None
+                l2_stage_rect = None
+                l2_client_bgr = None
+                l2_result = None
                 frame_text = error_text or f"画面来源: {'屏幕缓冲区' if from_screen else f'窗口「{window_keyword}」'}\n画面获取失败"
             else:
-                result = analyze_mahjong_image(
-                    client_bgr,
-                    classifier=clf,
-                    from_screen=from_screen,
-                    prelocated_stage_rect=preloc.stage_rect,
-                    prelocated_compass_quad=preloc.compass_quad,
-                    prelocated_compass_checked=preloc.compass_checked,
-                    compute_advice=show_advice,
-                    collect_tile_crops=save_tiles,
-                    locator=locator,
-                    locator_score_thresh=locator_score_thresh,
-                    locator_nms_iou=locator_nms_iou,
-                    locator_bad_thresh=locator_bad_thresh,
-                )
-                # [计划删除] 仅在显式启用 --watch-meld-debounce 时执行 3 帧多数投票防抖
-                if meld_stabilizer is not None:
-                    meld_stabilizer.stabilize(result)
+                # Tier L1: 若前置高光防抖未验证缓存（如 --no-glare-debounce 或窗口模式未命中），直接做 <1ms 校验
+                l1_hit = False
+                if geometry_cache is not None:
+                    if preloc.compass_checked:
+                        if (
+                            preloc.stage_rect == geometry_cache.stage_rect
+                            and preloc.compass_quad is not None
+                            and client_bgr.shape[:2] == geometry_cache.frame_shape
+                        ):
+                            l1_hit = True
+                        else:
+                            geometry_cache = None
+                    else:
+                        if _validate_cached_stage_and_compass(client_bgr, geometry_cache):
+                            preloc.stage_rect = geometry_cache.stage_rect
+                            preloc.compass_quad = geometry_cache.compass_quad
+                            preloc.compass_checked = True
+                            l1_hit = True
+                        else:
+                            geometry_cache = None
+
+                # Tier L2: 仅对严格逐像素完全一致 (np.array_equal) 的静止帧复用结果（绝不做模糊差分）
+                l2_t0 = time.perf_counter()
+                l2_eligible = (not watch_meld_debounce) and (not preloc.glare_detected)
+                result: Optional[HandRecognitionResult] = None
+                if l2_eligible and l2_result is not None:
+                    if l2_result.mahjong_detected:
+                        if (
+                            l1_hit
+                            and preloc.stage_rect is not None
+                            and l2_stage_rect == preloc.stage_rect
+                            and l2_stage_bgr is not None
+                        ):
+                            sx1, sy1, sx2, sy2 = preloc.stage_rect
+                            cur_stage_view = client_bgr[sy1:sy2, sx1:sx2]
+                            if (
+                                cur_stage_view.shape == l2_stage_bgr.shape
+                                and np.array_equal(cur_stage_view, l2_stage_bgr)
+                            ):
+                                elapsed_ms = max(0.0, (time.perf_counter() - l2_t0) * 1000.0)
+                                result = replace(l2_result, recognition_time_ms=elapsed_ms)
+                    elif (
+                        l2_client_bgr is not None
+                        and client_bgr.shape == l2_client_bgr.shape
+                        and np.array_equal(client_bgr, l2_client_bgr)
+                    ):
+                        elapsed_ms = max(0.0, (time.perf_counter() - l2_t0) * 1000.0)
+                        result = replace(l2_result, recognition_time_ms=elapsed_ms)
+
+                if result is None:
+                    result = analyze_mahjong_image(
+                        client_bgr,
+                        classifier=clf,
+                        from_screen=from_screen,
+                        prelocated_stage_rect=preloc.stage_rect,
+                        prelocated_compass_quad=preloc.compass_quad,
+                        prelocated_compass_checked=preloc.compass_checked,
+                        compute_advice=show_advice,
+                        collect_tile_crops=save_tiles,
+                        locator=locator,
+                        locator_score_thresh=locator_score_thresh,
+                        locator_nms_iou=locator_nms_iou,
+                        locator_bad_thresh=locator_bad_thresh,
+                    )
+                    # [计划删除] 仅在显式启用 --watch-meld-debounce 时执行 3 帧多数投票防抖
+                    if meld_stabilizer is not None:
+                        meld_stabilizer.stabilize(result)
+
+                    # 刷新 Tier L1 几何缓存
+                    if result.mahjong_detected and result.compass_quad_stage is not None:
+                        if not l1_hit or geometry_cache is None:
+                            geometry_cache = _make_watch_geometry_cache(
+                                client_bgr.shape[:2],
+                                result.stage_rect,
+                                result.compass_quad_stage,
+                            )
+                    else:
+                        geometry_cache = None
+
+                    # 刷新 Tier L2 严格全等帧缓存（高光回退帧或 --watch-meld-debounce 绝不写入 L2）
+                    if l2_eligible:
+                        if result.mahjong_detected and geometry_cache is not None:
+                            sx1, sy1, sx2, sy2 = result.stage_rect
+                            l2_stage_bgr = client_bgr[sy1:sy2, sx1:sx2].copy()
+                            l2_stage_rect = result.stage_rect
+                            l2_client_bgr = None
+                            l2_result = result
+                        elif not result.mahjong_detected:
+                            l2_stage_bgr = None
+                            l2_stage_rect = None
+                            l2_client_bgr = client_bgr.copy()
+                            l2_result = result
+                        else:
+                            l2_stage_bgr = None
+                            l2_stage_rect = None
+                            l2_client_bgr = None
+                            l2_result = None
+                    else:
+                        l2_stage_bgr = None
+                        l2_stage_rect = None
+                        l2_client_bgr = None
+                        l2_result = None
+
                 if not result.mahjong_detected:
+                    geometry_cache = None
                     last_valid_advice = None
+                    last_saved_tile_sig = None
                 elif show_advice:
                     cur_adv = result.discard_advice
                     if cur_adv is not None and (cur_adv.is_win or cur_adv.options):
                         last_valid_advice = cur_adv
                     elif last_valid_advice is not None and cur_adv is not None:
-                        result.discard_advice = last_valid_advice
+                        # 绝不原地修改 result.discard_advice，避免污染 L2 缓存对象
+                        result = replace(result, discard_advice=last_valid_advice)
                 frame_text = format_recognition_report(
                     result,
                     source_desc,

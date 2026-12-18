@@ -2624,7 +2624,7 @@ class TestMahjongRecognition(unittest.TestCase):
 
         self.assertTrue(res_desk.mahjong_detected)
         self.assertEqual(res_desk.mpsz_compact, EXPECTED_TEST_DATA["自家副露_明杆.png"]["hand_mpsz"])
-        self.assertEqual(m_compass.call_count, 3)  # outer miss + rough locate + final crop (not repeated in rivers)
+        self.assertEqual(m_compass.call_count, 2)  # outer miss + rough locate (final crop reuses shifted quad; not repeated in rivers)
         self.assertEqual(m_rivers.call_count, 1)
         self.assertIsNotNone(m_rivers.call_args.kwargs.get("compass_quad"))
         self.assertIsNotNone(m_rivers.call_args.kwargs.get("tile_bg_mask"))
@@ -2656,7 +2656,8 @@ class TestMahjongRecognition(unittest.TestCase):
                     full_rot[y1:y2, x1:x2],
                 )
 
-        # 2) Full pipeline shares a single 2400x2400 BGR INTER_CUBIC warp & single face-mask warp across rivers + melds
+        # 2) Full pipeline shares a single _TableWarpContext across rivers + melds, warping ONLY needed BGR ROIs
+        #    on demand with INTER_CUBIC (zero full 2400x2400 BGR warps) while keeping lazy .warped_bgr compatible.
         warp_calls: List[Tuple[Tuple[int, int], int, int]] = []
         real_warp = rm.cv2.warpPerspective
 
@@ -2676,12 +2677,22 @@ class TestMahjongRecognition(unittest.TestCase):
         self.assertEqual(res.mpsz_compact, EXPECTED_TEST_DATA["下家&对家副露.png"]["hand_mpsz"])
         self.assertEqual(m_hand.call_count, 1)
         self.assertEqual(m_melds.call_args.kwargs.get("hand_bboxes"), [t.bbox_stage for t in res.tiles])
-        self.assertIsNotNone(m_rivers.call_args.kwargs.get("warp_ctx"))
-        self.assertIs(m_rivers.call_args.kwargs.get("warp_ctx"), m_melds.call_args.kwargs.get("warp_ctx"))
-        cubic_warps = [c for c in warp_calls if (c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC]
-        self.assertEqual(len(cubic_warps), 1)
-        self.assertEqual(cubic_warps[0][0], (2400, 2400))
-        self.assertEqual(len(warp_calls), 3)  # 1x BGR(INTER_CUBIC) + 1x face_mask + 1x back_mask
+        warp_ctx = m_rivers.call_args.kwargs.get("warp_ctx")
+        self.assertIsNotNone(warp_ctx)
+        self.assertIs(warp_ctx, m_melds.call_args.kwargs.get("warp_ctx"))
+        bgr_warps = [c for c in warp_calls if c[2] == 3]
+        self.assertGreater(len(bgr_warps), 0)
+        self.assertTrue(all((c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC for c in bgr_warps))
+        self.assertTrue(all(c[0][0] < 2400 and c[0][1] < 2400 for c in bgr_warps))
+        full_2400_warps = [c for c in warp_calls if c[0] == (2400, 2400)]
+        self.assertEqual(len(full_2400_warps), 1)  # only 1x 2400x2400 warped_face 2D mask (INTER_NEAREST)
+        self.assertEqual(full_2400_warps[0][2], 2)
+        self.assertEqual(full_2400_warps[0][1] & cv2.INTER_MAX, cv2.INTER_NEAREST)
+        assert isinstance(warp_ctx, rm._TableWarpContext)
+        self.assertIsNone(warp_ctx._warped_bgr)
+        lazy_full = warp_ctx.warped_bgr
+        self.assertEqual(lazy_full.shape, (2400, 2400, 3))
+        self.assertIs(warp_ctx.warped_bgr, lazy_full)
 
     def test_no_intrusive_window_apis_in_codebase(self) -> None:
         src_path = REPO_DIR / "mahjongsoul_advisor.py"
@@ -4290,9 +4301,10 @@ class TestMahjongRecognition(unittest.TestCase):
         ]
         idx_box = [0]
         clock = [500.0]
-        real_extract = rm.extract_active_stage
+        real_seg_hand = rm.segment_bottom_hand_tiles
         real_save_tiles = rm.save_tile_crops_dataset
-        recog_durations = iter([0.0211, 0.0222, 0.0233, 0.0111, 0.0244])
+        # Frame 1 is bit-exact duplicate of Frame 0 -> hits L2 cache (skips analyze_mahjong_image -> 0.0 ms)
+        recog_durations = iter([0.0211, 0.0233, 0.0111, 0.0244])
 
         def _cap_seq(*args, **kwargs):
             clock[0] += 1.0
@@ -4300,9 +4312,9 @@ class TestMahjongRecognition(unittest.TestCase):
             idx_box[0] += 1
             return frame
 
-        def _timed_extract(client_bgr: np.ndarray):
+        def _timed_seg_hand(*args, **kwargs):
             clock[0] += next(recog_durations)
-            return real_extract(client_bgr)
+            return real_seg_hand(*args, **kwargs)
 
         def _slow_save_tiles(*args, **kwargs):
             clock[0] += 3.0
@@ -4316,7 +4328,8 @@ class TestMahjongRecognition(unittest.TestCase):
                 mock.patch.object(rm.time, "perf_counter", side_effect=lambda: clock[0]),
                 mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
                 mock.patch.object(rm, "capture_window_client_bgr", side_effect=_cap_seq),
-                mock.patch.object(rm, "extract_active_stage", side_effect=_timed_extract),
+                mock.patch.object(rm, "segment_bottom_hand_tiles", side_effect=_timed_seg_hand),
+                mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_analyze,
                 mock.patch.object(rm, "save_tile_crops_dataset", side_effect=_slow_save_tiles) as m_save_tiles,
                 mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(800.0, 0.05)),
             ):
@@ -4331,6 +4344,8 @@ class TestMahjongRecognition(unittest.TestCase):
                     max_iterations=len(seq_frames),
                 )
             self.assertEqual(rc, 0)
+            # Frame 1 hits Tier L2 bit-exact cache; analyze_mahjong_image runs only on frames 0, 2, 3, 4
+            self.assertEqual(m_analyze.call_count, 4)
             # Called on frame 0 (53), frame 2 (52), and frame 4 (53) after non-game reset; skipped on frame 1 & frame 3
             self.assertEqual(m_save_tiles.call_count, 3)
             self.assertEqual(len(list(tile_dir.rglob("*.png"))), 53 + 52 + 53)
@@ -4339,7 +4354,7 @@ class TestMahjongRecognition(unittest.TestCase):
             self.assertEqual(len(frames), len(seq_frames) + 1)
             self.assertIn("识别耗时: 21.1 ms", frames[0])
             self.assertIn("牌面切片本次保存 53 张（累计 53 张）", frames[0])
-            self.assertIn("识别耗时: 22.2 ms", frames[1])
+            self.assertIn("识别耗时: 0.0 ms", frames[1])
             self.assertIn("牌面切片无变化（累计已保存 53 张）", frames[1])
             self.assertIn("识别耗时: 23.3 ms", frames[2])
             self.assertIn("牌面切片本次保存 52 张（累计 105 张）", frames[2])
@@ -5221,10 +5236,12 @@ class TestCnnLocatorAndIntegration(unittest.TestCase):
                 seat,
             )
         self.assertEqual(rm.format_table_visible_mpsz(res_cp), exp_cp["table_visible_mpsz"])
-        # Locator skips face-mask warp (include_face_mask=False): only 1x 2400x2400 BGR warp, 0 full-stage face masks
-        self.assertEqual(len(warp_calls), 1)
-        self.assertEqual(warp_calls[0][0], (2400, 2400))
-        self.assertEqual(warp_calls[0][2], 3)
+        # Locator skips face-mask warp (include_face_mask=False) and full 2400x2400 BGR warp:
+        # warps only detected river/meld tile ROIs on demand with INTER_CUBIC, 0 full-stage face masks
+        self.assertGreater(len(warp_calls), 0)
+        self.assertTrue(all(c[2] == 3 for c in warp_calls))
+        self.assertTrue(all((c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC for c in warp_calls))
+        self.assertTrue(all(c[0][0] < 2400 and c[0][1] < 2400 for c in warp_calls))
         self.assertEqual(face_shapes.count(stage_cp.shape[:2]), 0)
 
         # 2) 测试图_12.png (with ankan 2222p, both with & without face-down boxes) also runs in 1 batch_size=32 call
@@ -6018,10 +6035,14 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
         self.assertIs(m_hand.call_args.kwargs.get("stage_hsv"), m_melds.call_args.kwargs.get("stage_hsv"))
         self.assertIsNotNone(m_rivers.call_args.kwargs.get("warp_ctx"))
         self.assertIs(m_rivers.call_args.kwargs.get("warp_ctx"), m_melds.call_args.kwargs.get("warp_ctx"))
-        cubic_warps = [c for c in warp_calls if (c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC]
-        self.assertEqual(len(cubic_warps), 1)
-        self.assertEqual(cubic_warps[0][0], (2400, 2400))
-        self.assertEqual(len(warp_calls), 3)
+        bgr_warps = [c for c in warp_calls if c[2] == 3]
+        self.assertGreater(len(bgr_warps), 0)
+        self.assertTrue(all((c[1] & cv2.INTER_MAX) == cv2.INTER_CUBIC for c in bgr_warps))
+        self.assertTrue(all(c[0][0] < 2400 and c[0][1] < 2400 for c in bgr_warps))
+        full_2400_warps = [c for c in warp_calls if c[0] == (2400, 2400)]
+        self.assertEqual(len(full_2400_warps), 1)
+        self.assertEqual(full_2400_warps[0][2], 2)
+        self.assertEqual(full_2400_warps[0][1] & cv2.INTER_MAX, cv2.INTER_NEAREST)
 
         report = rm.format_recognition_report(res, "unit-test")
         self.assertIn("--- 手牌识别结果 ---", report)
@@ -6032,6 +6053,1260 @@ class TestOnnxRuntimeAndBatchInference(unittest.TestCase):
             exp = EXPECTED_TEST_DATA["下家&对家副露.png"]
             self.assertEqual(res.mpsz_split_drawn, exp["split_mpsz"])
             self.assertEqual(rm.format_table_visible_mpsz(res), exp["table_visible_mpsz"])
+
+
+class _FastBatchStubClassifier:
+    """无字体/无 ONNX 依赖的极速批处理桩分类器，用于确定性测量几何与缓存延迟。"""
+
+    def __init__(self, code: str = "1m") -> None:
+        self.code = code
+        self.batch_calls = 0
+        self.single_calls = 0
+
+    def classify_tile(self, crop_bgr: np.ndarray, is_low_res: bool = False) -> Tuple[str, float]:
+        self.single_calls += 1
+        return (self.code, 0.95)
+
+    def classify_tiles_batch(
+        self,
+        crops_bgr: List[np.ndarray],
+        is_low_res: bool = False,
+        batch_size: int = 32,
+    ) -> List[Tuple[str, float]]:
+        self.batch_calls += 1
+        return [(self.code, 0.95) for _ in crops_bgr]
+
+
+class TestOptimizationParityAndWatchCaching(unittest.TestCase):
+    """无平台字体依赖的优化算法精确等价性、L1 几何校验对抗矩阵及 --watch L1+L2 跨帧缓存专项测试。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not TEST_DATA_DIR.exists():
+            raise FileNotFoundError(f"Missing test_data directory: {TEST_DATA_DIR}")
+        tile_onnx = REPO_DIR / "vision_training" / "outputs" / "tile_cnn.onnx"
+        if tile_onnx.is_file():
+            cls.cnn_clf: object = rm.TileCnnBackend(tile_onnx)
+            cls.has_real_cnn = True
+        else:
+            cls.cnn_clf = _FastBatchStubClassifier()
+            cls.has_real_cnn = False
+
+        cls.shangjia_full = _read_bgr(TEST_DATA_DIR / "上家副漏.png")
+        cls.duijia_full = _read_bgr(TEST_DATA_DIR / "对家立直.png")
+        cls.xiajia_full = _read_bgr(TEST_DATA_DIR / "下家立直.png")
+        cls.chipeng_full = _read_bgr(TEST_DATA_DIR / "下家&对家副露.png")
+        cls.minggan_full = _read_bgr(TEST_DATA_DIR / "自家副露_明杆.png")
+        cls.t13_full = _read_bgr(TEST_DATA_DIR / "测试图_13.png")
+        cls.t14_full = _read_bgr(TEST_DATA_DIR / "测试图14.png")
+        cls.t21_full = _read_bgr(TEST_DATA_DIR / "测试图21.png")
+
+        cls.shangjia_stage, cls.shangjia_rect, cls.shangjia_cq = rm._extract_active_stage_with_compass(cls.shangjia_full)
+        cls.duijia_stage, cls.duijia_rect, cls.duijia_cq = rm._extract_active_stage_with_compass(cls.duijia_full)
+        cls.chipeng_stage, cls.chipeng_rect, cls.chipeng_cq = rm._extract_active_stage_with_compass(cls.chipeng_full)
+        cls.t13_stage, cls.t13_rect, cls.t13_cq = rm._extract_active_stage_with_compass(cls.t13_full)
+
+        # Derive 13-tile closed hand variant (drawn tile cleanly masked) in both stage & embedded 1080p frames
+        bg_chip = np.median(cls.chipeng_stage[470:535, 665:690].reshape(-1, 3), axis=0).astype(np.uint8)
+        cls.chipeng_13_stage = cls.chipeng_stage.copy()
+        cls.chipeng_13_stage[455:538, 608:660] = bg_chip
+        cls.chipeng_13_full = cls.chipeng_full.copy()
+        sx1, sy1, sx2, sy2 = cls.chipeng_rect
+        cls.chipeng_13_full[sy1:sy2, sx1:sx2] = cls.chipeng_13_stage
+
+    @staticmethod
+    def _make_fake_mss(seq_items: List[object], screen_size: Tuple[int, int] = (1920, 1080)) -> object:
+        """构造轻量级 fake mss 模块，使真实 capture_screen_buffer_bgr + _capture_with_glare_debounce 全链路执行。"""
+        idx = [0]
+        sw, sh = screen_size
+
+        class _FakeSCT:
+            monitors = [
+                {"left": 0, "top": 0, "width": sw, "height": sh},
+                {"left": 0, "top": 0, "width": sw, "height": sh, "is_primary": True},
+            ]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def grab(self, region):
+                if idx[0] >= len(seq_items):
+                    raise RuntimeError("fake mss sequence exhausted")
+                item = seq_items[idx[0]]
+                idx[0] += 1
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        class _FakeMssMod:
+            MSS = _FakeSCT
+
+        return _FakeMssMod()
+
+    @staticmethod
+    def _make_fake_window_capture(seq_items: List[object]):
+        """模拟 capture_window_client_bgr（跨平台运行真实 _capture_with_glare_debounce + _geometry_cache）。"""
+        idx = [0]
+
+        def _cap(
+            hwnd: int,
+            *,
+            avoid_glare: bool = True,
+            glare_max_retries: int = rm.DEFAULT_GLARE_DEBOUNCE_MAX_RETRIES,
+            glare_retry_delay: float = rm.DEFAULT_GLARE_DEBOUNCE_DELAY_SEC,
+            _prelocated_out: Optional[rm._PrelocatedStage] = None,
+            _geometry_cache: Optional[rm._WatchGeometryCache] = None,
+        ) -> np.ndarray:
+            def _grab_once() -> np.ndarray:
+                if idx[0] >= len(seq_items):
+                    raise RuntimeError("fake window sequence exhausted")
+                item = seq_items[idx[0]]
+                idx[0] += 1
+                if isinstance(item, Exception):
+                    raise item
+                return item  # type: ignore[return-value]
+
+            if not avoid_glare or glare_max_retries <= 0:
+                return _grab_once()
+            return rm._capture_with_glare_debounce(
+                _grab_once,
+                from_screen=False,
+                max_retries=glare_max_retries,
+                retry_delay_sec=glare_retry_delay,
+                sleep_fn=lambda _: None,
+                prelocated_out=_prelocated_out,
+                geometry_cache=_geometry_cache,
+            )
+
+        return _cap
+
+    @staticmethod
+    def _shift_image(img: np.ndarray, dx: int, dy: int) -> np.ndarray:
+        mat = np.float32([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]])
+        return cv2.warpAffine(img, mat, (img.shape[1], img.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+
+    @staticmethod
+    def _resize_stage_top_left(img: np.ndarray, rect: Tuple[int, int, int, int], factor: float) -> np.ndarray:
+        """模拟真实桌面窗口左上角固定拖拽缩放。"""
+        out = np.full_like(img, 30)
+        x1, y1, x2, y2 = rect
+        st = img[y1:y2, x1:x2]
+        h, w = st.shape[:2]
+        nh = max(1, int(round(h * factor)))
+        nw = max(1, int(round(w * factor)))
+        rsz = cv2.resize(st, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        eh = min(out.shape[0] - y1, nh)
+        ew = min(out.shape[1] - x1, nw)
+        out[y1:y1 + eh, x1:x1 + ew] = rsz[:eh, :ew]
+        return out
+
+    def test_algorithmic_parity_seam_trim_and_percentiles(self) -> None:
+        rng = np.random.default_rng(2026)
+
+        # 1) _compute_vertical_seam_signal vs exact scalar reference loop
+        def _ref_seam(
+            gray_band, col_top, col_bot, min_col_h,
+            margin_end_frac=0.13, default_margin=235.0,
+            col_valid=None, grad_x=None, step_weight=0.0, clamp_nonneg=False,
+        ) -> np.ndarray:
+            h, w = gray_band.shape[:2]
+            out = np.zeros(w, dtype=np.float32)
+            for rx in range(2, w - 2):
+                if col_valid is not None and not col_valid[rx]:
+                    continue
+                yt = max(0, int(col_top[rx]))
+                yb = min(h, int(col_bot[rx]))
+                ch = yb - yt
+                if ch < min_col_h:
+                    continue
+                m_top = gray_band[yt + int(0.03 * ch):yt + int(margin_end_frac * ch), rx]
+                m_bot = gray_band[yb - int(margin_end_frac * ch):yb - int(0.03 * ch), rx]
+                margin_dark = 255.0 - 0.5 * (
+                    (float(m_top.mean()) if m_top.size else default_margin)
+                    + (float(m_bot.mean()) if m_bot.size else default_margin)
+                )
+                val = margin_dark * 1.4
+                if grad_x is not None:
+                    val += float(grad_x[yt + int(0.05 * ch):yb - int(0.05 * ch), rx].mean()) * 0.5
+                if step_weight > 0.0:
+                    val += abs(float(col_top[min(w - 1, rx + 2)]) - float(col_top[max(0, rx - 2)])) * step_weight
+                out[rx] = max(0.0, val) if clamp_nonneg else val
+            return out
+
+        gray = rng.integers(0, 256, size=(96, 160), dtype=np.uint8)
+        grad_x = rng.uniform(0.0, 120.0, size=(96, 160)).astype(np.float32)
+        col_top = rng.integers(-3, 45, size=160).astype(np.float32)
+        col_bot = col_top + rng.integers(4, 65, size=160).astype(np.float32)
+        # Include short columns where m_top/m_bot are empty (ch == 6 -> int(0.03*6)==0, int(0.13*6)==0)
+        col_top[10:15] = 20.0
+        col_bot[10:15] = 26.0
+        col_valid = rng.random(160) > 0.25
+
+        for kwargs in (
+            dict(min_col_h=5.0, col_valid=None, grad_x=None, step_weight=0.0, clamp_nonneg=False),
+            dict(min_col_h=5.0, col_valid=col_valid, grad_x=grad_x, step_weight=2.2, clamp_nonneg=True),
+            dict(min_col_h=20.0, col_valid=col_valid, grad_x=grad_x, step_weight=0.8, clamp_nonneg=False, margin_end_frac=0.16),
+        ):
+            got = rm._compute_vertical_seam_signal(gray, col_top, col_bot, **kwargs)
+            ref = _ref_seam(gray, col_top, col_bot, **kwargs)
+            self.assertEqual(got.dtype, np.float32)
+            self.assertLessEqual(float(np.max(np.abs(got - ref))), 1e-4, f"seam mismatch for {kwargs}")
+
+        # Real stage hand-band seam parity
+        hand_gray = cv2.cvtColor(self.t13_stage[460:550, 40:760], cv2.COLOR_BGR2GRAY)
+        htop = np.full(hand_gray.shape[1], 10.0, dtype=np.float32)
+        hbot = np.full(hand_gray.shape[1], 78.0, dtype=np.float32)
+        gx_real = np.abs(cv2.Sobel(hand_gray, cv2.CV_32F, 1, 0, ksize=3))
+        got_real = rm._compute_vertical_seam_signal(hand_gray, htop, hbot, 30.0, grad_x=gx_real, step_weight=1.5, clamp_nonneg=True)
+        ref_real = _ref_seam(hand_gray, htop, hbot, 30.0, grad_x=gx_real, step_weight=1.5, clamp_nonneg=True)
+        self.assertLessEqual(float(np.max(np.abs(got_real - ref_real))), 1e-4)
+
+        # 2) _trim_discard_tile_face vs exact scalar percentile reference
+        def _ref_trim(crop_bgr: np.ndarray, south_edge: str) -> Tuple[np.ndarray, float]:
+            ch, cw = crop_bgr.shape[:2]
+            if ch < 12 or cw < 10:
+                return crop_bgr, 220.0
+            hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+            s_ch, v_ch = hsv[:, :, 1], hsv[:, :, 2]
+            cy1, cy2 = int(ch * 0.20), max(int(ch * 0.20) + 2, int(ch * 0.80))
+            cx1, cx2 = int(cw * 0.20), max(int(cw * 0.20) + 2, int(cw * 0.80))
+            center_v, center_s = v_ch[cy1:cy2, cx1:cx2], s_ch[cy1:cy2, cx1:cx2]
+            white_vals = center_v[center_s < 28]
+            if white_vals.size < max(8, int(center_v.size * 0.15)):
+                c_r = crop_bgr[cy1:cy2, cx1:cx2, 2].astype(np.int16)
+                c_g = crop_bgr[cy1:cy2, cx1:cx2, 1].astype(np.int16)
+                pink_mask = (center_s < 74) & ((c_r - c_g) >= 12)
+                white_vals = center_v[(center_s < 28) | pink_mask]
+            if white_vals.size < 8:
+                white_vals = v_ch[s_ch < 32]
+            if white_vals.size < 8:
+                return crop_bgr, float(np.percentile(v_ch, 85))
+            non_glare = white_vals[white_vals < 246]
+            ref_w = non_glare if non_glare.size >= max(8, int(white_vals.size * 0.25)) else white_vals
+            face_v = float(np.percentile(ref_w, 85))
+
+            def _scan(edge: str, max_frac: float, v_ratio: float) -> int:
+                if edge in ("top", "bottom"):
+                    lim = int(ch * max_frac)
+                    it = range(0, lim) if edge == "top" else range(ch - 1, ch - 1 - lim, -1)
+                    tr = 0
+                    for idx in it:
+                        if float(np.percentile(v_ch[idx, :], 80)) < face_v * v_ratio:
+                            tr += 1
+                        else:
+                            break
+                    return tr
+                lim = int(cw * max_frac)
+                it = range(0, lim) if edge == "left" else range(cw - 1, cw - 1 - lim, -1)
+                tr = 0
+                for idx in it:
+                    if float(np.percentile(v_ch[:, idx], 80)) < face_v * v_ratio:
+                        tr += 1
+                    else:
+                        break
+                return tr
+
+            s_vr = 0.92 if face_v < 200.0 else 0.90
+            o_vr = 0.88 if face_v < 200.0 else 0.85
+            trims = {
+                e: _scan(e, 0.22 if e == south_edge else 0.13, s_vr if e == south_edge else o_vr)
+                for e in ("top", "bottom", "left", "right")
+            }
+            ny1, ny2 = trims["top"], ch - trims["bottom"]
+            nx1, nx2 = trims["left"], cw - trims["right"]
+            if ny2 - ny1 >= 10 and nx2 - nx1 >= 10:
+                return crop_bgr[ny1:ny2, nx1:nx2], face_v
+            return crop_bgr, face_v
+
+        synth_crops = [
+            rng.integers(0, 256, size=(84, 62, 3), dtype=np.uint8),
+            np.full((60, 44, 3), (170, 175, 225), dtype=np.uint8),  # pink dora tint
+            np.full((10, 8, 3), 200, dtype=np.uint8),               # tiny fallback
+        ]
+        # Synthetic tile with dark 3D sidewall on bottom/left + bright ivory center + specular glare streak
+        bordered = np.full((88, 64, 3), 120, dtype=np.uint8)
+        bordered[6:74, 5:59] = (224, 228, 232)
+        bordered[20:26, 15:45] = (252, 252, 252)
+        synth_crops.append(bordered)
+
+        # Real river crops from 测试图_13.png
+        res_13 = rm.analyze_mahjong_image(self.t13_stage, classifier=_FastBatchStubClassifier(), collect_tile_crops=True, compute_advice=False)
+        for seat in rm.RIVER_SEAT_ORDER:
+            for dt in res_13.rivers[seat].tiles[:4]:
+                if dt.crop_bgr is not None:
+                    synth_crops.append(dt.crop_bgr)
+
+        for idx_c, crop in enumerate(synth_crops):
+            for south in ("top", "bottom", "left", "right"):
+                got_c, got_v = rm._trim_discard_tile_face(crop, south)
+                ref_c, ref_v = _ref_trim(crop, south)
+                np.testing.assert_array_equal(got_c, ref_c, err_msg=f"crop#{idx_c} south={south}")
+                self.assertAlmostEqual(got_v, ref_v, delta=1e-6, msg=f"face_v crop#{idx_c} south={south}")
+
+        # 3) Fast percentile helpers vs np.percentile
+        for n in (1, 2, 7, 16, 63, 257):
+            u8 = rng.integers(0, 256, size=n, dtype=np.uint8)
+            for q in (50.0, 80.0, 85.0, 92.0, 95.0):
+                ref_p = float(np.percentile(u8, q))
+                self.assertAlmostEqual(rm._percentile_u8_bincount(u8, q), ref_p, delta=1e-12)
+                self.assertAlmostEqual(rm._percentile_1d_fast(u8, q), ref_p, delta=1e-12)
+        mat = rng.integers(0, 256, size=(31, 47), dtype=np.uint8)
+        for q in (80.0, 85.0, 95.0):
+            np.testing.assert_allclose(rm._percentile_rows_fast(mat, q), np.percentile(mat, q, axis=1), atol=1e-12)
+
+    def test_algorithmic_parity_meld_tracking_medfilt_holes_and_face_mask(self) -> None:
+        rng = np.random.default_rng(777)
+
+        # 1) _medfilt1d vs exact scalar np.median loop
+        def _ref_medfilt1d(arr: np.ndarray, valid: np.ndarray, k: int = 7) -> np.ndarray:
+            out_a = arr.copy()
+            half = k // 2
+            for ii in range(len(arr)):
+                lo = max(0, ii - half)
+                hi = min(len(arr), ii + half + 1)
+                sub = arr[lo:hi][valid[lo:hi]]
+                if sub.size > 0:
+                    out_a[ii] = float(np.median(sub))
+            return out_a
+
+        for n in (0, 1, 5, 64, 300):
+            arr = rng.uniform(0.0, 200.0, size=n).astype(np.float32)
+            for p_valid in (0.0, 0.25, 0.7, 1.0):
+                valid = rng.random(n) < p_valid
+                for k in (3, 5, 7):
+                    np.testing.assert_array_equal(
+                        rm._medfilt1d(arr, valid, k=k),
+                        _ref_medfilt1d(arr, valid, k=k),
+                    )
+
+        # 2) _track_meld_columns vs exact scalar bottom-up gap-break loop
+        def _ref_track(seg_comb: np.ndarray, y_base_off: int, max_v_gap: int):
+            h_roi, rw_seg = seg_comb.shape[:2]
+            col_top_raw = np.full(rw_seg, float(h_roi), dtype=np.float32)
+            col_bot_raw = np.zeros(rw_seg, dtype=np.float32)
+            col_has = np.zeros(rw_seg, dtype=bool)
+            for ii in range(rw_seg):
+                hits = np.where(seg_comb[y_base_off:, ii])[0]
+                if len(hits) == 0:
+                    continue
+                bot_v = y_base_off + int(hits[-1]) + 1
+                top_v = bot_v
+                v_gap = 0
+                for yy in range(bot_v - 1, -1, -1):
+                    if seg_comb[yy, ii]:
+                        top_v = yy
+                        v_gap = 0
+                    else:
+                        v_gap += 1
+                        if v_gap > max_v_gap:
+                            break
+                col_top_raw[ii] = float(top_v)
+                col_bot_raw[ii] = float(bot_v)
+                col_has[ii] = True
+            return col_top_raw, col_bot_raw, col_has
+
+        # Deterministic boundary matrix (exact gap == max_v_gap vs max_v_gap+1, empty, full, top-edge)
+        edge_mat = np.zeros((40, 6), dtype=bool)
+        edge_mat[35, 0] = True
+        edge_mat[30, 0] = True  # gap=4 (<=4 -> keep climbing)
+        edge_mat[35, 1] = True
+        edge_mat[29, 1] = True  # gap=5 (>4 -> break!)
+        edge_mat[:, 2] = True   # all True
+        edge_mat[10, 3] = True  # only above y_base_off -> col_has=False
+        edge_mat[38, 4] = True  # single hit near bottom
+        g_t, g_b, g_h = rm._track_meld_columns(edge_mat, y_base_off=25, max_v_gap=4)
+        r_t, r_b, r_h = _ref_track(edge_mat, y_base_off=25, max_v_gap=4)
+        np.testing.assert_array_equal(g_t, r_t)
+        np.testing.assert_array_equal(g_b, r_b)
+        np.testing.assert_array_equal(g_h, r_h)
+
+        # 20 randomized matrices covering varied shapes including h_roi <= max_v_gap + 1
+        for trial in range(20):
+            h_roi = int(rng.integers(5, 90))
+            w_roi = int(rng.integers(1, 50))
+            y_off = int(rng.integers(0, h_roi))
+            max_gap = int(rng.integers(1, 18))
+            mat_b = rng.random((h_roi, w_roi)) < float(rng.uniform(0.05, 0.45))
+            gt, gb, gh = rm._track_meld_columns(mat_b, y_off, max_gap)
+            rt, rb, rh = _ref_track(mat_b, y_off, max_gap)
+            np.testing.assert_array_equal(gt, rt, err_msg=f"trial={trial} top")
+            np.testing.assert_array_equal(gb, rb, err_msg=f"trial={trial} bot")
+            np.testing.assert_array_equal(gh, rh, err_msg=f"trial={trial} has")
+
+        # 3) _fill_interior_holes (fast-skip total <= max_hole_area vs full CC)
+        def _ref_fill_holes(mask_u8: np.ndarray, max_hole_area: Optional[int] = None) -> np.ndarray:
+            h, w = mask_u8.shape
+            padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
+            padded[1:-1, 1:-1] = mask_u8
+            flood = padded.copy()
+            cv2.floodFill(flood, np.zeros((h + 4, w + 4), dtype=np.uint8), (0, 0), 255)
+            holes = cv2.bitwise_not(flood)[1:-1, 1:-1]
+            if max_hole_area is not None:
+                n_hl, lbl_hl, st_hl, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
+                keep_lut = np.zeros(n_hl, dtype=np.uint8)
+                if n_hl > 1:
+                    keep_lut[1:] = (st_hl[1:, cv2.CC_STAT_AREA] <= max_hole_area).astype(np.uint8) * 255
+                holes = keep_lut[lbl_hl]
+            return cv2.bitwise_or(mask_u8, holes)
+
+        # Case A: zero holes; Case B: 1 small hole (fast-skip); Case C: 2 small + 1 large hole
+        m_zero = np.full((40, 40), 255, dtype=np.uint8)
+        m_small = np.zeros((50, 50), dtype=np.uint8)
+        m_small[5:45, 5:45] = 255
+        m_small[15:20, 15:20] = 0  # area=25
+        m_mixed = m_small.copy()
+        m_mixed[25:30, 10:15] = 0  # area=25
+        m_mixed[10:35, 25:40] = 0  # area=375 (>100)
+        for m_in in (m_zero, m_small, m_mixed):
+            for lim in (None, 30, 100, 500):
+                np.testing.assert_array_equal(
+                    rm._fill_interior_holes(m_in, max_hole_area=lim),
+                    _ref_fill_holes(m_in, max_hole_area=lim),
+                )
+
+        # 4) _build_river_tile_face_mask vs exact chroma+pink reference (real + boundary pixels)
+        def _ref_face_mask(bgr: np.ndarray) -> np.ndarray:
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            b = bgr[:, :, 0].astype(np.int16)
+            g = bgr[:, :, 1].astype(np.int16)
+            r = bgr[:, :, 2].astype(np.int16)
+            chroma = np.maximum(np.maximum(b, g), r) - np.minimum(np.minimum(b, g), r)
+            neutral = (hsv[:, :, 2] >= 130) & (hsv[:, :, 1] <= 26) & (chroma <= 26)
+            pink_dora = (
+                (r >= 182) & (g >= 125) & (b >= 118)
+                & ((r - g) >= 18) & ((r - g) <= 68)
+                & ((r - b) >= 16)
+                & (np.abs(g - b) <= 16)
+                & (hsv[:, :, 1] <= 74)
+            )
+            return (neutral | pink_dora).astype(np.uint8) * 255
+
+        for real_stage in (self.chipeng_stage, self.t13_stage):
+            np.testing.assert_array_equal(rm._build_river_tile_face_mask(real_stage), _ref_face_mask(real_stage))
+
+        # Adversarial synthetic grid testing all neutral & pink-dora edge boundaries
+        syn_bgr = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+        boundary_pixels = [
+            (130, 130, 130), (129, 129, 129),
+            (118, 125, 182), (117, 125, 182), (118, 124, 182), (118, 125, 181),
+            (170, 175, 220), (160, 165, 233), (160, 165, 234),
+            (140, 156, 200), (140, 157, 200),
+            (195, 180, 210), (194, 180, 210),
+        ]
+        for idx_p, px in enumerate(boundary_pixels):
+            syn_bgr[0, idx_p] = px
+        np.testing.assert_array_equal(rm._build_river_tile_face_mask(syn_bgr), _ref_face_mask(syn_bgr))
+
+    def test_algorithmic_parity_nonblack_rect_compass_fit_warp_roi_and_lut_nchw(self) -> None:
+        rng = np.random.default_rng(1234)
+
+        # 1) _detect_nonblack_stage_rect vs exact full-frame np.percentile(gray, 95) > 16
+        def _ref_nonblack_rect(client_bgr: np.ndarray) -> Tuple[int, int, int, int]:
+            h, w = client_bgr.shape[:2]
+            gray = cv2.cvtColor(client_bgr, cv2.COLOR_BGR2GRAY)
+            valid_rows = np.where(np.percentile(gray, 95, axis=1) > 16)[0]
+            valid_cols = np.where(np.percentile(gray, 95, axis=0) > 16)[0]
+            if len(valid_rows) < h * 0.4 or len(valid_cols) < w * 0.4:
+                return (0, 0, w, h)
+            return (int(valid_cols[0]), int(valid_rows[0]), int(valid_cols[-1]) + 1, int(valid_rows[-1]) + 1)
+
+        # Borderless, pillarboxed, letterboxed, asymmetric, and all-black frames
+        pillar = np.zeros((180, 320, 3), dtype=np.uint8)
+        pillar[:, 40:280] = 120
+        letter = np.zeros((180, 320, 3), dtype=np.uint8)
+        letter[24:156, :] = 140
+        asym = np.zeros((120, 200, 3), dtype=np.uint8)
+        asym[10:115, 15:185] = 80
+        # Inject exact borderline count rows (n=200 -> pos=189.05, lo=189, hi=190, n-hi=10 pixels > 16)
+        # Row 8: 10 pixels of 17, rest 16 -> p95 = 16.05 > 16 (VALID!)
+        asym[8, :] = 16
+        asym[8, :10] = 17
+        # Row 7: 10 pixels of 17, 190 pixels of 15 -> p95 = 15.10 <= 16 (INVALID!)
+        asym[7, :] = 15
+        asym[7, :10] = 17
+        all_black = np.full((120, 200, 3), 8, dtype=np.uint8)
+
+        for frame in (self.chipeng_stage, self.chipeng_full, pillar, letter, asym, all_black):
+            self.assertEqual(rm._detect_nonblack_stage_rect(frame), _ref_nonblack_rect(frame))
+
+        # Verify _row_or_col_p95_gt_16 on borderline 1D vectors directly
+        v_gt = np.full(200, 16, dtype=np.uint8)
+        v_gt[:10] = 17
+        v_le = np.full(200, 15, dtype=np.uint8)
+        v_le[:10] = 17
+        self.assertTrue(rm._row_or_col_p95_gt_16(v_gt))
+        self.assertFalse(rm._row_or_col_p95_gt_16(v_le))
+
+        # 2) _fit_compass_outer_side float64 vectorized vs scalar reference + translation invariance
+        def _ref_fit_outer_side(ys, xs, side: str) -> Optional[Tuple[float, float]]:
+            y_arr = np.asarray(ys, dtype=np.float64)
+            x_arr = np.asarray(xs, dtype=np.float64)
+            n = len(y_arr)
+            span_y = float(y_arr[-1] - y_arr[0])
+            idx_top = np.where(y_arr <= y_arr[0] + 0.40 * span_y)[0]
+            idx_bot = np.where(y_arr >= y_arr[0] + 0.60 * span_y)[0]
+            best = None
+            for i in idx_top[::2]:
+                for j in idx_bot[::2]:
+                    dy = float(y_arr[j] - y_arr[i])
+                    if dy < 15.0:
+                        continue
+                    m = float(x_arr[j] - x_arr[i]) / dy
+                    if abs(m) > 0.30:
+                        continue
+                    b = float(x_arr[i]) - m * float(y_arr[i])
+                    pred = m * y_arr + b
+                    diff = (x_arr - pred) if side == "right" else (pred - x_arr)
+                    n_out = int((diff > 2.0).sum())
+                    if n_out > max(2, int(0.06 * n)):
+                        continue
+                    n_in = int((np.abs(diff) <= 2.2).sum())
+                    score = float(n_in) - 3.0 * float(n_out)
+                    if best is None or score > best[0]:
+                        best = (score, m, b)
+            assert best is not None
+            _, m, b = best
+            inliers = np.abs(x_arr - (m * y_arr + b)) <= 2.5
+            if int(inliers.sum()) >= 6:
+                refit = rm._fit_compass_x_of_y(y_arr[inliers], x_arr[inliers])
+                if refit is not None:
+                    return refit
+            return m, b
+
+        ys_syn = np.arange(120, 210, dtype=np.float64)
+        xs_left = 320.0 - 0.05 * (ys_syn - 120.0) + rng.uniform(-0.6, 0.6, size=ys_syn.size)
+        xs_left[35:50] += 8.0  # simulated inward riichi-stick notch on left edge
+        xs_right = 460.0 + 0.06 * (ys_syn - 120.0) + rng.uniform(-0.6, 0.6, size=ys_syn.size)
+        xs_right[30:45] -= 8.0  # simulated inward notch on right edge
+        for side, xs_s in (("left", xs_left), ("right", xs_right)):
+            got_fit = rm._fit_compass_outer_side(ys_syn, xs_s, side=side)
+            ref_fit = _ref_fit_outer_side(ys_syn, xs_s, side=side)
+            self.assertIsNotNone(got_fit)
+            assert got_fit is not None and ref_fit is not None
+            self.assertAlmostEqual(got_fit[0], ref_fit[0], delta=1e-12)
+            self.assertAlmostEqual(got_fit[1], ref_fit[1], delta=1e-12)
+
+        # Translation invariance of centered _fit_compass_x_of_y
+        f0 = rm._fit_compass_x_of_y(ys_syn, xs_left)
+        f_sh = rm._fit_compass_x_of_y(ys_syn + 73.0, xs_left + 191.0)
+        assert f0 is not None and f_sh is not None
+        self.assertAlmostEqual(f0[0], f_sh[0], delta=1e-7)
+        self.assertAlmostEqual(f_sh[1], f0[1] + 191.0 - f0[0] * 73.0, delta=1e-4)
+
+        # 3) _TableWarpContext.warp_bgr_rotated_roi vs full 2400x2400 INTER_CUBIC + lazy .warped_bgr
+        assert self.chipeng_cq is not None
+        warp_ctx = rm._build_table_warp_context(self.chipeng_stage, self.chipeng_cq, canvas_size=2400)
+        assert warp_ctx is not None
+        self.assertIsNone(warp_ctx._warped_bgr)
+
+        # Empty ROI safety
+        empty_roi = warp_ctx.warp_bgr_rotated_roi(None, 100, 100, 50, 90)
+        self.assertEqual(empty_roi.shape, (0, 40, 3))
+
+        # Collect on-demand INTER_CUBIC ROIs BEFORE materializing .warped_bgr
+        test_rois = [
+            (None, 1100, 1260, 720, 1280, 300),
+            (cv2.ROTATE_90_CLOCKWISE, 1100, 1260, 720, 1280, 300),
+            (cv2.ROTATE_180, 1100, 1260, 720, 1280, 300),
+            (cv2.ROTATE_90_COUNTERCLOCKWISE, 1100, 1260, 720, 1280, 300),
+            (cv2.ROTATE_90_CLOCKWISE, 1500, 1740, 1450, 1850, 0),
+            (cv2.ROTATE_180, 1500, 1730, 1400, 1800, 0),
+        ]
+        ondemand = [
+            warp_ctx.warp_bgr_rotated_roi(rc, y1, y2, x1, x2, pad=pad, flags=cv2.INTER_CUBIC)
+            for (rc, y1, y2, x1, x2, pad) in test_rois
+        ]
+        self.assertIsNone(warp_ctx._warped_bgr)
+
+        # Materialize lazy .warped_bgr and verify pixel parity & cached reuse
+        full_wb = warp_ctx.warped_bgr
+        self.assertEqual(full_wb.shape, (2400, 2400, 3))
+        self.assertIs(warp_ctx.warped_bgr, full_wb)
+        for (rc, y1, y2, x1, x2, pad), roi_got in zip(test_rois, ondemand):
+            base = full_wb[pad:2400 - pad, pad:2400 - pad] if pad > 0 else full_wb
+            roi_ref = rm._slice_rotated_roi(base, rc, y1, y2, x1, x2)
+            diff = np.abs(roi_got.astype(np.int16) - roi_ref.astype(np.int16))
+            self.assertLessEqual(int(diff.max()), 1, f"rc={rc} pad={pad} max_diff={diff.max()}")
+            self.assertLess(float(diff.mean()), 0.05, f"rc={rc} pad={pad} mean_diff={diff.mean()}")
+            # Post-materialization call slices cached _warped_bgr with exact 0 diff
+            np.testing.assert_array_equal(
+                warp_ctx.warp_bgr_rotated_roi(rc, y1, y2, x1, x2, pad=pad, flags=cv2.INTER_CUBIC),
+                roi_ref,
+            )
+
+        # 4) P2-1 LUT direct-NCHW preprocessing exact IEEE-754 parity (max_diff == 0.0)
+        sample_imgs = [
+            rng.integers(0, 256, size=(60, 42, 3), dtype=np.uint8),
+            rng.integers(0, 256, size=(42, 60, 3), dtype=np.uint8),
+            rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8),
+            rng.integers(0, 256, size=(597, 797, 3), dtype=np.uint8),
+            rng.integers(0, 256, size=(50, 35), dtype=np.uint8),       # 2D gray
+            rng.integers(0, 256, size=(50, 35, 4), dtype=np.uint8),    # 4-ch BGRA
+        ]
+        for sz in (64, 640):
+            got_batch = rm._letterbox_bgr_to_nchw_batch(sample_imgs, size=sz, pad_color=rm.CNN_PAD_COLOR)
+            ref_batch = np.stack(
+                [
+                    rm._normalize_rgb_chw(rm._letterbox_square_rgb(im, size=sz, pad_color=rm.CNN_PAD_COLOR))
+                    for im in sample_imgs
+                ],
+                axis=0,
+            ).astype(np.float32, copy=False)
+            self.assertEqual(got_batch.dtype, np.float32)
+            self.assertTrue(got_batch.flags["C_CONTIGUOUS"])
+            self.assertEqual(float(np.max(np.abs(got_batch - ref_batch))), 0.0, f"size={sz}")
+            np.testing.assert_array_equal(got_batch, ref_batch)
+
+    def test_validate_cached_stage_and_compass_adversarial_matrix(self) -> None:
+        all_imgs: Dict[str, np.ndarray] = {}
+        all_caches: Dict[str, Tuple[Tuple[int, int, int, int], rm._WatchGeometryCache, np.ndarray]] = {}
+
+        # 1) All 11 golden_master/ self-frames MUST return True (and validate quickly)
+        val_times_ms: List[float] = []
+        for img_path in _list_test_data_images():
+            bgr = _read_bgr(img_path)
+            st, rect, cq = rm._extract_active_stage_with_compass(bgr)
+            self.assertIsNotNone(cq, f"Compass missing on {img_path.name}")
+            assert cq is not None
+            cache = rm._make_watch_geometry_cache(bgr.shape[:2], rect, cq)
+            self.assertIsNotNone(cache, f"Cache build failed on {img_path.name}")
+            assert cache is not None
+            t0 = time.perf_counter()
+            ok = rm._validate_cached_stage_and_compass(bgr, cache)
+            val_times_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.assertTrue(ok, f"Self-frame validation failed on {img_path.name}")
+            all_imgs[img_path.name] = bgr
+            all_caches[img_path.name] = (rect, cache, st)
+        self.assertGreaterEqual(len(all_imgs), 11)
+        self.assertLess(float(np.mean(val_times_ms)), 10.0, f"Validator too slow: {val_times_ms}")
+
+        # 2) Cross-turn same-window pairs (including pre -> post riichi stick 上家副漏 -> 对家立直) MUST return True
+        same_window_pairs = [
+            ("上家副漏.png", "对家立直.png"),
+            ("对家立直.png", "上家副漏.png"),
+            ("上家副漏.png", "下家立直.png"),
+            ("上家副漏.png", "下家&对家副露.png"),
+            ("上家副漏.png", "自家副露_明杆.png"),
+            ("测试图_11.png", "测试图_12.png"),
+            ("测试图_12.png", "测试图_13.png"),
+            ("测试图_11.png", "测试图_13.png"),
+            ("测试图14.png", "测试图21.png"),
+        ]
+        for src_name, dst_name in same_window_pairs:
+            self.assertTrue(
+                rm._validate_cached_stage_and_compass(all_imgs[dst_name], all_caches[src_name][1]),
+                f"Same-window cross-turn should validate True: {src_name} -> {dst_name}",
+            )
+
+        # 3) Pure 1080p game windows (self-frames + pre->post across riichi stick cross-turn) MUST return True
+        p1080_imgs: Dict[str, np.ndarray] = {}
+        p1080_caches: Dict[str, rm._WatchGeometryCache] = {}
+        for name in ("上家副漏.png", "对家立直.png", "下家立直.png", "下家&对家副露.png", "测试图_11.png", "测试图_13.png", "自家副露_明杆.png"):
+            p1080 = cv2.resize(all_caches[name][2], (1920, 1080), interpolation=cv2.INTER_CUBIC)
+            cq1080 = rm.detect_table_compass(p1080)
+            self.assertIsNotNone(cq1080, f"1080p compass missing on {name}")
+            assert cq1080 is not None
+            c1080 = rm._make_watch_geometry_cache(p1080.shape[:2], (0, 0, 1920, 1080), cq1080)
+            assert c1080 is not None
+            self.assertTrue(rm._validate_cached_stage_and_compass(p1080, c1080), f"1080p self failed: {name}")
+            p1080_imgs[name] = p1080
+            p1080_caches[name] = c1080
+        for src_name, dst_name in (("上家副漏.png", "对家立直.png"), ("测试图_11.png", "对家立直.png"), ("测试图_11.png", "测试图_13.png")):
+            self.assertTrue(
+                rm._validate_cached_stage_and_compass(p1080_imgs[dst_name], p1080_caches[src_name]),
+                f"1080p cross-turn failed: {src_name} -> {dst_name}",
+            )
+
+        # 4) Adversarial FALSE cases: shifts, resizes, blanks, noise, mismatched shape, different window rects
+        base_597_bgr = all_imgs["上家副漏.png"]
+        base_597_rect, base_597_cache, _ = all_caches["上家副漏.png"]
+        for dx, dy in ((5, 0), (-5, 0), (0, 4), (0, -4), (10, 8)):
+            self.assertFalse(
+                rm._validate_cached_stage_and_compass(self._shift_image(base_597_bgr, dx, dy), base_597_cache),
+                f"597p shift ({dx},{dy}) must return False",
+            )
+        for factor in (0.95, 0.97, 1.03, 1.05):
+            self.assertFalse(
+                rm._validate_cached_stage_and_compass(
+                    self._resize_stage_top_left(base_597_bgr, base_597_rect, factor), base_597_cache
+                ),
+                f"597p resize {factor} must return False",
+            )
+
+        base_1080 = p1080_imgs["上家副漏.png"]
+        base_1080_cache = p1080_caches["上家副漏.png"]
+        for dx, dy in ((10, 0), (-10, 0), (0, 6), (0, -6), (16, 12)):
+            self.assertFalse(
+                rm._validate_cached_stage_and_compass(self._shift_image(base_1080, dx, dy), base_1080_cache),
+                f"1080p shift ({dx},{dy}) must return False",
+            )
+        for factor in (0.95, 0.97, 1.03, 1.05):
+            self.assertFalse(
+                rm._validate_cached_stage_and_compass(
+                    self._resize_stage_top_left(base_1080, (0, 0, 1920, 1080), factor), base_1080_cache
+                ),
+                f"1080p resize {factor} must return False",
+            )
+
+        rng = np.random.default_rng(99)
+        for label, bad_frame in (
+            ("blank_dark", np.full((1080, 1920, 3), 20, dtype=np.uint8)),
+            ("blank_white", np.full((1080, 1920, 3), 245, dtype=np.uint8)),
+            ("random_noise", rng.integers(0, 256, size=(1080, 1920, 3), dtype=np.uint8)),
+            ("wrong_shape", np.full((720, 1280, 3), 60, dtype=np.uint8)),
+        ):
+            self.assertFalse(rm._validate_cached_stage_and_compass(bad_frame, base_597_cache), f"597p {label}")
+            self.assertFalse(rm._validate_cached_stage_and_compass(bad_frame, base_1080_cache), f"1080p {label}")
+
+        for src_name, dst_name in (("测试图_13.png", "测试图14.png"), ("测试图14.png", "测试图_13.png"), ("上家副漏.png", "测试图_13.png")):
+            self.assertFalse(
+                rm._validate_cached_stage_and_compass(all_imgs[dst_name], all_caches[src_name][1]),
+                f"Different window rect must return False: {src_name} -> {dst_name}",
+            )
+
+        # 5) _make_watch_geometry_cache rejects invalid inputs
+        self.assertIsNone(rm._make_watch_geometry_cache((1080, 1920), (0, 0, 100, 100), self.shangjia_cq))
+        self.assertIsNone(rm._make_watch_geometry_cache((1080, 1920), (-1, 0, 800, 600), self.shangjia_cq))
+        bad_quad = np.array([[0.0, 0.0], [np.nan, 0.0], [10.0, 10.0], [0.0, 10.0]], dtype=np.float32)
+        self.assertIsNone(rm._make_watch_geometry_cache((1080, 1920), (0, 0, 800, 600), bad_quad))
+
+    def test_watch_l1_steady_match_changing_board_screen_window_and_no_glare(self) -> None:
+        # A) --screen embedded 1080p (glare debounce ON) across changing turns:
+        #    上家副漏 -> 对家立直 -> 下家立直 (same window rect, real TileCnnBackend when available)
+        seq_screen = [self.shangjia_full.copy(), self.duijia_full.copy(), self.xiajia_full.copy()]
+        fake_mss = self._make_fake_mss(seq_screen)
+        buf_scr = io.StringIO()
+        rend_scr = rm.InPlaceTerminalRenderer(stream=buf_scr, columns=140, lines=50)
+        compass_after_tick: List[int] = []
+        locate_after_tick: List[int] = []
+
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=fake_mss),
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_compass,
+            mock.patch.object(
+                rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+            ) as m_locate,
+            mock.patch.object(
+                rm, "_validate_cached_stage_and_compass", wraps=rm._validate_cached_stage_and_compass
+            ) as m_val,
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_analyze,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.05)),
+        ):
+            def _record_tick(_sec: float) -> None:
+                compass_after_tick.append(m_compass.call_count)
+                locate_after_tick.append(m_locate.call_count)
+
+            rc = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                avoid_glare=True,
+                glare_retry_delay=0.0,
+                classifier=self.cnn_clf,
+                renderer=rend_scr,
+                sleep_fn=_record_tick,
+                max_iterations=3,
+            )
+            compass_after_tick.append(m_compass.call_count)
+            locate_after_tick.append(m_locate.call_count)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_locate.call_count, 1, "Embedded stage search must run ONLY on cold tick 1")
+        self.assertEqual(locate_after_tick, [1, 1, 1])
+        self.assertEqual(compass_after_tick[0], compass_after_tick[1], "detect_table_compass must not re-run on tick 2")
+        self.assertEqual(compass_after_tick[0], compass_after_tick[2], "detect_table_compass must not re-run on tick 3")
+        self.assertEqual(m_val.call_count, 2, "L1 validator must run on ticks 2 and 3")
+        self.assertEqual(m_analyze.call_count, 3, "Changing boards must miss L2 and run fresh recognition")
+
+        frames_scr = buf_scr.getvalue().split("\x1b[J")
+        self.assertEqual(len(frames_scr), 4)
+        if self.has_real_cnn:
+            self.assertIn(EXPECTED_TEST_DATA["上家副漏.png"]["hand_mpsz"], frames_scr[0])
+            self.assertIn("明杠[7777m](鸣7m)", frames_scr[0])
+            self.assertIn(EXPECTED_TEST_DATA["对家立直.png"]["hand_mpsz"], frames_scr[1])
+            self.assertIn("碰[555z](鸣5z)", frames_scr[1])
+            self.assertIn(EXPECTED_TEST_DATA["下家立直.png"]["hand_mpsz"], frames_scr[2])
+            self.assertIn("碰[111p](鸣1p)", frames_scr[2])
+            # Verify L1-cached ticks 1 & 2 match cold recognition 100% on hand + rivers + melds + visible summary
+            for tick_idx, img_full in ((1, self.duijia_full), (2, self.xiajia_full)):
+                cold_res = rm.analyze_mahjong_image(img_full, classifier=self.cnn_clf, from_screen=True, compute_advice=False)
+                self.assertIn(f"日麻牌理记法 (MPSZ): {cold_res.mpsz_split_drawn or cold_res.mpsz_compact}", frames_scr[tick_idx])
+                self.assertIn(f"牌河+副露 (MPSZ): {rm.format_table_visible_mpsz(cold_res)}", frames_scr[tick_idx])
+
+        # B) --screen --no-glare-debounce (avoid_glare=False) + apples-to-apples latency comparison:
+        #    Tick 0 (cold 上家副漏) -> Tick 1 (L1 hit 对家立直) -> Tick 2 (L1 hit, L2 miss 上家副漏)
+        fast_clf = _FastBatchStubClassifier()
+        seq_ng = [self.shangjia_full.copy(), self.duijia_full.copy(), self.shangjia_full.copy()]
+        fake_mss_ng = self._make_fake_mss(seq_ng)
+        buf_ng = io.StringIO()
+        rend_ng = rm.InPlaceTerminalRenderer(stream=buf_ng, columns=140, lines=50)
+        ng_tick_ms: List[float] = []
+        tick_t0 = [time.perf_counter()]
+
+        def _ng_sleep(_sec: float) -> None:
+            ng_tick_ms.append((time.perf_counter() - tick_t0[0]) * 1000.0)
+            tick_t0[0] = time.perf_counter()
+
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=fake_mss_ng),
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_cmp_ng,
+            mock.patch.object(
+                rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+            ) as m_loc_ng,
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_ng,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(200.0, 0.05)),
+        ):
+            tick_t0[0] = time.perf_counter()
+            rc_ng = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                avoid_glare=False,
+                classifier=fast_clf,
+                renderer=rend_ng,
+                sleep_fn=_ng_sleep,
+                max_iterations=3,
+            )
+            ng_tick_ms.append((time.perf_counter() - tick_t0[0]) * 1000.0)
+
+        self.assertEqual(rc_ng, 0)
+        self.assertEqual(m_loc_ng.call_count, 1)
+        self.assertEqual(m_cmp_ng.call_count, 2)  # outer miss + rough locate on tick 0 ONLY
+        self.assertEqual(m_ana_ng.call_count, 3)
+        self.assertLess(
+            ng_tick_ms[2],
+            ng_tick_ms[0],
+            f"L1 cached tick 2 ({ng_tick_ms[2]:.1f}ms) must be faster than cold tick 0 ({ng_tick_ms[0]:.1f}ms)",
+        )
+
+        # C) --window mode (pure 1080p stages, BOTH avoid_glare=True and avoid_glare=False):
+        #    上家副漏(1080p) -> 对家立直(1080p) -> 上家副漏(1080p)
+        p1080_a = cv2.resize(self.shangjia_stage, (1920, 1080), interpolation=cv2.INTER_CUBIC)
+        p1080_b = cv2.resize(self.duijia_stage, (1920, 1080), interpolation=cv2.INTER_CUBIC)
+        for avoid_glare_opt in (True, False):
+            win_seq = [p1080_a.copy(), p1080_b.copy(), p1080_a.copy()]
+            buf_w = io.StringIO()
+            rend_w = rm.InPlaceTerminalRenderer(stream=buf_w, columns=140, lines=50)
+            w_tick_ms: List[float] = []
+            w_t0 = [time.perf_counter()]
+
+            def _w_sleep(_sec: float) -> None:
+                w_tick_ms.append((time.perf_counter() - w_t0[0]) * 1000.0)
+                w_t0[0] = time.perf_counter()
+
+            with (
+                mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+                mock.patch.object(rm, "capture_window_client_bgr", side_effect=self._make_fake_window_capture(win_seq)),
+                mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_cmp_w,
+                mock.patch.object(
+                    rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+                ) as m_loc_w,
+                mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_w,
+                mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(300.0, 0.05)),
+            ):
+                w_t0[0] = time.perf_counter()
+                rc_w = rm.run_watch_loop(
+                    from_screen=False,
+                    interval=0.5,
+                    avoid_glare=avoid_glare_opt,
+                    glare_retry_delay=0.0,
+                    classifier=_FastBatchStubClassifier(),
+                    renderer=rend_w,
+                    sleep_fn=_w_sleep,
+                    max_iterations=3,
+                )
+                w_tick_ms.append((time.perf_counter() - w_t0[0]) * 1000.0)
+
+            self.assertEqual(rc_w, 0, f"avoid_glare={avoid_glare_opt}")
+            self.assertEqual(m_cmp_w.call_count, 1, f"avoid_glare={avoid_glare_opt}: compass must run ONCE total")
+            self.assertEqual(m_loc_w.call_count, 0, f"avoid_glare={avoid_glare_opt}: embedded locate not used in window mode")
+            self.assertEqual(m_ana_w.call_count, 3, f"avoid_glare={avoid_glare_opt}")
+            self.assertLess(
+                w_tick_ms[2],
+                w_tick_ms[0],
+                f"window avoid_glare={avoid_glare_opt}: L1 tick 2 ({w_tick_ms[2]:.1f}ms) must be faster than cold tick 0 ({w_tick_ms[0]:.1f}ms)",
+            )
+
+    def test_watch_l1_invalidation_window_move_lobby_return_and_capture_error(self) -> None:
+        # A) Window moved/resized mid-watch (测试图_13 -> 测试图14 -> 测试图21):
+        #    Tick 0 locates rect A (per-tick desktop feed so glare retries on 测试图_13 stay on tick 0),
+        #    Tick 1 invalidates L1 and locates moved rect B, Tick 2 hits L1 on rect B!
+        seq_move = [self.t13_full.copy(), self.t14_full.copy(), self.t21_full.copy()]
+        mv_tick = [0]
+
+        class _PerTickMoveSCT:
+            monitors = [
+                {"left": 0, "top": 0, "width": 1920, "height": 1080},
+                {"left": 0, "top": 0, "width": 1920, "height": 1080, "is_primary": True},
+            ]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def grab(self, region):
+                return seq_move[mv_tick[0]]
+
+        class _PerTickMoveMss:
+            MSS = _PerTickMoveSCT
+
+        buf_mv = io.StringIO()
+        rend_mv = rm.InPlaceTerminalRenderer(stream=buf_mv, columns=140, lines=50)
+        loc_after: List[int] = []
+        seen_rects: List[Tuple[int, int, int, int]] = []
+        real_analyze = rm.analyze_mahjong_image
+
+        def _spy_analyze(*args, **kwargs):
+            res = real_analyze(*args, **kwargs)
+            seen_rects.append(res.stage_rect)
+            return res
+
+        def _advance_mv_tick(_sec: float) -> None:
+            loc_after.append(m_loc_mv.call_count)
+            mv_tick[0] += 1
+
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=_PerTickMoveMss()),
+            mock.patch.object(
+                rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+            ) as m_loc_mv,
+            mock.patch.object(rm, "analyze_mahjong_image", side_effect=_spy_analyze),
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(400.0, 0.05)),
+        ):
+            rc_mv = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                glare_max_retries=1,
+                glare_retry_delay=0.0,
+                classifier=self.cnn_clf,
+                renderer=rend_mv,
+                sleep_fn=_advance_mv_tick,
+                max_iterations=3,
+            )
+            loc_after.append(m_loc_mv.call_count)
+
+        self.assertEqual(rc_mv, 0)
+        self.assertEqual(loc_after, [1, 2, 2], "Tick 1 must re-locate moved window; Tick 2 must hit L1 on new rect")
+        self.assertEqual(len(seen_rects), 3)
+        self.assertNotEqual(seen_rects[0], seen_rects[1])
+        self.assertEqual(seen_rects[1], seen_rects[2])
+        self.assertLessEqual(abs(seen_rects[1][0] - 1115), 4)
+        self.assertLessEqual(abs(seen_rects[1][1] - 138), 4)
+        frames_mv = buf_mv.getvalue().split("\x1b[J")
+        if self.has_real_cnn:
+            self.assertIn(EXPECTED_TEST_DATA["测试图_13.png"]["split_mpsz"], frames_mv[0])
+            self.assertIn("123345m057p69s66z", frames_mv[1])
+            self.assertIn("11266m356899p55z + 2s", frames_mv[2])
+            self.assertIn("碰[777z](鸣7z)", frames_mv[2])
+
+        # B) Match -> blank/lobby -> match return -> next turn L1 hit:
+        #    Tick 0: chipeng_full (14-tile advice) -> Tick 1: blank (clears L1 & advice)
+        #    -> Tick 2: chipeng_13_full (re-locates, shows 等待摸牌回合) -> Tick 3: minggan_full (L1 hit!)
+        blank_desktop = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        seq_lobby = [
+            self.chipeng_full.copy(),
+            blank_desktop.copy(),
+            self.chipeng_13_full.copy(),
+            self.minggan_full.copy(),
+        ]
+        buf_lb = io.StringIO()
+        rend_lb = rm.InPlaceTerminalRenderer(stream=buf_lb, columns=140, lines=50)
+        lb_loc_after: List[int] = []
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=self._make_fake_mss(seq_lobby)),
+            mock.patch.object(
+                rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+            ) as m_loc_lb,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(500.0, 0.05)),
+        ):
+            rc_lb = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                glare_retry_delay=0.0,
+                classifier=self.cnn_clf,
+                renderer=rend_lb,
+                sleep_fn=lambda _: lb_loc_after.append(m_loc_lb.call_count),
+                max_iterations=4,
+            )
+            lb_loc_after.append(m_loc_lb.call_count)
+
+        self.assertEqual(rc_lb, 0)
+        # Tick 0 (locate=1), Tick 1 blank (miss->scan=2), Tick 2 return (locate=3), Tick 3 L1 hit (still 3!)
+        self.assertEqual(lb_loc_after, [1, 2, 3, 3])
+        frames_lb = buf_lb.getvalue().split("\x1b[J")
+        self.assertIn("1. 打 ", frames_lb[0])
+        self.assertIn("未在画面中检测到雀魂麻将对局窗口", frames_lb[1])
+        self.assertNotIn("--- 切牌建议 ---", frames_lb[1])
+        self.assertIn("等待摸牌回合", frames_lb[2])
+        self.assertNotIn("1. 打 ", frames_lb[2])
+        if self.has_real_cnn:
+            self.assertIn(EXPECTED_TEST_DATA["自家副露_明杆.png"]["split_mpsz"], frames_lb[3])
+
+        # C) Capture error clears BOTH L1 and L2 (chipeng_full -> RuntimeError -> identical chipeng_full)
+        seq_err: List[object] = [
+            self.chipeng_full.copy(),
+            RuntimeError("display capture interrupted"),
+            self.chipeng_full.copy(),
+        ]
+        buf_err = io.StringIO()
+        rend_err = rm.InPlaceTerminalRenderer(stream=buf_err, columns=140, lines=50)
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=self._make_fake_mss(seq_err)),
+            mock.patch.object(
+                rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+            ) as m_loc_err,
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_err,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(600.0, 0.05)),
+        ):
+            rc_err = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                glare_retry_delay=0.0,
+                classifier=_FastBatchStubClassifier(),
+                renderer=rend_err,
+                sleep_fn=lambda _: None,
+                max_iterations=3,
+            )
+
+        self.assertEqual(rc_err, 0)
+        self.assertEqual(m_loc_err.call_count, 2, "Capture error must clear L1 so tick 2 re-locates")
+        self.assertEqual(m_ana_err.call_count, 2, "Capture error must clear L2 so identical tick 2 re-analyzes")
+        frames_err = buf_err.getvalue().split("\x1b[J")
+        self.assertIn("屏幕缓冲区获取失败", frames_err[1])
+
+    def test_watch_l2_bit_exact_cache_effectiveness_1px_miss_advice_save_glare_and_debounce(self) -> None:
+        # A) Identical frame hits L2 (classifier & analyze_mahjong_image NOT re-called, ~ms tick, --save & --save-tiles consistent)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dbg_dir = Path(tmpdir) / "dbg"
+            tile_dir = Path(tmpdir) / "tiles"
+            seq_same = [self.chipeng_full.copy(), self.chipeng_full.copy()]
+            buf_same = io.StringIO()
+            rend_same = rm.InPlaceTerminalRenderer(stream=buf_same, columns=140, lines=50)
+            tick_ms: List[float] = []
+            t0_box = [time.perf_counter()]
+
+            def _same_sleep(_sec: float) -> None:
+                tick_ms.append((time.perf_counter() - t0_box[0]) * 1000.0)
+                t0_box[0] = time.perf_counter()
+
+            clf_spy_target = "classify_tiles_batch"
+            with (
+                mock.patch.object(rm, "_require_mss", return_value=self._make_fake_mss(seq_same)),
+                mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana,
+                mock.patch.object(self.cnn_clf, clf_spy_target, wraps=getattr(self.cnn_clf, clf_spy_target)) as m_clf,
+                mock.patch.object(rm, "save_tile_crops_dataset", wraps=rm.save_tile_crops_dataset) as m_tiles,
+                mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(100.0, 0.05)),
+            ):
+                t0_box[0] = time.perf_counter()
+                rc_same = rm.run_watch_loop(
+                    from_screen=True,
+                    interval=0.5,
+                    save=True,
+                    debug_dir=dbg_dir,
+                    save_tiles=True,
+                    tile_dataset_dir=tile_dir,
+                    glare_retry_delay=0.0,
+                    classifier=self.cnn_clf,
+                    renderer=rend_same,
+                    sleep_fn=_same_sleep,
+                    max_iterations=2,
+                )
+                tick_ms.append((time.perf_counter() - t0_box[0]) * 1000.0)
+
+            self.assertEqual(rc_same, 0)
+            self.assertEqual(m_ana.call_count, 1, "Identical tick 1 must hit L2 and skip analyze_mahjong_image")
+            self.assertEqual(m_clf.call_count, 1, "Classifier must NOT be re-invoked on L2 hit")
+            self.assertEqual(m_tiles.call_count, 1, "--save-tiles must stay deduplicated on L2 hit")
+            self.assertEqual(len(list(dbg_dir.glob("screen_*_raw.png"))), 2)
+            self.assertEqual(len(list(dbg_dir.glob("screen_*_debug.png"))), 2)
+            boxes_files = sorted(dbg_dir.glob("screen_*_boxes.txt"))
+            self.assertEqual(len(boxes_files), 2)
+            self.assertEqual(boxes_files[0].read_text(encoding="utf-8"), boxes_files[1].read_text(encoding="utf-8"))
+
+            frames_same = buf_same.getvalue().split("\x1b[J")
+            self.assertIn("牌面切片本次保存", frames_same[0])
+            self.assertIn("牌面切片无变化", frames_same[1])
+            m_t0 = re.search(r"识别耗时:\s*(\d+\.\d+)\s*ms", frames_same[0])
+            m_t1 = re.search(r"识别耗时:\s*(\d+\.\d+)\s*ms", frames_same[1])
+            self.assertIsNotNone(m_t0)
+            self.assertIsNotNone(m_t1)
+            assert m_t0 is not None and m_t1 is not None
+            self.assertLess(float(m_t1.group(1)), 15.0, f"L2 recognition_time_ms too high: {m_t1.group(1)}")
+            self.assertLess(float(m_t1.group(1)), float(m_t0.group(1)) * 0.25)
+
+        # B) Flipping even 1 single pixel on a tile immediately misses L2 while keeping L1 hit
+        flipped_stage = self.chipeng_stage.copy()
+        flipped_stage[500, 120, 0] ^= np.uint8(1)
+        self.assertEqual(int(np.count_nonzero(flipped_stage != self.chipeng_stage)), 1)
+        seq_1px = [self.chipeng_stage.copy(), self.chipeng_stage.copy(), flipped_stage]
+        buf_1px = io.StringIO()
+        rend_1px = rm.InPlaceTerminalRenderer(stream=buf_1px, columns=140, lines=50)
+        with (
+            mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+            mock.patch.object(rm, "capture_window_client_bgr", side_effect=self._make_fake_window_capture(seq_1px)),
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_cmp_1px,
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_1px,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(200.0, 0.05)),
+        ):
+            rc_1px = rm.run_watch_loop(
+                from_screen=False,
+                interval=0.5,
+                glare_retry_delay=0.0,
+                classifier=_FastBatchStubClassifier(),
+                renderer=rend_1px,
+                sleep_fn=lambda _: None,
+                max_iterations=3,
+            )
+        self.assertEqual(rc_1px, 0)
+        self.assertEqual(m_cmp_1px.call_count, 1, "L1 must still hit on 1-pixel tile flip")
+        self.assertEqual(m_ana_1px.call_count, 2, "Tick 1 hits L2, 1-pixel modified Tick 2 MUST miss L2")
+
+        # C) last_valid_advice preserved on L2 hit WITHOUT mutating cached HandRecognitionResult
+        seq_adv = [self.chipeng_stage.copy(), self.chipeng_13_stage.copy(), self.chipeng_13_stage.copy()]
+        buf_adv = io.StringIO()
+        rend_adv = rm.InPlaceTerminalRenderer(stream=buf_adv, columns=140, lines=50)
+        returned_results: List[rm.HandRecognitionResult] = []
+        real_analyze = rm.analyze_mahjong_image
+
+        def _capture_results(*args, **kwargs):
+            r = real_analyze(*args, **kwargs)
+            returned_results.append(r)
+            return r
+
+        with (
+            mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+            mock.patch.object(rm, "capture_window_client_bgr", side_effect=self._make_fake_window_capture(seq_adv)),
+            mock.patch.object(rm, "analyze_mahjong_image", side_effect=_capture_results),
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(300.0, 0.05)),
+        ):
+            rc_adv = rm.run_watch_loop(
+                from_screen=False,
+                interval=0.5,
+                glare_retry_delay=0.0,
+                classifier=self.cnn_clf,
+                renderer=rend_adv,
+                sleep_fn=lambda _: None,
+                max_iterations=3,
+                advice_top_k=3,
+            )
+        self.assertEqual(rc_adv, 0)
+        self.assertEqual(len(returned_results), 2, "Tick 2 identical 13-tile frame must hit L2")
+        cached_13_res = returned_results[1]
+        self.assertIsNotNone(cached_13_res.discard_advice)
+        assert cached_13_res.discard_advice is not None
+        self.assertEqual(cached_13_res.discard_advice.options, [], "Cached L2 result must NEVER be mutated in-place")
+        self.assertIn("等待摸牌回合", cached_13_res.discard_advice.note or "")
+        frames_adv = buf_adv.getvalue().split("\x1b[J")
+        self.assertIn("1. 打 ", frames_adv[0])
+        self.assertIn("1. 打 ", frames_adv[1])
+        self.assertIn("1. 打 ", frames_adv[2], "L2 hit on waiting frame must still render preserved last_valid_advice")
+        self.assertNotIn("等待摸牌回合", frames_adv[2])
+
+        # D) Static non-game screen hits L2 and skips repeated desktop scans; 1-pixel change misses immediately
+        blank = np.full((1080, 1920, 3), 32, dtype=np.uint8)
+        blank_1px = blank.copy()
+        blank_1px[10, 10, 0] = 33
+        seq_ng = [blank.copy(), blank.copy(), blank_1px]
+        buf_ng = io.StringIO()
+        rend_ng = rm.InPlaceTerminalRenderer(stream=buf_ng, columns=140, lines=50)
+        ng_loc_after: List[int] = []
+        ng_ana_after: List[int] = []
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=self._make_fake_mss(seq_ng)),
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_cmp_ng,
+            mock.patch.object(
+                rm, "_locate_embedded_mahjong_stage_with_compass", wraps=rm._locate_embedded_mahjong_stage_with_compass
+            ) as m_loc_ng,
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_ng,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(400.0, 0.05)),
+        ):
+            def _ng_rec(_sec: float) -> None:
+                ng_loc_after.append(m_loc_ng.call_count)
+                ng_ana_after.append(m_ana_ng.call_count)
+
+            rc_ng = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                glare_retry_delay=0.0,
+                classifier=_FastBatchStubClassifier(),
+                renderer=rend_ng,
+                sleep_fn=_ng_rec,
+                max_iterations=3,
+            )
+            ng_loc_after.append(m_loc_ng.call_count)
+            ng_ana_after.append(m_ana_ng.call_count)
+        self.assertEqual(rc_ng, 0)
+        self.assertEqual(ng_loc_after, [1, 1, 2], "Static non-game tick 1 skips desktop scan; 1px change re-scans")
+        self.assertEqual(ng_ana_after, [1, 1, 2], "Static non-game tick 1 hits L2; 1px change misses L2")
+        self.assertEqual(m_cmp_ng.call_count, 2)
+
+        # E) Glare-fallback frame NEVER populates L2
+        glared_full = self.chipeng_full.copy()
+        sx1, sy1, sx2, sy2 = self.chipeng_rect
+        sh, sw = sy2 - sy1, sx2 - sx1
+        glared_full[sy1 + int(sh * 0.80):sy1 + int(sh * 0.96), sx1 + int(sw * 0.15):sx1 + int(sw * 0.60)] = (255, 255, 255)
+        self.assertTrue(rm.detect_tile_face_glare(glared_full, from_screen=True).has_glare)
+        # glare_max_retries=1 -> 2 capture attempts per glared tick:
+        # Tick 0: 2x glared_full (glare fallback -> must NOT populate L2)
+        # Tick 1: 2x identical glared_full -> MUST miss L2 (analyze call #2)
+        # Tick 2: 1x clean chipeng_full -> populates L2 (analyze call #3)
+        # Tick 3: 1x identical clean chipeng_full -> hits L2 (still 3!)
+        seq_glare = [
+            glared_full.copy(), glared_full.copy(),
+            glared_full.copy(), glared_full.copy(),
+            self.chipeng_full.copy(),
+            self.chipeng_full.copy(),
+        ]
+        buf_gl = io.StringIO()
+        rend_gl = rm.InPlaceTerminalRenderer(stream=buf_gl, columns=140, lines=50)
+        gl_ana_after: List[int] = []
+        with (
+            mock.patch.object(rm, "_require_mss", return_value=self._make_fake_mss(seq_glare)),
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_gl,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(500.0, 0.05)),
+        ):
+            rc_gl = rm.run_watch_loop(
+                from_screen=True,
+                interval=0.5,
+                avoid_glare=True,
+                glare_max_retries=1,
+                glare_retry_delay=0.0,
+                classifier=_FastBatchStubClassifier(),
+                renderer=rend_gl,
+                sleep_fn=lambda _: gl_ana_after.append(m_ana_gl.call_count),
+                max_iterations=4,
+            )
+            gl_ana_after.append(m_ana_gl.call_count)
+        self.assertEqual(rc_gl, 0)
+        self.assertEqual(gl_ana_after, [1, 2, 3, 3], "Glare-fallback frame must never populate L2")
+
+        # F) watch_meld_debounce=True bypasses L2 completely (while L1 still hits)
+        seq_deb = [self.chipeng_stage.copy(), self.chipeng_stage.copy(), self.chipeng_stage.copy()]
+        buf_deb = io.StringIO()
+        rend_deb = rm.InPlaceTerminalRenderer(stream=buf_deb, columns=140, lines=50)
+        with (
+            mock.patch.object(rm, "find_mahjong_window", return_value=(101, "雀魂麻将", "Jantama_MahjongSoul.exe")),
+            mock.patch.object(rm, "capture_window_client_bgr", side_effect=self._make_fake_window_capture(seq_deb)),
+            mock.patch.object(rm, "detect_table_compass", wraps=rm.detect_table_compass) as m_cmp_deb,
+            mock.patch.object(rm, "analyze_mahjong_image", wraps=rm.analyze_mahjong_image) as m_ana_deb,
+            mock.patch.object(rm.time, "monotonic", side_effect=itertools.count(600.0, 0.05)),
+        ):
+            rc_deb = rm.run_watch_loop(
+                from_screen=False,
+                interval=0.5,
+                glare_retry_delay=0.0,
+                watch_meld_debounce=True,
+                classifier=_FastBatchStubClassifier(),
+                renderer=rend_deb,
+                sleep_fn=lambda _: None,
+                max_iterations=3,
+            )
+        self.assertEqual(rc_deb, 0)
+        self.assertEqual(m_ana_deb.call_count, 3, "watch_meld_debounce=True must bypass L2 on every tick")
+        self.assertEqual(m_cmp_deb.call_count, 1, "watch_meld_debounce=True still benefits from L1 geometry cache")
 
 
 if __name__ == "__main__":
